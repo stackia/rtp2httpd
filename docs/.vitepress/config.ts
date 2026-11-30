@@ -14,6 +14,14 @@ export default defineConfig({
     hostname: "https://rtp2httpd.com",
   },
 
+  transformHead({ pageData }) {
+    if (pageData.isNotFound) return;
+    const canonicalPath = pageData.relativePath
+      .replace(/(?:^|\/)index\.md$/, (m) => (m.startsWith("/") ? "/" : ""))
+      .replace(/\.md$/, "");
+    return [["link", { rel: "canonical", href: `https://rtp2httpd.com/${canonicalPath}` }]];
+  },
+
   locales: {
     root: {
       label: "简体中文",
