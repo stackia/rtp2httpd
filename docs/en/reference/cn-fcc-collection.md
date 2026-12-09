@@ -40,6 +40,7 @@ The following FCC (Fast Channel Change) server addresses were collected from the
   - `115.233.42.69:8027` (Shaoxing)
   - `202.101.181.109:8027` (Quzhou)
   - `115.208.248.108:8027` (Huzhou)
+  - `60.163.5.109:8027` (Jiaxing)
 
 ## Shanghai
 
@@ -164,7 +165,9 @@ The following FCC (Fast Channel Change) server addresses were collected from the
 
 ## Anhui
 
-- China Telecom: `117.71.18.200:15970`
+- China Telecom:
+  - `117.71.18.200:15970`
+  - `61.132.164.136:8027`
 
 ## Liaoning
 
