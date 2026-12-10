@@ -1,5 +1,6 @@
 #include "rtp_reorder.h"
 #include "connection.h"
+#include "hlgfix.h"
 #include "http.h"
 #include "rtp.h"
 #include "rtp_fec.h"
@@ -87,6 +88,10 @@ static int deliver_raw_packet(uint8_t *data, int len, connection_t *conn, int is
   if (!conn->headers_sent) {
     stream_send_http_headers(conn, "video/mp2t", NULL);
   }
+  /* FEC-recovered packets land here directly, bypassing rtp_queue_buf_direct,
+   * so the HLG ATC-SEI rewrite has to be applied on this path as well. */
+  if (conn->stream.hlg && len > 0)
+    (void)hlgfix_rewrite(conn->stream.hlg, data, (size_t)len);
   return connection_queue_output(conn, data, len) == 0 ? len : -1;
 }
 

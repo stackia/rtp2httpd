@@ -47,6 +47,7 @@ typedef struct {
   char *access_log;     /* Access log file path (NULL=disabled) */
   char *log_format;     /* Access log format string */
   char *pid_file;       /* Supervisor PID file path (NULL=disabled) */
+  char *hlg_fix_list;   /* HLG ATC-SEI rewrite list file (NULL=disabled) */
 
   /* Network and service settings */
   int udpxy;       /* Enable UDPxy URL format support (0=no, 1=yes) */
@@ -204,6 +205,13 @@ void config_restore_snapshot(config_t *snapshot);
  * @return 0 on success, -1 on error (keeps old config)
  */
 int config_reload(int *out_bind_changed);
+
+/**
+ * Load (or drop) the HLG ATC-SEI rewrite list according to config.hlg_fix_list.
+ * Called after the command line and after every successful config reload; a
+ * missing file only disables the feature.
+ */
+void config_apply_hlg_fix_list(void);
 
 /**
  * Get the config file path used during startup

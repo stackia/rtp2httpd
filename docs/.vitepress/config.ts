@@ -43,6 +43,7 @@ export default defineConfig({
             text: "高级功能",
             items: [
               { text: "FCC 快速换台配置", link: "/guide/fcc-setup" },
+              { text: "HLG ATC-SEI 修正", link: "/guide/hlg-sei-fix" },
               { text: "公网访问建议", link: "/guide/public-access" },
               { text: "时间处理说明", link: "/guide/time-processing" },
               { text: "访问日志", link: "/guide/access-log" },
@@ -127,6 +128,7 @@ export default defineConfig({
             text: "Advanced Features",
             items: [
               { text: "Fast Channel Change", link: "/en/guide/fcc-setup" },
+              { text: "HLG ATC-SEI Fix", link: "/en/guide/hlg-sei-fix" },
               { text: "Public Access", link: "/en/guide/public-access" },
               { text: "Time Processing", link: "/en/guide/time-processing" },
               { text: "Access Logging", link: "/en/guide/access-log" },

@@ -109,6 +109,7 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 - `-S, --video-snapshot` - 启用视频快照功能 (默认: 关闭)
 - `-F, --ffmpeg-path <路径>` - FFmpeg 可执行文件路径 (默认: ffmpeg)
 - `-A, --ffmpeg-args <参数>` - FFmpeg 额外参数 (默认: -hwaccel none)
+- `--hlg-fix-list <路径>` - 对清单内的流把 ATC SEI 的 transfer_characteristics 由 0（unspecified）改写为 18（HLG）(默认: 禁用)，详见 [HLG ATC-SEI 修正](../guide/hlg-sei-fix.md)
 - `-h, --help` - 显示帮助信息
 
 ## 配置文件格式
@@ -129,6 +130,11 @@ log-format = $client_addr [$time_iso8601] "$service_url" $service_type "$upstrea
 
 # supervisor PID 文件路径（留空或不配置时禁用）
 pid-file = /var/run/rtp2httpd.pid
+
+# HLG ATC-SEI 改写清单（可选，默认: 禁用）
+# 清单内每行是一个上游 URL 子串，命中后把 ATC SEI 的
+# transfer_characteristics 由 0 改写为 18 (HLG)，用于修正编码器标记错误
+# hlg-fix-list = /etc/rtp2httpd-hlg.list
 
 # 最大并发客户端数
 maxclients = 20

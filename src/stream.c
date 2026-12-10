@@ -2,6 +2,7 @@
 #include "configuration.h"
 #include "connection.h"
 #include "fcc.h"
+#include "hlgfix.h"
 #include "http.h"
 #include "http_proxy.h"
 #include "multicast.h"
@@ -532,6 +533,11 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
   ctx->last_status_update = get_time_ms();
   stream_metadata_init(&ctx->metadata, service);
 
+  /* HLG ATC-SEI rewrite: opt-in per stream through a list file, no-op for
+   * HTTP proxy services and for streams that are not listed. */
+  if (service->service_type != SERVICE_HTTP)
+    ctx->hlg = hlgfix_open(service->url);
+
   /* Initialize media path depending on service type */
   if (service->service_type == SERVICE_HTTP) {
     seek_parse_result_t seek_parse_result;
@@ -720,6 +726,11 @@ void stream_context_destroy(stream_context_t *ctx) {
 int stream_context_cleanup(stream_context_t *ctx) {
   if (!ctx)
     return 0;
+
+  /* Release the HLG rewrite state before the media path goes away.  Safe to
+   * call on a deferred cleanup too: the pointer is cleared here. */
+  hlgfix_close(ctx->hlg);
+  ctx->hlg = NULL;
 
   /* Clean up snapshot resources */
   snapshot_cleanup(&ctx->snapshot);

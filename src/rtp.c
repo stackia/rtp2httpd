@@ -1,5 +1,6 @@
 #include "rtp.h"
 #include "connection.h"
+#include "hlgfix.h"
 #include "utils.h"
 #include <stdint.h>
 #include <string.h>
@@ -89,6 +90,12 @@ int rtp_queue_buf_direct(connection_t *conn, buffer_ref_t *buf_ref) {
   if (!conn->headers_sent) {
     stream_send_http_headers(conn, "video/mp2t", NULL);
   }
+
+  /* HLG fix: rewrite the ATC SEI transfer_characteristics value of listed
+   * streams in place - same length, same framing, no extra latency.  Every
+   * other stream keeps ctx->hlg == NULL and pays one pointer check. */
+  if (conn->stream.hlg && buf_ref->data_size > 0)
+    (void)hlgfix_rewrite(conn->stream.hlg, (uint8_t *)buf_ref->data + buf_ref->data_offset, buf_ref->data_size);
 
   /* Queue for sending */
   if (connection_queue_buffer(conn, buf_ref) == 0) {

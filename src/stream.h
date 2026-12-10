@@ -2,6 +2,7 @@
 #define __STREAM_H__
 
 #include "fcc.h"
+#include "hlgfix.h"
 #include "http_proxy.h"
 #include "multicast.h"
 #include "rtp_fec.h"
@@ -118,6 +119,9 @@ typedef struct stream_context_s {
 
   /* Snapshot context */
   snapshot_context_t snapshot;
+
+  /* HLG ATC-SEI rewrite context - NULL unless the stream is listed */
+  hlgfix_ctx_t *hlg;
 } stream_context_t;
 
 /* Shared multicast parsing uses the same validation and metadata rules. */

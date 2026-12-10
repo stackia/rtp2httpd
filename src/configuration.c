@@ -1,5 +1,6 @@
 #include "configuration.h"
 #include "epg.h"
+#include "hlgfix.h"
 #include "http.h"
 #include "m3u.h"
 #include "service.h"
@@ -56,6 +57,7 @@ int cmd_cors_allow_origin_set = 0;
 int cmd_access_log_set = 0;
 int cmd_log_format_set = 0;
 int cmd_pid_file_set = 0;
+int cmd_hlg_fix_list_set = 0;
 
 enum section_e { SEC_NONE = 0, SEC_BIND, SEC_SERVICES, SEC_GLOBAL };
 
@@ -64,7 +66,8 @@ enum long_option_e {
   OPT_USE_RELATIVE_PATH_IN_M3U,
   OPT_ACCESS_LOG,
   OPT_LOG_FORMAT,
-  OPT_PID_FILE
+  OPT_PID_FILE,
+  OPT_HLG_FIX_LIST
 };
 
 /* M3U parsing state variables */
@@ -802,6 +805,15 @@ void parse_global_sec(char *line) {
     return;
   }
 
+  if (strcasecmp("hlg-fix-list", param) == 0 || strcasecmp("hlg_fix_list", param) == 0) {
+    if (set_if_not_cmd_override(cmd_hlg_fix_list_set, "hlg-fix-list")) {
+      safe_free_string(&config.hlg_fix_list);
+      if (value[0] != '\0')
+        config.hlg_fix_list = strdup(value);
+    }
+    return;
+  }
+
   logger(LOG_ERROR, "Unknown config parameter: %s", param);
 }
 
@@ -1196,6 +1208,19 @@ void config_init(void) {
  * @param out_bind_changed If non-NULL, set to 1 if bind addresses changed
  * @return 0 on success, -1 on error (keeps old config)
  */
+/* Apply the HLG ATC-SEI rewrite list after the configuration was (re)loaded.
+ * A missing or unreadable file disables the feature instead of failing startup,
+ * because it is an optional workaround for broken encoders. */
+void config_apply_hlg_fix_list(void) {
+  if (!config.hlg_fix_list) {
+    hlgfix_shutdown();
+    return;
+  }
+
+  if (hlgfix_init(config.hlg_fix_list) != 0)
+    logger(LOG_WARN, "HLG ATC-SEI rewrite disabled: cannot read list [%s]", config.hlg_fix_list);
+}
+
 int config_reload(int *out_bind_changed) {
   bindaddr_t *old_bind_addresses;
 
@@ -1229,6 +1254,8 @@ int config_reload(int *out_bind_changed) {
   /* Clean up saved bind addresses */
   if (old_bind_addresses)
     free_bindaddr(old_bind_addresses);
+
+  config_apply_hlg_fix_list();
 
   logger(LOG_INFO, "Configuration reloaded successfully from %s", config_file_path);
 
@@ -1324,6 +1351,8 @@ void usage(FILE *f, char *progname) {
           "(default: disabled)\n"
           "\t   --access-log <path>  Write access logs to this file (default: disabled)\n"
           "\t   --log-format <format>  Access log format (nginx-style $variables)\n"
+          "\t   --hlg-fix-list <path>  Rewrite HLG ATC-SEI transfer characteristics for "
+          "streams listed in <path> (default: disabled)\n"
           "\t                     default " CONFIGFILE "\n",
           prog);
 }
@@ -1407,6 +1436,7 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"access-log", required_argument, 0, OPT_ACCESS_LOG},
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
+                                    {"hlg-fix-list", required_argument, 0, OPT_HLG_FIX_LIST},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";
@@ -1643,6 +1673,13 @@ void parse_cmd_line(int argc, char *argv[]) {
       }
       cmd_pid_file_set = 1;
       break;
+    case OPT_HLG_FIX_LIST:
+      safe_free_string(&config.hlg_fix_list);
+      if (optarg[0] != '\0') {
+        config.hlg_fix_list = strdup(optarg);
+      }
+      cmd_hlg_fix_list_set = 1;
+      break;
     default:
       logger(LOG_FATAL, "Unknown option! %d ", opt);
       usage(stderr, argv[0]);
@@ -1667,6 +1704,8 @@ void parse_cmd_line(int argc, char *argv[]) {
     /* Initialize to 0 to trigger immediate first fetch in worker event loop */
     config.last_external_m3u_update_time = 0;
   }
+
+  config_apply_hlg_fix_list();
 
   logger(LOG_DEBUG, "Verbosity: %d, Maxclients: %d, Workers: %d", config.verbosity, config.maxclients, config.workers);
 }

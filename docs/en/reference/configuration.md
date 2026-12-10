@@ -109,6 +109,7 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 - `-S, --video-snapshot` - Enable video snapshot feature (default: disabled)
 - `-F, --ffmpeg-path <path>` - Path to FFmpeg executable (default: ffmpeg)
 - `-A, --ffmpeg-args <args>` - Additional FFmpeg arguments (default: -hwaccel none)
+- `--hlg-fix-list <path>` - Rewrite the ATC SEI transfer_characteristics of listed streams from 0 (unspecified) to 18 (HLG) (default: disabled), see [HLG ATC-SEI Fix](../guide/hlg-sei-fix.md)
 - `-h, --help` - Show help information
 
 ## Configuration File Format
@@ -129,6 +130,12 @@ log-format = $client_addr [$time_iso8601] "$service_url" $service_type "$upstrea
 
 # Supervisor PID file path (empty or unset means disabled)
 pid-file = /var/run/rtp2httpd.pid
+
+# HLG ATC-SEI rewrite list (optional, default: disabled)
+# One upstream URL substring per line; matching streams get their ATC SEI
+# transfer_characteristics rewritten from 0 to 18 (HLG) to work around
+# encoder mislabelling
+# hlg-fix-list = /etc/rtp2httpd-hlg.list
 
 # Maximum concurrent clients
 maxclients = 20
