@@ -66,6 +66,7 @@ set(COMMON_SOURCES
   src/m3u.c
   src/epg.c
   src/embedded_web.c
+  src/hlgfix.c
   src/utils.c
   src/vendor/hashmap/hashmap.c
   src/vendor/md5/md5.c

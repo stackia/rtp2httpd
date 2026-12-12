@@ -4,6 +4,7 @@
 #include "fcc.h"
 #include "http.h"
 #include "http_proxy.h"
+#include "hlgfix.h"
 #include "multicast.h"
 #include "rtp.h"
 #include "rtp_fec.h"
@@ -532,6 +533,12 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
   ctx->last_status_update = get_time_ms();
   stream_metadata_init(&ctx->metadata, service);
 
+  /* HLG ATC-SEI auto-detect rewrite: armed globally with --hlg-fix and
+   * no-op for HTTP proxy services.  Each stream probes its own HEVC SPS
+   * VUI and enables the rewrite only for PIDs that are explicitly HLG. */
+  if (service->service_type != SERVICE_HTTP)
+    ctx->hlg = hlgfix_open(service->url);
+
   /* Initialize media path depending on service type */
   if (service->service_type == SERVICE_HTTP) {
     seek_parse_result_t seek_parse_result;
@@ -720,6 +727,10 @@ void stream_context_destroy(stream_context_t *ctx) {
 int stream_context_cleanup(stream_context_t *ctx) {
   if (!ctx)
     return 0;
+
+  /* Release the HLG rewrite state before the media path goes away */
+  hlgfix_close(ctx->hlg);
+  ctx->hlg = NULL;
 
   /* Clean up snapshot resources */
   snapshot_cleanup(&ctx->snapshot);
