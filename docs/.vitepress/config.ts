@@ -55,6 +55,7 @@ export default defineConfig({
               { text: "时间处理说明", link: "/guide/time-processing" },
               { text: "访问日志", link: "/guide/access-log" },
               { text: "视频快照配置", link: "/guide/video-snapshot" },
+              { text: "HLG ATC SEI 修正", link: "/guide/hlg-sei-fix" },
             ],
           },
           {
@@ -139,6 +140,7 @@ export default defineConfig({
               { text: "Time Processing", link: "/en/guide/time-processing" },
               { text: "Access Logging", link: "/en/guide/access-log" },
               { text: "Video Snapshot", link: "/en/guide/video-snapshot" },
+              { text: "HLG ATC SEI Correction", link: "/en/guide/hlg-sei-fix" },
             ],
           },
           {

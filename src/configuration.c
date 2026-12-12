@@ -36,6 +36,7 @@ int cmd_mcast_rejoin_interval_set = 0;
 int cmd_ffmpeg_path_set = 0;
 int cmd_ffmpeg_args_set = 0;
 int cmd_video_snapshot_set = 0;
+int cmd_hlg_fix_set = 0;
 int cmd_upstream_interface_set = 0;
 int cmd_upstream_interface_fcc_set = 0;
 int cmd_upstream_interface_rtsp_set = 0;
@@ -64,7 +65,8 @@ enum long_option_e {
   OPT_USE_RELATIVE_PATH_IN_M3U,
   OPT_ACCESS_LOG,
   OPT_LOG_FORMAT,
-  OPT_PID_FILE
+  OPT_PID_FILE,
+  OPT_HLG_FIX
 };
 
 /* M3U parsing state variables */
@@ -601,6 +603,12 @@ void parse_global_sec(char *line) {
   if (strcasecmp("video-snapshot", param) == 0) {
     if (set_if_not_cmd_override(cmd_video_snapshot_set, "video-snapshot"))
       config.video_snapshot = parse_bool(value);
+    return;
+  }
+
+  if (strcasecmp("hlg-fix", param) == 0) {
+    if (set_if_not_cmd_override(cmd_hlg_fix_set, "hlg-fix"))
+      config.hlg_fix = parse_bool(value);
     return;
   }
 
@@ -1143,6 +1151,8 @@ void config_init(void) {
     config.xff = 0;
   if (!cmd_video_snapshot_set)
     config.video_snapshot = 0;
+  if (!cmd_hlg_fix_set)
+    config.hlg_fix = 0;
   if (!cmd_mcast_rejoin_interval_set)
     config.mcast_rejoin_interval = 0;
   if (!cmd_use_relative_path_in_m3u_set)
@@ -1303,6 +1313,8 @@ void usage(FILE *f, char *progname) {
           "-hwaccel none)\n"
           "\t-S --video-snapshot      Enable video snapshot feature (default: "
           "off)\n"
+          "\t   --hlg-fix              Auto-detect HLG ATC-SEI streams and "
+          "rewrite transfer_characteristics 0 to 18 (default: off)\n"
           "\t-s --status-page-path <path>  HTTP path for status UI (default: "
           "/status)\n"
           "\t-p --player-page-path <path>  HTTP path for player UI (default: "
@@ -1407,6 +1419,7 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"access-log", required_argument, 0, OPT_ACCESS_LOG},
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
+                                    {"hlg-fix", no_argument, 0, OPT_HLG_FIX},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";
@@ -1642,6 +1655,11 @@ void parse_cmd_line(int argc, char *argv[]) {
         config.pid_file = strdup(optarg);
       }
       cmd_pid_file_set = 1;
+      break;
+    case OPT_HLG_FIX:
+      config.hlg_fix = 1;
+      cmd_hlg_fix_set = 1;
+      logger(LOG_INFO, "HLG ATC-SEI auto-detect rewrite enabled");
       break;
     default:
       logger(LOG_FATAL, "Unknown option! %d ", opt);
