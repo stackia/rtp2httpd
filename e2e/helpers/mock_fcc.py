@@ -240,6 +240,9 @@ class MockFCCServer:
         self.request_client_addrs: list[tuple[str, int]] = []
         self.terminations_received = 0
         self.unicast_packets_sent = 0
+        # Per-client unicast stop point: None = keep sending, -1 = stop now,
+        # otherwise stop before sending this RTP sequence number.
+        self._unicast_stop_seq: dict[tuple[str, int], int | None] = {}
 
     @property
     def _fmt_req(self) -> int:
@@ -281,8 +284,18 @@ class MockFCCServer:
                 self._handle_request(addr)
             elif pt == 205 and fmt == self._fmt_term:
                 self.terminations_received += 1
+                self._handle_termination(addr, data)
             # Huawei NAT traversal packets (0x00 0x03 prefix) are silently
             # accepted — no action needed from the mock server.
+
+    def _handle_termination(self, client_addr: tuple[str, int], data: bytes) -> None:
+        """Stop unicast like a real server: immediately for a forced stop,
+        otherwise just before the first multicast sequence the client reported."""
+        if len(data) < 16:
+            return
+        forced = data[12] == (0x02 if self.protocol == "huawei" else 0x01)
+        seq = struct.unpack_from("!H", data, 14)[0]
+        self._unicast_stop_seq[client_addr] = -1 if forced else seq
 
     def _handle_request(self, client_addr: tuple[str, int]) -> None:
         """Send response then start unicast streaming in a background thread."""
@@ -328,6 +341,8 @@ class MockFCCServer:
         if self.redirect_to is not None or not self.send_unicast:
             return
 
+        self._unicast_stop_seq[client_addr] = None
+
         # Start unicast sender in a separate thread so the receive loop
         # keeps processing incoming packets (e.g. termination).
         t = threading.Thread(
@@ -348,6 +363,9 @@ class MockFCCServer:
         ts = 0
         sent_count = 0
         while not self._stop.is_set():
+            stop_seq = self._unicast_stop_seq.get(client_addr)
+            if stop_seq == -1 or (stop_seq is not None and ((seq - stop_seq) & 0xFFFF) < 0x8000):
+                break
             pkt = make_rtp_packet(seq, ts)
             try:
                 self._sock.sendto(pkt, send_addr)

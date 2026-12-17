@@ -111,8 +111,9 @@ void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd);
  *
  * @param ctx Stream context
  * @param reason Reason for the state change (logged)
+ * @return 0 on success, -1 if multicast could not be joined (stream must close)
  */
-void fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason);
+int fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason);
 
 /**
  * Periodic tick for FCC session (timeout checks)
