@@ -151,6 +151,83 @@ class TestHTTPProxyIPv6Upstream:
         finally:
             upstream.stop()
 
+    @pytest.mark.parametrize(
+        "authority_fmt",
+        [
+            "%5B::1%5D:{port}",
+            "%5b::1%5d:{port}",
+            "%5B%3A%3A1%5D%3A{port}",
+        ],
+        ids=["upper", "lower", "encoded-colons"],
+    )
+    def test_percent_encoded_brackets(self, shared_r2h, authority_fmt):
+        """`/http/%5B::1%5D:port/...` must reach the same IPv6 upstream as the
+        bracketed form, without decoding the path or query."""
+        upstream = MockHTTPUpstream(
+            host="::1",
+            routes={"/a%2Fb": {"status": 200, "body": b"v6-encoded"}},
+        )
+        upstream.start()
+        try:
+            authority = authority_fmt.format(port=upstream.port)
+            status, _, body = http_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/http/{authority}/a%2Fb?q=%5Bx%5D",
+                timeout=_TIMEOUT,
+            )
+            assert status == 200
+            assert body == b"v6-encoded"
+            req = upstream.requests_log[0]
+            assert req["path"] == "/a%2Fb?q=%5Bx%5D"
+            assert req["headers"].get("Host") == f"[::1]:{upstream.port}"
+        finally:
+            upstream.stop()
+
+    def test_percent_encoded_brackets_follow_redirect(self, shared_r2h):
+        """A client following a rewritten IPv6 redirect with encoded brackets
+        must reach the redirect target."""
+        upstream = MockHTTPUpstream(
+            host="::1",
+            routes={"/live/index.m3u8": {"status": 200, "body": b"#EXTM3U\n"}},
+        )
+        upstream.start()
+        entry = MockHTTPUpstream(
+            routes={
+                "/start": {
+                    "status": 302,
+                    "body": b"",
+                    "headers": {"Location": f"http://[::1]:{upstream.port}/live/index.m3u8?servicetype=1"},
+                },
+            },
+        )
+        entry.start()
+        try:
+            status, hdrs, _ = http_get(
+                "127.0.0.1", shared_r2h.port, f"/http/127.0.0.1:{entry.port}/start", timeout=_TIMEOUT
+            )
+            assert status == 302
+            location = next(v for k, v in hdrs.items() if k.lower() == "location")
+            assert location == f"/http/[::1]:{upstream.port}/live/index.m3u8?servicetype=1"
+
+            encoded = location.replace("[", "%5B").replace("]", "%5D")
+            status, _, body = http_get("127.0.0.1", shared_r2h.port, encoded, timeout=_TIMEOUT)
+            assert status == 200
+            assert body.startswith(b"#EXTM3U")
+            assert upstream.requests_log[-1]["path"] == "/live/index.m3u8?servicetype=1"
+        finally:
+            entry.stop()
+            upstream.stop()
+
+    @pytest.mark.parametrize(
+        "authority",
+        ["%5B::1:8080", "%5Bnot-an-ip%5D:8080", "%5B::1%5D:99999", "%5B::1%5Dx"],
+        ids=["unclosed", "not-ipv6", "bad-port", "trailing-junk"],
+    )
+    def test_percent_encoded_brackets_invalid_rejected(self, shared_r2h, authority):
+        status, _, _ = http_get("127.0.0.1", shared_r2h.port, f"/http/{authority}/x", timeout=_TIMEOUT)
+        assert status >= 400
+
 
 # ---------------------------------------------------------------------------
 # RTSP proxy (TCP interleaved) with IPv6 upstream
@@ -195,6 +272,25 @@ class TestRTSPIPv6Upstream:
             assert "DESCRIBE" in methods
             assert "SETUP" in methods
             assert "PLAY" in methods
+            describe = next(r for r in rtsp.requests_detailed if r["method"] == "DESCRIBE")
+            assert describe["uri"].startswith(f"rtsp://[::1]:{rtsp.port}/")
+        finally:
+            rtsp.stop()
+
+    def test_rtsp_percent_encoded_brackets(self, shared_r2h):
+        """`/rtsp/%5B::1%5D:port/...` must play like the bracketed form."""
+        rtsp = MockRTSPServer(num_packets=500, host="::1")
+        rtsp.start()
+        try:
+            status, _, body = stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/%5B::1%5D:{rtsp.port}/stream",
+                read_bytes=2048,
+                timeout=_STREAM_TIMEOUT,
+            )
+            assert status == 200
+            assert body[0] == 0x47
             describe = next(r for r in rtsp.requests_detailed if r["method"] == "DESCRIBE")
             assert describe["uri"].startswith(f"rtsp://[::1]:{rtsp.port}/")
         finally:
