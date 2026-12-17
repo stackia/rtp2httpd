@@ -844,26 +844,64 @@ static int m3u_line_looks_like_url(const char *line) {
   return strstr(line, "://") != NULL;
 }
 
-/* Update ETag for transformed M3U playlist */
-static void update_m3u_etag(void) {
+/* Invalidate the cached content digest and the ETag derived from it */
+static void invalidate_m3u_digest(m3u_cache_t *cache) {
+  cache->transformed_m3u_digest_valid = 0;
+  cache->transformed_m3u_etag_valid = 0;
+}
+
+/* Hash a configuration string, distinguishing NULL from empty */
+static void md5_update_config_string(MD5Context *ctx, const char *value) {
+  uint8_t present = value ? 1 : 0;
+
+  md5Update(ctx, &present, 1);
+  if (value) {
+    md5Update(ctx, (uint8_t *)(uintptr_t)value, strlen(value) + 1);
+  }
+}
+
+/* Update ETag for the generated playlist.
+ *
+ * Two levels keep the per-request cost constant:
+ * - The content digest hashes the whole transformed buffer and is recomputed
+ *   only when the buffer changes (parse, external reload, config reload).
+ * - The ETag hashes that digest together with the small inputs that also shape
+ *   the response: EPG header state and URL-affecting configuration. Config
+ *   reloads reset the buffer, so only the EPG state needs per-request checks.
+ */
+static void update_m3u_etag(int epg_url, int epg_gzipped) {
   MD5Context ctx;
-  uint8_t digest[16];
+  uint8_t flags;
 
   if (!m3u_cache.transformed_m3u || m3u_cache.transformed_m3u_used == 0) {
+    m3u_cache.transformed_m3u_digest_valid = 0;
     m3u_cache.transformed_m3u_etag_valid = 0;
     m3u_cache.transformed_m3u_etag[0] = '\0';
     return;
   }
 
-  /* Calculate MD5 hash of playlist content */
+  if (!m3u_cache.transformed_m3u_digest_valid) {
+    md5Init(&ctx);
+    md5Update(&ctx, (uint8_t *)m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_used);
+    md5Finalize(&ctx);
+    memcpy(m3u_cache.transformed_m3u_digest, ctx.digest, sizeof(m3u_cache.transformed_m3u_digest));
+    m3u_cache.transformed_m3u_digest_valid = 1;
+  }
+
+  flags = (uint8_t)((epg_url ? 0x01 : 0) | (epg_gzipped ? 0x02 : 0) | (config.xff ? 0x04 : 0) |
+                    (config.use_relative_path_in_m3u ? 0x08 : 0));
+
   md5Init(&ctx);
-  md5Update(&ctx, (uint8_t *)m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_used);
+  md5Update(&ctx, m3u_cache.transformed_m3u_digest, sizeof(m3u_cache.transformed_m3u_digest));
+  md5Update(&ctx, &flags, 1);
+  md5_update_config_string(&ctx, config.r2h_token);
+  md5_update_config_string(&ctx, config.hostname);
+  md5_update_config_string(&ctx, config.app_path_prefix);
   md5Finalize(&ctx);
 
-  /* Convert digest to hex string */
-  memcpy(digest, ctx.digest, 16);
-  md5_to_hex(digest, m3u_cache.transformed_m3u_etag);
-
+  md5_to_hex(ctx.digest, m3u_cache.transformed_m3u_etag);
+  m3u_cache.transformed_m3u_etag_epg_url = epg_url;
+  m3u_cache.transformed_m3u_etag_epg_gzipped = epg_gzipped;
   m3u_cache.transformed_m3u_etag_valid = 1;
 }
 
@@ -908,7 +946,7 @@ static int append_to_transformed_m3u(const char *str, service_source_t source) {
   m3u_cache.transformed_m3u[m3u_cache.transformed_m3u_used] = '\0';
 
   /* Invalidate ETag since content changed */
-  m3u_cache.transformed_m3u_etag_valid = 0;
+  invalidate_m3u_digest(&m3u_cache);
 
   return 0;
 }
@@ -922,7 +960,7 @@ static void free_transformed_m3u_buffer(m3u_cache_t *cache) {
   cache->transformed_m3u_used = 0;
   cache->transformed_m3u_inline_end = 0;
   cache->transformed_m3u_has_header = 0;
-  cache->transformed_m3u_etag_valid = 0;
+  invalidate_m3u_digest(cache);
   cache->transformed_m3u_etag[0] = '\0';
 }
 
@@ -1443,11 +1481,6 @@ const char *m3u_get_transformed_playlist(void) {
     return NULL;
   }
 
-  /* Update ETag if not valid */
-  if (!m3u_cache.transformed_m3u_etag_valid) {
-    update_m3u_etag();
-  }
-
   return m3u_cache.transformed_m3u;
 }
 
@@ -1605,9 +1638,20 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
 }
 
 const char *m3u_get_etag(void) {
+  epg_cache_t *epg = epg_get_cache();
+  int epg_url = (epg && epg->url) ? 1 : 0;
+  int epg_gzipped = (epg && epg->is_gzipped) ? 1 : 0;
+
+  /* EPG state changes asynchronously; everything else invalidates the ETag
+   * through the buffer reset/append paths. */
+  if (m3u_cache.transformed_m3u_etag_valid && (m3u_cache.transformed_m3u_etag_epg_url != epg_url ||
+                                               m3u_cache.transformed_m3u_etag_epg_gzipped != epg_gzipped)) {
+    m3u_cache.transformed_m3u_etag_valid = 0;
+  }
+
   /* Ensure ETag is calculated */
   if (!m3u_cache.transformed_m3u_etag_valid && m3u_cache.transformed_m3u && m3u_cache.transformed_m3u_used > 0) {
-    update_m3u_etag();
+    update_m3u_etag(epg_url, epg_gzipped);
   }
 
   if (!m3u_cache.transformed_m3u_etag_valid) {
@@ -1663,7 +1707,7 @@ void m3u_reset_external_playlist(void) {
     m3u_cache.transformed_m3u[m3u_cache.transformed_m3u_used] = '\0';
 
     /* Invalidate ETag since content changed */
-    m3u_cache.transformed_m3u_etag_valid = 0;
+    invalidate_m3u_digest(&m3u_cache);
   }
 
   /* If no inline content, reset header flag to allow external M3U header to be

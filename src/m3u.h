@@ -17,9 +17,16 @@ typedef struct {
   int transformed_m3u_has_header;    /* 1 if #EXTM3U header was added, 0 otherwise
                                       */
 
-  /* ETag for transformed M3U playlist */
-  char transformed_m3u_etag[33];  /* MD5 hash as hex string */
-  int transformed_m3u_etag_valid; /* 1 if etag is valid, 0 otherwise */
+  /* MD5 of the transformed M3U buffer, recomputed only when the buffer changes */
+  uint8_t transformed_m3u_digest[16];
+  int transformed_m3u_digest_valid; /* 1 if digest is valid, 0 otherwise */
+
+  /* ETag for /playlist.m3u: content digest combined with the other inputs of
+   * the generated response (EPG header state and URL-affecting config) */
+  char transformed_m3u_etag[33];        /* MD5 hash as hex string */
+  int transformed_m3u_etag_valid;       /* 1 if etag is valid, 0 otherwise */
+  int transformed_m3u_etag_epg_url;     /* EPG URL presence the etag was built with */
+  int transformed_m3u_etag_epg_gzipped; /* EPG gzip state the etag was built with */
 } m3u_cache_t;
 
 /* Parse M3U content and create services
@@ -49,7 +56,10 @@ const char *m3u_get_transformed_playlist(void);
  */
 char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
 
-/* Get the ETag for the current transformed M3U playlist
+/* Get the ETag for the generated /playlist.m3u response
+ * Covers the transformed playlist content, the EPG header state and the
+ * configuration that affects generated URLs. Host-derived base URLs are not
+ * included because they are already part of the client's cache key.
  * Returns: ETag string (static buffer), or NULL if no playlist
  */
 const char *m3u_get_etag(void);
