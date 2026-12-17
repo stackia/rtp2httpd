@@ -334,17 +334,19 @@ rtp://239.0.0.1:1234
         )
         edited = "#EXTM3U\n#EXTINF:-1,CH1\nrtp://239.0.0.1:1234\n#EXTINF:-1,CH2\nrtp://239.0.0.2:1234\n"
         m3u_path = write_temp_file(original.encode(), suffix=".m3u", prefix="r2h_etag_")
+        # Each restart listens on a new port; keep the request URL identical.
+        host = {"Host": "iptv.example.com"}
         try:
             r2h = self._start_external_file(r2h_binary, m3u_path)
             try:
-                status, etag_original, _ = self._wait_external_playlist(r2h.port)
+                status, etag_original, _ = self._wait_external_playlist(r2h.port, headers=host)
                 assert status == 200 and etag_original
             finally:
                 r2h.stop()
 
             r2h = self._start_external_file(r2h_binary, m3u_path)
             try:
-                status, etag_restarted, _ = self._wait_external_playlist(r2h.port)
+                status, etag_restarted, _ = self._wait_external_playlist(r2h.port, headers=host)
                 assert status == 200
                 assert etag_restarted == etag_original
             finally:
@@ -355,12 +357,12 @@ rtp://239.0.0.1:1234
 
             r2h = self._start_external_file(r2h_binary, m3u_path)
             try:
-                status, etag_edited, body = self._wait_external_playlist(r2h.port)
+                status, etag_edited, body = self._wait_external_playlist(r2h.port, headers=host)
                 assert status == 200
                 assert etag_edited and etag_edited != etag_original
                 assert "CH3" not in body
 
-                status, _, body = self._get_playlist(r2h.port, headers={"If-None-Match": etag_original})
+                status, _, body = self._get_playlist(r2h.port, headers={**host, "If-None-Match": etag_original})
                 assert status == 200
                 assert "CH2" in body and "CH3" not in body
             finally:
@@ -368,15 +370,50 @@ rtp://239.0.0.1:1234
         finally:
             os.unlink(m3u_path)
 
-    def test_etag_independent_of_host_header(self, r2h_binary):
-        """Host-derived URLs are part of the client cache key, not the ETag."""
+    @pytest.mark.parametrize(
+        "headers_a, headers_b",
+        [
+            ({"Host": "192.168.1.1:5140"}, {"Host": "127.0.0.1:5140"}),
+            (
+                {"Host": "iptv.example.com", "X-Forwarded-Proto": "http"},
+                {"Host": "iptv.example.com", "X-Forwarded-Proto": "https"},
+            ),
+        ],
+        ids=["host", "x-forwarded-proto"],
+    )
+    def test_etag_follows_request_base_url(self, r2h_binary, headers_a, headers_b):
+        """Request-derived URLs change the body, so they must change the ETag too."""
         port = find_free_port()
-        r2h = self._start_with_m3u(r2h_binary, port)
+        config = f"""\
+[global]
+verbosity = 4
+xff = yes
+
+[bind]
+* {port}
+
+[services]
+#EXTM3U
+#EXTINF:-1,Base URL ETag
+rtp://239.0.0.1:1234
+"""
+        r2h = R2HProcess(r2h_binary, port, config_content=config)
         try:
-            _, h1, b1 = http_get("127.0.0.1", port, "/playlist.m3u", headers={"Host": "192.168.1.1:5140"})
-            _, h2, b2 = http_get("127.0.0.1", port, "/playlist.m3u", headers={"Host": "127.0.0.1:5140"})
-            assert b1 != b2
-            assert get_header(h1, "ETag") == get_header(h2, "ETag")
+            r2h.start()
+            status, etag_a, body_a = self._get_playlist(port, headers=headers_a)
+            assert status == 200 and etag_a
+            status, etag_b, body_b = self._get_playlist(port, headers=headers_b)
+            assert status == 200 and etag_b
+            assert body_a != body_b
+            assert etag_a != etag_b
+
+            status, _, body = self._get_playlist(port, headers={**headers_b, "If-None-Match": etag_a})
+            assert status == 200
+            assert body == body_b
+
+            status, _, body = self._get_playlist(port, headers={**headers_b, "If-None-Match": etag_b})
+            assert status == 304
+            assert body == ""
         finally:
             r2h.stop()
 
