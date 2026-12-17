@@ -136,8 +136,10 @@ static int flush_consecutive(rtp_reorder_t *r, connection_t *conn, int is_snapsh
     int slot = r->base_seq & r->window_mask;
     buffer_ref_t *buf = r->slots[slot];
 
-    if (!buf)
-      break; /* Hole, stop */
+    /* Hole, stop. With FEC, delivered buffers stay in their slots until the
+     * ring wraps, so a slot only counts if it holds this sequence. */
+    if (!buf || r->seq[slot] != r->base_seq)
+      break;
 
     int bytes = deliver_packet(r, buf, conn, is_snapshot);
     if (bytes > 0)
@@ -307,10 +309,19 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
   r->seq[slot] = seqn;
   r->count++;
 
+  /* A forced flush can leave base_seq on a packet that has already arrived.
+   * Deliver from there; otherwise every later packet would arrive exactly one
+   * window ahead and stay on the forced path, adding a window of latency for
+   * the rest of the stream. */
+  int base_slot = r->base_seq & r->window_mask;
+  if (r->slots[base_slot] && r->seq[base_slot] == r->base_seq) {
+    total_bytes += flush_consecutive(r, conn, is_snapshot, 0, fec);
+  }
+
   /* Case 4: Try FEC recovery for base_seq (hole detected)
    * Now that this packet is stored, we have more data available for recovery.
    * Try to recover the missing base_seq packet using FEC. */
-  if (fec && fec_is_enabled(fec)) {
+  if (fec && fec_is_enabled(fec) && r->count > 0) {
     uint8_t *recovered_data = NULL;
     int recovered_len = 0;
 

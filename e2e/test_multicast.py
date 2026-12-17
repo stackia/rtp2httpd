@@ -502,6 +502,40 @@ class TestRTPReorder:
             sender.stop()
             r2h.stop()
 
+    def test_reorder_resumes_in_order_delivery_after_loss(self, multicast_r2h):
+        """After a gap is skipped, buffered packets are delivered at once, not one window late.
+
+        The stream ends 40 packets after the gap. If the reorder stayed a full
+        window behind, the last packets would never be delivered.
+        """
+        mcast_port = find_free_udp_port()
+        sender = MulticastSender(
+            addr=MCAST_ADDR,
+            port=mcast_port,
+            pps=400,
+            unique_payloads=True,
+            skip_seqs=range(400, 500),
+            stop_after_seq=540,
+        )
+        sender.start()
+        try:
+            status, _, body = stream_get(
+                "127.0.0.1",
+                multicast_r2h.port,
+                f"/rtp/{MCAST_ADDR}:{mcast_port}",
+                read_bytes=2_000_000,
+                timeout=_MCAST_STREAM_TIMEOUT,
+            )
+            assert status == 200
+            markers = _extract_ts_markers(body)
+            _assert_markers_ordered(markers)
+            delivered = set(markers)
+            assert delivered.isdisjoint(range(400, 500))
+            missing = sorted(set(range(500, 541)) - delivered)
+            assert not missing, f"Packets after the gap were not delivered: {missing[:5]}...{missing[-5:]}"
+        finally:
+            sender.stop()
+
     def test_reorder_preserves_sequence_order(self, multicast_r2h):
         """Markers embedded in TS payloads must arrive in RTP sequence order."""
         mcast_port = find_free_udp_port()

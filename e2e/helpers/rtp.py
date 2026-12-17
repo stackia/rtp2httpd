@@ -47,7 +47,7 @@ class MulticastSender:
     at ~190 pps, produces roughly 2 Mbps of payload.
 
     *skip_seqs* lists RTP sequence numbers that are never sent, simulating
-    packet loss.
+    packet loss. *stop_after_seq* ends the stream after that sequence.
     """
 
     def __init__(
@@ -61,6 +61,7 @@ class MulticastSender:
         send_duplicates: bool = False,
         encapsulate_rtp: bool = True,
         skip_seqs: range | set[int] | None = None,
+        stop_after_seq: int | None = None,
     ):
         self.addr = addr
         self.port = port or find_free_udp_port()
@@ -71,6 +72,7 @@ class MulticastSender:
         self.send_duplicates = send_duplicates
         self.encapsulate_rtp = encapsulate_rtp
         self.skip_seqs = skip_seqs or ()
+        self.stop_after_seq = stop_after_seq
         self._payload = TS_NULL_PACKET * ts_per_rtp
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -114,6 +116,8 @@ class MulticastSender:
                 if self.send_duplicates:
                     self._send(pkt)
 
+            if seq == self.stop_after_seq:
+                break
             seq = (seq + 1) & 0xFFFF
             ts = (ts + 3600) & 0xFFFFFFFF
             self._stop.wait(interval)
