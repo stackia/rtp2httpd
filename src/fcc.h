@@ -104,6 +104,17 @@ void fcc_session_init(fcc_session_t *fcc);
 void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd);
 
 /**
+ * Abandon FCC and switch to multicast
+ *
+ * Sends a termination packet (once per session) so the server stops any
+ * unicast stream it may be sending, then joins the multicast group.
+ *
+ * @param ctx Stream context
+ * @param reason Reason for the state change (logged)
+ */
+void fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason);
+
+/**
  * Periodic tick for FCC session (timeout checks)
  *
  * @param ctx Stream context (needed for multicast join on fallback)

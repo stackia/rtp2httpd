@@ -332,6 +332,21 @@ void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd) {
   fcc->initialized = 0;
 }
 
+void fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason) {
+  fcc_session_t *fcc = &ctx->fcc;
+
+  fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, reason);
+
+  /* The server may already be bursting unicast that never reaches us (e.g. dropped by a
+   * firewall), so stop it now instead of waiting for client disconnect. Cleanup will not
+   * send a second termination once fcc_term_sent is set. */
+  if (!fcc->fcc_term_sent && fcc_send_term_packet(fcc, ctx->service, 0, "fallback") == 0) {
+    fcc->fcc_term_sent = 1;
+  }
+
+  mcast_session_join(&ctx->mcast, ctx);
+}
+
 int fcc_session_tick(stream_context_t *ctx, int64_t now) {
   fcc_session_t *fcc = &ctx->fcc;
 
@@ -346,12 +361,8 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
     /* Signaling phase - waiting for server response */
     if (elapsed_ms >= FCC_TIMEOUT_SIGNALING_MS) {
       logger(LOG_WARN, "FCC: Server response timeout (%d ms), falling back to multicast", FCC_TIMEOUT_SIGNALING_MS);
-      if (fcc->state == FCC_STATE_REQUESTED) {
-        fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Signaling timeout");
-      } else {
-        fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "First unicast packet timeout");
-      }
-      mcast_session_join(&ctx->mcast, ctx);
+      fcc_fallback_to_multicast(ctx, fcc->state == FCC_STATE_REQUESTED ? "Signaling timeout"
+                                                                       : "First unicast packet timeout");
     }
   } else if (fcc->state == FCC_STATE_UNICAST_ACTIVE || fcc->state == FCC_STATE_MCAST_REQUESTED) {
     /* Already receiving unicast, check for stream interruption */
@@ -362,8 +373,7 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
              "FCC: Unicast stream interrupted (%.1f seconds), falling back "
              "to multicast",
              FCC_TIMEOUT_UNICAST_SEC);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Unicast interrupted");
-      mcast_session_join(&ctx->mcast, ctx);
+      fcc_fallback_to_multicast(ctx, "Unicast interrupted");
     }
 
     /* Check if we've been waiting too long for sync notification */

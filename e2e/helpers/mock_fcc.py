@@ -189,6 +189,13 @@ class MockFCCServer:
         Optional Telecom media port returned in the FCC response.
     telecom_fcc_ip : str | None
         Optional Telecom FCC IP returned in the FCC response.
+    telecom_echo_client_port : bool
+        Return the requesting client's port as the Telecom media port, like
+        servers that echo the request field instead of announcing their
+        unicast source port.
+    send_unicast : bool
+        Start the unicast stream after accepting a request. Set to False to
+        simulate a unicast burst that never reaches the client.
     """
 
     def __init__(
@@ -205,6 +212,8 @@ class MockFCCServer:
         telecom_signal_port: int = 0,
         telecom_media_port: int = 0,
         telecom_fcc_ip: str | None = None,
+        telecom_echo_client_port: bool = False,
+        send_unicast: bool = True,
     ):
         self.port = port or find_free_udp_port()
         self.mcast_addr = mcast_addr
@@ -218,6 +227,8 @@ class MockFCCServer:
         self.telecom_signal_port = telecom_signal_port
         self.telecom_media_port = telecom_media_port
         self.telecom_fcc_ip = telecom_fcc_ip
+        self.telecom_echo_client_port = telecom_echo_client_port
+        self.send_unicast = send_unicast
 
         self._mcast_ip_be = socket.inet_aton(mcast_addr)
         self._sock: socket.socket | None = None
@@ -307,14 +318,14 @@ class MockFCCServer:
             resp = _build_telecom_response(
                 self._mcast_ip_be,
                 signal_port=self.telecom_signal_port,
-                media_port=self.telecom_media_port,
+                media_port=client_addr[1] if self.telecom_echo_client_port else self.telecom_media_port,
                 fcc_ip=telecom_fcc_ip,
             )
 
         for _ in range(3):
             self._sock.sendto(resp, client_addr)
 
-        if self.redirect_to is not None:
+        if self.redirect_to is not None or not self.send_unicast:
             return
 
         # Start unicast sender in a separate thread so the receive loop

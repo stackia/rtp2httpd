@@ -186,8 +186,7 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
            "FCC (Huawei): Server response error (result=%u), falling back to "
            "multicast",
            result_code);
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Server error");
-    mcast_session_join(&ctx->mcast, ctx);
+    fcc_fallback_to_multicast(ctx, "Server error");
     return 0;
   }
 
@@ -195,14 +194,12 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
     /* No need for unicast, join multicast immediately */
     logger(LOG_DEBUG, "FCC Response: FMT=6, result=%u, type=%u", result_code, type);
     logger(LOG_INFO, "FCC (Huawei): Server says no unicast needed, joining multicast");
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "No unicast needed");
-    mcast_session_join(&ctx->mcast, ctx);
+    fcc_fallback_to_multicast(ctx, "No unicast needed");
   } else if (type == 2) {
     /* Server will send unicast stream */
     if (buf_len < 24) {
       logger(LOG_WARN, "FCC (Huawei): response too short for unicast fields (%d bytes)", buf_len);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Short response");
-      mcast_session_join(&ctx->mcast, ctx);
+      fcc_fallback_to_multicast(ctx, "Short response");
       return 0;
     }
 
@@ -293,8 +290,7 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
     /* Redirect to new server */
     if (buf_len < 36) {
       logger(LOG_WARN, "FCC (Huawei): response too short for redirect fields (%d bytes)", buf_len);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Short response");
-      mcast_session_join(&ctx->mcast, ctx);
+      fcc_fallback_to_multicast(ctx, "Short response");
       return 0;
     }
 
@@ -313,8 +309,7 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
     fcc->redirect_count++;
     if (fcc->redirect_count > FCC_MAX_REDIRECTS) {
       logger(LOG_WARN, "FCC (Huawei): Too many redirects (%d), falling back to multicast", fcc->redirect_count);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Too many redirects");
-      mcast_session_join(&ctx->mcast, ctx);
+      fcc_fallback_to_multicast(ctx, "Too many redirects");
       return 0;
     }
 
@@ -338,8 +333,7 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
   } else {
     logger(LOG_DEBUG, "FCC Response: FMT=6, result=%u, type=%u", result_code, type);
     logger(LOG_WARN, "FCC (Huawei): Unsupported type=%u, falling back to multicast", type);
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Unsupported type");
-    mcast_session_join(&ctx->mcast, ctx);
+    fcc_fallback_to_multicast(ctx, "Unsupported type");
   }
 
   return 0;

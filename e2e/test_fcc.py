@@ -6,6 +6,7 @@ that accepts requests and streams unicast RTP data before transitioning
 to multicast.
 """
 
+import socket
 import time
 
 import pytest
@@ -199,6 +200,41 @@ class TestTelecomFCC:
             sender.stop()
 
         assert fcc.terminations_received >= 1, "Expected at least one FCC termination packet"
+
+    def test_fcc_media_port_echo_warns(self, r2h_binary):
+        """A media port equal to our local port is treated as unannounced and logged as a warning."""
+        mcast_port = find_free_udp_port()
+        r2h = R2HProcess(
+            r2h_binary,
+            find_free_port(),
+            extra_args=["-v", "4", "-m", "100", "-r", LOOPBACK_IF],
+        )
+        fcc = MockFCCServer(
+            mcast_addr=MCAST_ADDR,
+            protocol="telecom",
+            unicast_pps=300,
+            sync_after=0,
+            telecom_echo_client_port=True,
+        )
+        r2h.start()
+        fcc.start()
+        try:
+            assert r2h.port is not None
+            status, _, body = stream_get(
+                "127.0.0.1",
+                r2h.port,
+                f"/rtp/{MCAST_ADDR}:{mcast_port}?fcc=127.0.0.1:{fcc.port}",
+                read_bytes=4096,
+                timeout=_FCC_STREAM_TIMEOUT,
+            )
+            assert status == 200
+            assert len(body) > 0, "Expected unicast data despite the echoed media port"
+            log = r2h.read_log()
+            assert "Server returned our local port" in log
+            assert "Server provided new media port" not in log
+        finally:
+            fcc.stop()
+            r2h.stop()
 
 
 # ---------------------------------------------------------------------------
@@ -440,6 +476,44 @@ class TestFCCFallback:
             assert headers["r2h-fcc-type"] == "telecom"
             assert headers["r2h-fcc-status"] == "fallback"
         finally:
+            sender.stop()
+
+    @pytest.mark.parametrize("protocol", ["telecom", "huawei"])
+    def test_fcc_unicast_timeout_terminates_server_stream(self, shared_r2h, protocol):
+        """Falling back after unicast never arrives tells the server to stop while the client is still connected."""
+        mcast_port = find_free_udp_port()
+        sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=200)
+        sender.start()
+
+        fcc = MockFCCServer(mcast_addr=MCAST_ADDR, protocol=protocol, send_unicast=False)
+        fcc.start()
+        sock = None
+        try:
+            path = f"/rtp/{MCAST_ADDR}:{mcast_port}?fcc=127.0.0.1:{fcc.port}"
+            if protocol == "huawei":
+                path += "&fcc-type=huawei"
+            sock = socket.create_connection(("127.0.0.1", shared_r2h.port), timeout=_FCC_STREAM_TIMEOUT)
+            sock.sendall(f"GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n".encode())
+
+            data = b""
+            deadline = time.monotonic() + _FCC_STREAM_TIMEOUT
+            while (fcc.terminations_received == 0 or len(data) < 4096) and time.monotonic() < deadline:
+                sock.settimeout(0.2)
+                try:
+                    chunk = sock.recv(4096)
+                except TimeoutError:
+                    continue
+                assert chunk, "Stream closed before the FCC termination was observed"
+                data += chunk
+
+            assert b" 200 " in data.split(b"\r\n", 1)[0], data[:120]
+            assert len(data) >= 4096, "Expected multicast fallback to deliver data"
+            assert fcc.requests_received >= 1
+            assert fcc.terminations_received >= 1, "Expected termination while the client is still connected"
+        finally:
+            if sock is not None:
+                sock.close()
+            fcc.stop()
             sender.stop()
 
     def test_fcc_head_returns_static_metadata_without_request(self, shared_r2h):
