@@ -107,6 +107,7 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 ### 其他
 
 - `-S, --video-snapshot` - 启用视频快照功能 (默认: 关闭)
+- `   --hlg-fix` - 对 HEVC VUI 明确为 BT.2020/HLG 的流，把 ATC SEI 的 transfer_characteristics 0 改写为 18；SDR、PQ 和未标注流不改 (默认: 关闭)
 - `-F, --ffmpeg-path <路径>` - FFmpeg 可执行文件路径 (默认: ffmpeg)
 - `-A, --ffmpeg-args <参数>` - FFmpeg 额外参数 (默认: -hwaccel none)
 - `-h, --help` - 显示帮助信息
@@ -245,6 +246,9 @@ rtsp-stun-server = stun.miwifi.com
 # 启用视频快照功能（默认: no）
 # 启用后可通过 `snapshot=1` 查询参数获取视频流的实时快照
 video-snapshot = no
+
+# 对 HEVC VUI 明确为 BT.2020/HLG 的流，把 ATC SEI 的 transfer_characteristics 0 改写为 18（默认: no）
+hlg-fix = no
 
 # FFmpeg 可执行文件路径（默认: ffmpeg，使用系统 PATH）
 # 如果 ffmpeg 不在 PATH 中或想使用特定版本，请指定完整路径

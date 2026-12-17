@@ -20,6 +20,9 @@
 
 #define STREAM_PLAYBACK_RANGE_SIZE 256
 
+/* Optional per-stream HLG ATC-SEI rewrite state (see hlgfix.c). */
+struct hlgfix_ctx;
+
 /* Return values of stream_handle_fd_event() / rtsp_handle_socket_event(). */
 #define STREAM_EVENT_OK 0
 #define STREAM_EVENT_CLOSE (-1)
@@ -118,6 +121,9 @@ typedef struct stream_context_s {
 
   /* Snapshot context */
   snapshot_context_t snapshot;
+
+  /* HLG ATC-SEI rewrite context - NULL when --hlg-fix is off */
+  struct hlgfix_ctx *hlg;
 } stream_context_t;
 
 /* Shared multicast parsing uses the same validation and metadata rules. */

@@ -93,6 +93,9 @@ typedef struct {
   /* Video snapshot settings */
   int video_snapshot; /* Enable video snapshot feature (0=off, 1=on) */
 
+  /* HLG ATC-SEI auto-detect rewrite (--hlg-fix) */
+  int hlg_fix; /* Enable HLG ATC-SEI probe/rewrite (0=off, 1=on) */
+
   /* Status page settings */
   char *status_page_path;  /* Absolute HTTP path for status page (leading slash) */
   char *status_page_route; /* Status page path without leading slash (may be

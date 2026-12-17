@@ -107,6 +107,7 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 ### Other Options
 
 - `-S, --video-snapshot` - Enable video snapshot feature (default: disabled)
+- `   --hlg-fix` - Rewrite ATC SEI transfer_characteristics 0 to 18 only when the HEVC VUI is explicitly BT.2020/HLG; SDR, PQ and unspecified streams are untouched (default: disabled)
 - `-F, --ffmpeg-path <path>` - Path to FFmpeg executable (default: ffmpeg)
 - `-A, --ffmpeg-args <args>` - Additional FFmpeg arguments (default: -hwaccel none)
 - `-h, --help` - Show help information
@@ -247,6 +248,10 @@ rtsp-stun-server = stun.miwifi.com
 # Enable video snapshot feature (default: no)
 # When enabled, you can get real-time snapshots of video streams via the `snapshot=1` query parameter
 video-snapshot = no
+
+# Rewrite ATC SEI transfer_characteristics 0 to 18 for HEVC streams whose
+# VUI is explicitly BT.2020/HLG (default: no)
+hlg-fix = no
 
 # Path to FFmpeg executable (default: ffmpeg, uses system PATH)
 # If ffmpeg is not in PATH or you want to use a specific version, specify the full path
