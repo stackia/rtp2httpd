@@ -315,6 +315,9 @@ class TestFCCMulticastSwitch:
             log = r2h.read_log()
             assert f"MCAST_REQUESTED -> MCAST_ACTIVE ({reason})" in log
             assert "Unicast stream interrupted" not in log
+            if reason == "Reached termination sequence":
+                # The drained hole is reported once, tagged with the reorder owner.
+                assert "RTP reorder (client): Lost 1 packet (seq " in log
             assert switch_delay < 0.8, f"Switch took {switch_delay:.2f}s after termination"
         finally:
             if sock is not None:
@@ -562,6 +565,7 @@ class TestFCCFallback:
             assert headers["r2h-upstream-payload"] == "mp2t-rtp"
             assert headers["r2h-fcc-type"] == "telecom"
             assert headers["r2h-fcc-status"] == "fallback"
+            assert f"Server response timeout (80 ms) from 127.0.0.1:{dead_fcc_port}" in shared_r2h.read_log()
         finally:
             sender.stop()
 
@@ -583,6 +587,7 @@ class TestFCCFallback:
             assert len(data) >= 4096, "Expected multicast fallback to deliver data"
             assert fcc.requests_received >= 1
             assert fcc.terminations_received >= 1, "Expected termination while the client is still connected"
+            assert "accepted the request but no unicast arrived within 80 ms" in shared_r2h.read_log()
         finally:
             if sock is not None:
                 sock.close()

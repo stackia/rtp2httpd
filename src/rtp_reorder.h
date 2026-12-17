@@ -39,6 +39,11 @@ typedef struct rtp_reorder_s {
   /* Optional shared-source output. NULL preserves per-client delivery. */
   int (*deliver)(void *arg, buffer_ref_t *buf);
   void *deliver_arg;
+  const char *name; /* Log label: "client" or "multicast source" */
+  /* Current run of lost sequences, logged as one line once the run ends */
+  uint16_t lost_first;
+  uint16_t lost_last;
+  uint32_t lost_run;
 } rtp_reorder_t;
 
 /**

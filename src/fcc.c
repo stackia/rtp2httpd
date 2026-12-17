@@ -10,6 +10,7 @@
 #include "stream.h"
 #include "utils.h"
 #include "worker.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
@@ -401,9 +402,24 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
   if (fcc->state == FCC_STATE_REQUESTED || fcc->state == FCC_STATE_UNICAST_PENDING) {
     /* Signaling phase - waiting for server response */
     if (elapsed_ms >= FCC_TIMEOUT_SIGNALING_MS) {
-      logger(LOG_WARN, "FCC: Server response timeout (%d ms), falling back to multicast", FCC_TIMEOUT_SIGNALING_MS);
-      return fcc_fallback_to_multicast(ctx, fcc->state == FCC_STATE_REQUESTED ? "Signaling timeout"
-                                                                              : "First unicast packet timeout");
+      char server[INET_ADDRSTRLEN] = "?";
+      if (fcc->fcc_server) {
+        inet_ntop(AF_INET, &fcc->fcc_server->sin_addr, server, sizeof(server));
+      }
+      if (fcc->state == FCC_STATE_REQUESTED) {
+        /* No signaling reply at all: the request or reply did not get through */
+        logger(LOG_WARN,
+               "FCC: Server response timeout (%d ms) from %s:%u, falling back to multicast; check the FCC address "
+               "and the route/upstream interface to it",
+               FCC_TIMEOUT_SIGNALING_MS, server, fcc->fcc_server ? ntohs(fcc->fcc_server->sin_port) : 0);
+        return fcc_fallback_to_multicast(ctx, "Signaling timeout");
+      }
+      /* Server accepted but unicast never arrived: usually dropped by a firewall/NAT */
+      logger(LOG_WARN,
+             "FCC: Server %s accepted the request but no unicast arrived within %d ms, falling back to multicast; "
+             "a firewall/NAT may be dropping it (allow inbound UDP to fcc-listen-port-range)",
+             server, FCC_TIMEOUT_SIGNALING_MS);
+      return fcc_fallback_to_multicast(ctx, "First unicast packet timeout");
     }
   } else if (fcc->state == FCC_STATE_UNICAST_ACTIVE || fcc->state == FCC_STATE_MCAST_REQUESTED) {
     /* After termination the server stops at the requested sequence; if the last packets were

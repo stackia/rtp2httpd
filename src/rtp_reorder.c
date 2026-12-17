@@ -34,10 +34,38 @@ int rtp_reorder_init(rtp_reorder_t *r, int use_fec) {
     return -1;
   }
 
+  r->name = "client";
   r->initialized = 1;
   /* phase starts at 0, transitions to 1 (collecting) then 2 (active)
    * when packets arrive */
   return 0;
+}
+
+/* Log the pending run of lost packets as a single line */
+static void loss_log_flush(rtp_reorder_t *r) {
+  if (!r->lost_run)
+    return;
+  if (r->lost_run == 1) {
+    logger(LOG_DEBUG, "RTP reorder (%s): Lost 1 packet (seq %u)", r->name, r->lost_first);
+  } else {
+    logger(LOG_DEBUG, "RTP reorder (%s): Lost %u packets (seq %u-%u)", r->name, r->lost_run, r->lost_first,
+           r->lost_last);
+  }
+  r->lost_run = 0;
+}
+
+/* Record a skipped sequence. Consecutive skips across calls (a large gap is
+ * skipped one slot per arriving packet) extend the same run. */
+static void loss_note(rtp_reorder_t *r, uint16_t seq) {
+  if (r->lost_run && seq == (uint16_t)(r->lost_last + 1)) {
+    r->lost_last = seq;
+    r->lost_run++;
+    return;
+  }
+  loss_log_flush(r);
+  r->lost_first = seq;
+  r->lost_last = seq;
+  r->lost_run = 1;
 }
 
 void rtp_reorder_cleanup(rtp_reorder_t *r) {
@@ -45,6 +73,8 @@ void rtp_reorder_cleanup(rtp_reorder_t *r) {
   if (!r->initialized) {
     return;
   }
+
+  loss_log_flush(r);
 
   if (r->slots) {
     for (int i = 0; i < r->window_size; i++) {
@@ -69,6 +99,8 @@ void rtp_reorder_cleanup(rtp_reorder_t *r) {
 
 /* Deliver single packet from buffer_ref */
 static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *conn, int is_snapshot) {
+  if (unlikely(r->lost_run))
+    loss_log_flush(r);
   if (r->deliver)
     return r->deliver(r->deliver_arg, buf);
   if (is_snapshot) {
@@ -125,7 +157,7 @@ static int flush_consecutive(rtp_reorder_t *r, connection_t *conn, int is_snapsh
   }
 
   if (log_recovery && flushed > 1) {
-    logger(LOG_DEBUG, "RTP reorder: Recovered %d out-of-order packets (seq %u-%u)", flushed, start_seq,
+    logger(LOG_DEBUG, "RTP reorder (%s): Recovered %d out-of-order packets (seq %u-%u)", r->name, flushed, start_seq,
            (uint16_t)(r->base_seq - 1));
   }
 
@@ -143,7 +175,6 @@ static int force_flush_until(rtp_reorder_t *r, uint16_t target_seq, connection_t
                              fec_context_t *fec) {
   int total_bytes = 0;
   int lost_count = 0;
-  uint16_t start_seq = r->base_seq;
 
   while ((int16_t)(target_seq - r->base_seq) >= r->window_size) {
     int slot = r->base_seq & r->window_mask;
@@ -157,18 +188,15 @@ static int force_flush_until(rtp_reorder_t *r, uint16_t target_seq, connection_t
       r->slots[slot] = NULL;
       r->count--;
     } else {
+      loss_note(r, r->base_seq);
       lost_count++;
     }
 
     r->base_seq++;
   }
 
-  if (lost_count > 0) {
-    logger(LOG_DEBUG, "RTP reorder: Packet loss at seq %u (target=%u)", start_seq, target_seq);
-    /* Update FEC statistics */
-    if (fec) {
-      fec->packets_lost += lost_count;
-    }
+  if (lost_count > 0 && fec) {
+    fec->packets_lost += lost_count;
   }
 
   return total_bytes;
@@ -213,7 +241,8 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
     if (r->count >= RTP_REORDER_INIT_COLLECT) {
       r->phase = 2; /* Enter active phase */
 
-      logger(LOG_DEBUG, "RTP reorder: Init complete, base_seq=%u (%d packets collected)", r->base_seq, r->count);
+      logger(LOG_DEBUG, "RTP reorder (%s): Init complete, base_seq=%u (%d packets collected)", r->name, r->base_seq,
+             r->count);
 
       /* Flush consecutive from base_seq (already the minimum)
        * Don't log "Recovered" - this is normal init, not reordering */
@@ -312,7 +341,6 @@ int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec
   int total_bytes = 0;
   int lost_count = 0;
   int keep_for_fec = fec && fec_is_enabled(fec);
-  uint16_t start_seq = r->base_seq;
 
   /* count tracks undelivered packets; delivered ones may stay in slots for FEC,
    * so match the slot's sequence before delivering. */
@@ -330,19 +358,17 @@ int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec
       }
       r->count--;
     } else {
+      loss_note(r, r->base_seq);
       lost_count++;
     }
     r->base_seq++;
   }
 
   r->phase = 2;
+  loss_log_flush(r);
 
-  if (lost_count > 0) {
-    logger(LOG_DEBUG, "RTP reorder: Drained seq %u-%u, skipped %d missing packets", start_seq,
-           (uint16_t)(r->base_seq - 1), lost_count);
-    if (fec) {
-      fec->packets_lost += lost_count;
-    }
+  if (lost_count > 0 && fec) {
+    fec->packets_lost += lost_count;
   }
 
   return total_bytes;

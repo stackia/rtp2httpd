@@ -45,6 +45,9 @@ class MulticastSender:
     *ts_per_rtp* controls how many 188-byte TS null packets are packed
     into each RTP datagram.  Real IPTV typically uses 7 TS/RTP which,
     at ~190 pps, produces roughly 2 Mbps of payload.
+
+    *skip_seqs* lists RTP sequence numbers that are never sent, simulating
+    packet loss.
     """
 
     def __init__(
@@ -57,6 +60,7 @@ class MulticastSender:
         unique_payloads: bool = False,
         send_duplicates: bool = False,
         encapsulate_rtp: bool = True,
+        skip_seqs: range | set[int] | None = None,
     ):
         self.addr = addr
         self.port = port or find_free_udp_port()
@@ -66,6 +70,7 @@ class MulticastSender:
         self.unique_payloads = unique_payloads
         self.send_duplicates = send_duplicates
         self.encapsulate_rtp = encapsulate_rtp
+        self.skip_seqs = skip_seqs or ()
         self._payload = TS_NULL_PACKET * ts_per_rtp
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -96,7 +101,9 @@ class MulticastSender:
                 payload = self._payload
             pkt = make_rtp_packet(seq, ts, payload=payload) if self.encapsulate_rtp else payload
 
-            if self.reorder_distance > 1:
+            if seq in self.skip_seqs:
+                pass
+            elif self.reorder_distance > 1:
                 buf.append(pkt)
                 if len(buf) >= self.reorder_distance:
                     for p in reversed(buf):

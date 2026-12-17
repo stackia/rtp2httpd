@@ -477,6 +477,31 @@ class TestRTPReorder:
         finally:
             sender.stop()
 
+    def test_reorder_logs_one_summary_per_loss_run(self, r2h_binary):
+        """A gap is logged once with its size and range, tagged with the reorder owner."""
+        mcast_port = find_free_udp_port()
+        r2h = R2HProcess(r2h_binary, find_free_port(), extra_args=["-v", "4", "-m", "100", "-r", LOOPBACK_IF])
+        sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=400, skip_seqs=range(400, 500))
+        r2h.start()
+        sender.start()
+        try:
+            assert r2h.port is not None
+            status, _, body = stream_get(
+                "127.0.0.1",
+                r2h.port,
+                f"/rtp/{MCAST_ADDR}:{mcast_port}",
+                read_bytes=1_200_000,
+                timeout=_MCAST_STREAM_TIMEOUT,
+            )
+            assert status == 200
+            assert len(body) >= 1_000_000, "Stream ended before the gap was passed"
+            loss_lines = [line for line in r2h.read_log().splitlines() if "RTP reorder" in line and "Lost" in line]
+            assert len(loss_lines) == 1, loss_lines
+            assert loss_lines[0].endswith("RTP reorder (multicast source): Lost 100 packets (seq 400-499)")
+        finally:
+            sender.stop()
+            r2h.stop()
+
     def test_reorder_preserves_sequence_order(self, multicast_r2h):
         """Markers embedded in TS payloads must arrive in RTP sequence order."""
         mcast_port = find_free_udp_port()

@@ -140,9 +140,10 @@ Then you need to configure port forwarding on the upstream router to forward thi
 3. **Check logs**:
 
    - `FCC: Unicast stream started successfully` indicates that the FCC address is valid and the unicast stream was successfully received.
-   - `FCC: Server response timeout (80 ms), falling back to multicast` has two possible causes:
+   - `FCC: Server response timeout (80 ms) from <IP>:<port>, falling back to multicast` means the FCC server did not respond at all. There are two possible causes:
      1. The FCC address is invalid.
      2. Your network configuration is incorrect, preventing connection to the FCC server. Generally, you must obtain an IPTV internal IP via DHCP/IPoE/PPPoE and enable the rtp2httpd `--upstream-interface-fcc` or `--upstream-interface` option to specify the IPTV interface before you can access FCC. Please use tools such as ping/traceroute to diagnose.
+   - `FCC: Server <IP> accepted the request but no unicast arrived within 80 ms, falling back to multicast` means the FCC server accepted the request, but the unicast stream did not reach rtp2httpd. Usually a firewall or NAT is dropping it. Even if the device running rtp2httpd has an IPTV internal IP directly, its own firewall may still drop it. See NAT Traversal Configuration above: set `fcc-listen-port-range` and allow inbound UDP to that port range.
 
 ## Related Documentation
 
