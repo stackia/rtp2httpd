@@ -123,6 +123,15 @@ endif()
 
 target_compile_options(rtp2httpd PRIVATE ${WARN_FLAGS})
 
+# ── Optional features ──────────────────────────────────────────────
+option(ENABLE_WEB_PLAYER "Embed the built-in web player" ON)
+
+if(ENABLE_WEB_PLAYER)
+  target_compile_definitions(rtp2httpd PRIVATE ENABLE_WEB_PLAYER=1)
+else()
+  target_compile_definitions(rtp2httpd PRIVATE ENABLE_WEB_PLAYER=0)
+endif()
+
 # ── Build type default ──────────────────────────────────────────────
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
@@ -177,5 +186,6 @@ message(STATUS "  Platform:       ${CMAKE_SYSTEM_NAME}")
 message(STATUS "  Compiler:       ${CMAKE_C_COMPILER_ID} ${CMAKE_C_COMPILER_VERSION}")
 message(STATUS "  Build type:     ${CMAKE_BUILD_TYPE}")
 message(STATUS "  Aggressive opt: ${ENABLE_AGGRESSIVE_OPT}")
+message(STATUS "  Web player:     ${ENABLE_WEB_PLAYER}")
 message(STATUS "  Install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "")

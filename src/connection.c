@@ -998,12 +998,14 @@ int connection_route_and_start(connection_t *c) {
     return 0;
   }
 
+#if ENABLE_WEB_PLAYER
   const char *player_manifest_route = "player.webmanifest";
   size_t player_manifest_route_len = strlen(player_manifest_route);
   if (player_manifest_route_len == path_len && strncmp(service_path, player_manifest_route, path_len) == 0) {
     handle_web_app_manifest(c, true);
     return 0;
   }
+#endif
 
   const char *status_route = config.status_page_route ? config.status_page_route : "status";
   size_t status_route_len = strlen(status_route);
@@ -1025,6 +1027,7 @@ int connection_route_and_start(connection_t *c) {
     return 0;
   }
 
+#if ENABLE_WEB_PLAYER
   /* Handle player page */
   const char *player_route = config.player_page_route ? config.player_page_route : "player";
   size_t player_route_len = strlen(player_route);
@@ -1032,6 +1035,7 @@ int connection_route_and_start(connection_t *c) {
     handle_embedded_file(c, "/player.html");
     return 0;
   }
+#endif
 
   /* Handle /playlist.m3u request */
   const char *playlist_route = "playlist.m3u";

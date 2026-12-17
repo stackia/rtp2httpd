@@ -8,6 +8,13 @@ import { gzipSync } from "node:zlib";
 
 const GZIP_HEADER_OS_OFFSET = 9;
 const GZIP_OS_UNIX = 3;
+const VITE_MANIFEST_PATH = join(".vite", "manifest.json");
+
+// Vite entries that can be compiled out. Files reachable only from these entries are
+// wrapped in `#if <macro>` so the committed header serves full and reduced builds alike.
+const OPTIONAL_ENTRIES = {
+  "player.html": "ENABLE_WEB_PLAYER",
+};
 
 function usage() {
   console.error("Usage: node embed-dist.js <dist-dir> <output.h>");
@@ -89,6 +96,11 @@ function scanDirectory(dir, baseDir = dir) {
   const entries = readdirSync(dir).sort();
 
   for (const entry of entries) {
+    // Skip build metadata such as .vite/manifest.json
+    if (entry.startsWith(".")) {
+      continue;
+    }
+
     const fullPath = join(dir, entry);
     const stat = statSync(fullPath);
 
@@ -105,6 +117,77 @@ function scanDirectory(dir, baseDir = dir) {
   }
 
   return files;
+}
+
+function loadViteManifest(distDir) {
+  const manifestPath = join(distDir, VITE_MANIFEST_PATH);
+  try {
+    return JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (error) {
+    console.error(`Failed to read Vite manifest ${manifestPath}: ${error.message}`);
+    console.error("Build the Web UI with `pnpm run web-ui:build` so the manifest is generated.");
+    exit(1);
+  }
+}
+
+function collectEntryFiles(manifest, entryKey) {
+  const files = new Set();
+  const visited = new Set();
+
+  const visit = (key) => {
+    const chunk = manifest[key];
+    if (!chunk || visited.has(key)) {
+      return;
+    }
+    visited.add(key);
+    files.add(`/${chunk.file}`);
+    for (const file of [...(chunk.css ?? []), ...(chunk.assets ?? [])]) {
+      files.add(`/${file}`);
+    }
+    for (const imported of [...(chunk.imports ?? []), ...(chunk.dynamicImports ?? [])]) {
+      visit(imported);
+    }
+  };
+
+  visit(entryKey);
+  // HTML entries are emitted at the same relative path as their source
+  if (manifest[entryKey].src?.endsWith(".html")) {
+    files.add(`/${manifest[entryKey].src}`);
+  }
+  return files;
+}
+
+// Map each file path to the macro guarding it. Files used by any non-optional entry,
+// or by optional entries with different macros, stay unconditional.
+function resolveFileGuards(manifest) {
+  const entryKeys = Object.keys(manifest).filter((key) => manifest[key].isEntry);
+  const macrosByFile = new Map();
+
+  for (const key of Object.keys(OPTIONAL_ENTRIES)) {
+    if (!entryKeys.includes(key)) {
+      console.error(`Optional entry ${key} not found in Vite manifest`);
+      exit(1);
+    }
+  }
+
+  for (const key of entryKeys) {
+    const macro = OPTIONAL_ENTRIES[key] ?? null;
+    for (const file of collectEntryFiles(manifest, key)) {
+      if (!macrosByFile.has(file)) {
+        macrosByFile.set(file, new Set());
+      }
+      macrosByFile.get(file).add(macro);
+    }
+  }
+
+  const guards = new Map();
+  for (const [file, macros] of macrosByFile) {
+    const [macro] = macros;
+    if (macros.size === 1 && macro !== null) {
+      guards.set(file, macro);
+    }
+  }
+  return guards;
 }
 
 function sanitizeVarName(path) {
@@ -124,6 +207,7 @@ function main() {
   console.log(`Scanning directory: ${distDir}`);
   const files = scanDirectory(distDir);
   console.log(`Found ${files.length} files`);
+  const fileGuards = resolveFileGuards(loadViteManifest(distDir));
 
   const embeddedFiles = [];
   let totalCompressedSize = 0;
@@ -137,6 +221,7 @@ function main() {
     const varName = sanitizeVarName(file.path);
     const mimeType = getMimeType(file.path);
     const etag = file.hasHash || !gzipEncoded ? null : generateEtag(embeddedContent);
+    const guard = fileGuards.get(file.path) ?? null;
 
     totalOriginalSize += content.length;
     totalCompressedSize += embeddedContent.length;
@@ -149,11 +234,13 @@ function main() {
       content: embeddedContent,
       hasHash: file.hasHash,
       gzipEncoded,
+      guard,
     });
 
     const cacheType = file.hasHash ? "immutable" : gzipEncoded ? "etag" : "runtime";
+    const guardLabel = guard ? `, ${guard}` : "";
     console.log(
-      `  ${file.path} (${(content.length / 1000).toFixed(1)}KB → ${(embeddedContent.length / 1000).toFixed(1)}KB, ${cacheType})`,
+      `  ${file.path} (${(content.length / 1000).toFixed(1)}KB → ${(embeddedContent.length / 1000).toFixed(1)}KB, ${cacheType}${guardLabel})`,
     );
   }
 
@@ -173,23 +260,27 @@ function main() {
     "",
     "/* Embedded web files - auto-generated, do not edit manually */",
     "",
+    "/* embedded_file_t and feature macro defaults */",
+    '#include "embedded_web.h"',
+    "",
   ];
 
   // Declare data arrays for each file
   for (const file of embeddedFiles) {
+    if (file.guard) {
+      lines.push(`#if ${file.guard}`);
+    }
     lines.push(
       `/* ${file.path} (${(file.content.length / 1000).toFixed(1)}KB ${file.gzipEncoded ? "gzipped" : "plain"}) */`,
     );
     lines.push(`static const uint8_t ${file.varName}[] = {`);
     lines.push(formatByteArray(file.content));
     lines.push("};");
+    if (file.guard) {
+      lines.push(`#endif /* ${file.guard} */`);
+    }
     lines.push("");
   }
-
-  // Include embedded_web.h for the type definition
-  lines.push("/* Include embedded_web.h for embedded_file_t definition */");
-  lines.push('#include "embedded_web.h"');
-  lines.push("");
 
   // Define the array
   lines.push("static const embedded_file_t embedded_files[] = {");
@@ -197,14 +288,20 @@ function main() {
     const etagStr = file.etag ? file.etag : "NULL";
     const hasHashStr = file.hasHash ? "true" : "false";
     const gzipEncodedStr = file.gzipEncoded ? "true" : "false";
+    if (file.guard) {
+      lines.push(`#if ${file.guard}`);
+    }
     lines.push(
       `    {"${file.path}", "${file.mimeType}", ${etagStr}, ${file.varName}, sizeof(${file.varName}), ${hasHashStr}, ${gzipEncodedStr}},`,
     );
+    if (file.guard) {
+      lines.push("#endif");
+    }
   }
   lines.push("};");
   lines.push("");
 
-  lines.push(`#define EMBEDDED_FILES_COUNT ${embeddedFiles.length}`);
+  lines.push("#define EMBEDDED_FILES_COUNT (sizeof(embedded_files) / sizeof(embedded_files[0]))");
   lines.push("");
   lines.push("#endif /* EMBEDDED_WEB_DATA_H */");
   lines.push("");

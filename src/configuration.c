@@ -1,4 +1,5 @@
 #include "configuration.h"
+#include "embedded_web.h"
 #include "epg.h"
 #include "http.h"
 #include "m3u.h"
@@ -1250,7 +1251,11 @@ void usage(FILE *f, char *progname) {
   char *prog = basename(progname);
   fprintf(f, PACKAGE " - Multicast RTP to Unicast HTTP stream convertor\n"
                      "\n"
-                     "Version " VERSION "\n"
+                     "Version " VERSION
+#if !ENABLE_WEB_PLAYER
+                     " (without web player)"
+#endif
+                     "\n"
                      "\n"
                      "This program is free software; you can redistribute it and/or modify\n"
                      "it under the terms of the GNU General Public License version 2\n"

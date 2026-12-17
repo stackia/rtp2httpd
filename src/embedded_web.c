@@ -58,7 +58,7 @@ static void init_embedded_files_map(void) {
     hashmap_set(embedded_files_map, &embedded_files[i]);
   }
 
-  logger(LOG_DEBUG, "Initialized embedded files hashmap with %d files", EMBEDDED_FILES_COUNT);
+  logger(LOG_DEBUG, "Initialized embedded files hashmap with %zu files", EMBEDDED_FILES_COUNT);
 }
 
 /**

@@ -6,6 +6,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Built-in web player (player page, its manifest and player-only assets).
+ * CMake sets this from the ENABLE_WEB_PLAYER option. */
+#ifndef ENABLE_WEB_PLAYER
+#define ENABLE_WEB_PLAYER 1
+#endif
+
 /* Embedded file structure */
 typedef struct {
   const char *path;
