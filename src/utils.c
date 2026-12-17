@@ -505,6 +505,80 @@ int parse_host_port(const char *input, char *host, size_t host_size, int *port) 
   return 0;
 }
 
+static int url_match_pct_escape(const char *p, char hex_hi, char hex_lo) {
+  return p[0] == '%' && p[1] == hex_hi && (p[2] == hex_lo || p[2] == (char)(hex_lo + ('a' - 'A')));
+}
+
+int url_normalize_encoded_ipv6_authority(char *authority) {
+  char decoded[INET6_ADDRSTRLEN + 16];
+  char addr[INET6_ADDRSTRLEN];
+  struct in6_addr in6;
+  char *host;
+  char *closing;
+  size_t authority_len, host_len, out = 0, i;
+
+  if (!authority)
+    return 0;
+
+  authority_len = strcspn(authority, "/?#");
+  host = authority;
+  for (i = authority_len; i > 0; i--) {
+    if (authority[i - 1] == '@') {
+      host = authority + i;
+      break;
+    }
+  }
+  host_len = authority_len - (size_t)(host - authority);
+
+  if (host_len < 3 || !url_match_pct_escape(host, '5', 'B'))
+    return 0;
+
+  for (i = 0; i < host_len;) {
+    char c;
+    if (url_match_pct_escape(host + i, '5', 'B')) {
+      c = '[';
+      i += 3;
+    } else if (url_match_pct_escape(host + i, '5', 'D')) {
+      c = ']';
+      i += 3;
+    } else if (url_match_pct_escape(host + i, '3', 'A')) {
+      c = ':';
+      i += 3;
+    } else {
+      c = host[i++];
+    }
+    if (out + 1 >= sizeof(decoded))
+      return -1;
+    decoded[out++] = c;
+  }
+  decoded[out] = '\0';
+
+  /* Validate "[IPv6]" with an optional ":port" suffix */
+  closing = strchr(decoded, ']');
+  if (!closing || closing == decoded + 1 || (size_t)(closing - decoded - 1) >= sizeof(addr))
+    return -1;
+  memcpy(addr, decoded + 1, (size_t)(closing - decoded - 1));
+  addr[closing - decoded - 1] = '\0';
+  if (strchr(addr, '[') || inet_pton(AF_INET6, addr, &in6) != 1)
+    return -1;
+  if (closing[1] == ':') {
+    char *end = NULL;
+    long port;
+    if (closing[2] < '0' || closing[2] > '9')
+      return -1;
+    port = strtol(closing + 2, &end, 10);
+    if (*end != '\0' || port <= 0 || port > 65535)
+      return -1;
+  } else if (closing[1] != '\0') {
+    return -1;
+  }
+
+  /* Decoded form is strictly shorter; shift the remainder of the URL left */
+  memcpy(host, decoded, out);
+  memmove(host + out, host + host_len, strlen(host + host_len) + 1);
+  return 1;
+}
+
 void sockaddr_set_port(struct sockaddr *sa, uint16_t port) {
   if (!sa)
     return;

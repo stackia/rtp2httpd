@@ -209,6 +209,22 @@ void json_escape_string_to_buffer(const char *value, char *out, size_t out_size)
 int parse_host_port(const char *input, char *host, size_t host_size, int *port);
 
 /**
+ * Normalize a percent-encoded bracketed IPv6 authority in place.
+ *
+ * Some clients percent-encode the IPv6 brackets when following proxy URLs such
+ * as "/http/[2001:db8::1]:8080/path", producing "%5B2001:db8::1%5D:8080".
+ * Only the host[:port] part of the authority (after any userinfo, before the
+ * first '/', '?' or '#') is touched; %5B, %5D and %3A are decoded only when the
+ * host starts with %5B, and the result must be a valid "[IPv6]" literal with an
+ * optional numeric port. The path, query and userinfo are never decoded.
+ *
+ * @param authority Mutable string starting at the URL authority
+ * @return 1 if normalized, 0 if no encoded brackets were present,
+ *         -1 if the encoded authority is malformed (input left unchanged)
+ */
+int url_normalize_encoded_ipv6_authority(char *authority);
+
+/**
  * Set the port on a sockaddr (AF_INET or AF_INET6).
  *
  * @param sa Socket address

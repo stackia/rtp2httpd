@@ -1166,7 +1166,7 @@ static int merge_query_strings(const char *base_query, const char *override_quer
 service_t *service_create_from_http_url(const char *http_url) {
   service_t *result = NULL;
   char working_url[HTTP_URL_BUFFER_SIZE];
-  const char *url_part;
+  char *url_part;
   size_t url_len;
 
   /* Validate input. strnlen + memcpy avoids strncpy's NUL-fill of the rest of
@@ -1193,6 +1193,12 @@ service_t *service_create_from_http_url(const char *http_url) {
   /* Validate that we have at least a host */
   if (!url_part || url_part[0] == '\0' || url_part[0] == '/') {
     logger(LOG_ERROR, "HTTP proxy URL missing host: %s", http_url);
+    return NULL;
+  }
+
+  /* Accept percent-encoded IPv6 brackets (%5B...%5D) in the authority */
+  if (url_normalize_encoded_ipv6_authority(url_part) < 0) {
+    logger(LOG_ERROR, "HTTP proxy URL has invalid encoded IPv6 host: %s", http_url);
     return NULL;
   }
 
@@ -1312,6 +1318,12 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
 
   if (strlen(url_part) == 0) {
     logger(LOG_ERROR, "RTSP URL part is empty");
+    return NULL;
+  }
+
+  /* Accept percent-encoded IPv6 brackets (%5B...%5D) in the authority */
+  if (url_normalize_encoded_ipv6_authority(url_part) < 0) {
+    logger(LOG_ERROR, "RTSP URL has invalid encoded IPv6 host: %s", http_url);
     return NULL;
   }
 
