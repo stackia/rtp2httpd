@@ -61,6 +61,13 @@ Android 平台 IPTV 播放器，支持 M3U 播放列表、FCC 快速换台、EPG
 
 Windows 平台 IPTV 播放器，基于 libmpv 播放内核和 WPF 原生界面。支持 M3U 播放列表、FCC 快速切台、EPG 电子节目单、时移回看、UDP 组播优化、rtp2httpd [视频快照](../guide/video-snapshot.md) 等功能。
 
+#### 极光视界 Aurora TV
+
+- 项目地址：<https://github.com/heavenke/AuroraTV-Public>
+- 官网：<https://aurora-tv.com>
+
+基于原生 Android TV 开发的多媒体聚合播放平台，兼容 Android TV、机顶盒、手机、平板、车机，支持遥控器、键盘与触屏操作。直播支持 M3U/TXT 聚合、多线路切换、EPG 电子节目单（XMLTV、DIYP、超级直播格式）和回放时移，并针对 rtp2httpd 的 HTTP TS / FCC 快速换台做了专项适配。同时可接入飞牛影视、Emby、Jellyfin 等影视服务器、网盘和 TVBox 点播源。
+
 #### IPTV 影视 iptvys
 
 - 项目地址：<https://github.com/yydewf/iptvys/>
@@ -104,6 +111,12 @@ Windows 平台 IPTV 播放器，基于 libmpv 播放内核和 WPF 原生界面�
 - 项目地址：<https://github.com/mytv-android/IPTV-channels>
 
 基于 Docker 的 IPTV 订阅获取工具，针对四川电信，自动从 IPTV 内网获取节目地址和 EPG，并生成包含 FCC、FEC 和单播回看地址的 M3U 播放列表。
+
+#### luci-app-iptv-channels（四川电信）
+
+- 项目地址：<https://github.com/jiang7177/sciptv-channels>
+
+上述 IPTV-channels 的 OpenWrt LuCI 移植版，无需 Docker，直接在路由器上运行。通过 IPTV 线路向电信 EPG 服务器认证，抓取频道组播地址、时移回放地址和 FCC/FEC 参数，生成指向 rtp2httpd 的 M3U / TXT 播放列表和 XMLTV 节目单，并通过内置 HTTP 服务供播放器直接订阅。支持 LuCI 管理界面、定时自动更新，以及通过嗅探机顶盒认证流量自动获取认证参数。
 
 #### iptv-cd-telecom（四川电信）
 
