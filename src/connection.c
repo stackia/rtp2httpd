@@ -1349,28 +1349,42 @@ int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_
 
 /* Handle /playlist.m3u request - serve dynamically generated M3U playlist */
 static void handle_playlist_request(connection_t *c) {
+  char *base_url;
   char *playlist = NULL;
   size_t playlist_len;
   char extra_headers[512];
-  const char *etag;
+  char etag[33];
 
   if (!c)
     return;
 
-  /* Get ETag for the half-transformed playlist (for caching) */
-  etag = m3u_get_etag();
+  /* Base URL depends on Host/X-Forwarded-* and config; shared by ETag and body */
+  base_url = build_proxy_base_url(c->http_req->hostname, c->http_req->x_forwarded_host, c->http_req->x_forwarded_proto);
+  if (!base_url) {
+    logger(LOG_ERROR, "Failed to build base URL for M3U generation");
+    http_send_404(c);
+    return;
+  }
+
+  if (m3u_get_etag(base_url, etag, sizeof(etag)) != 0) {
+    /* No playlist available */
+    free(base_url);
+    http_send_404(c);
+    return;
+  }
 
   /* Check ETag and send 304 if it matches */
   if (http_check_etag_and_send_304(c, etag, "audio/x-mpegurl")) {
+    free(base_url);
     return;
   }
 
   /* Generate complete playlist dynamically */
-  playlist =
-      m3u_generate_playlist(c->http_req->hostname, c->http_req->x_forwarded_host, c->http_req->x_forwarded_proto);
+  playlist = m3u_generate_playlist(base_url);
+  free(base_url);
 
   if (!playlist) {
-    /* No playlist available or generation failed */
+    /* Generation failed */
     http_send_404(c);
     return;
   }

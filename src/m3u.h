@@ -17,9 +17,9 @@ typedef struct {
   int transformed_m3u_has_header;    /* 1 if #EXTM3U header was added, 0 otherwise
                                       */
 
-  /* ETag for transformed M3U playlist */
-  char transformed_m3u_etag[33];  /* MD5 hash as hex string */
-  int transformed_m3u_etag_valid; /* 1 if etag is valid, 0 otherwise */
+  /* MD5 of the transformed M3U buffer, recomputed only when the buffer changes */
+  uint8_t transformed_m3u_digest[16];
+  int transformed_m3u_digest_valid; /* 1 if digest is valid, 0 otherwise */
 } m3u_cache_t;
 
 /* Parse M3U content and create services
@@ -40,19 +40,21 @@ int m3u_is_header(const char *line);
  */
 const char *m3u_get_transformed_playlist(void);
 
-/* Generate complete M3U playlist dynamically based on request headers
- * host_header: HTTP Host header (can be NULL)
- * x_forwarded_host: X-Forwarded-Host header (can be NULL, only used when
- * xff=yes) x_forwarded_proto: X-Forwarded-Proto header (can be NULL, only used
- * when xff=yes) Returns: malloc'd complete M3U content with header and replaced
+/* Generate complete M3U playlist for a request
+ * base_url: base URL from build_proxy_base_url() for this request
+ * Returns: malloc'd complete M3U content with header and replaced
  * placeholders, caller must free
  */
-char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
+char *m3u_generate_playlist(const char *base_url);
 
-/* Get the ETag for the current transformed M3U playlist
- * Returns: ETag string (static buffer), or NULL if no playlist
+/* Compute the ETag of the response m3u_generate_playlist() would produce
+ * base_url: base URL from build_proxy_base_url() for this request
+ * etag: output buffer for the MD5 hex string (at least 33 bytes)
+ * The transformed playlist digest is cached until the playlist changes; per
+ * request only the digest, EPG header state, r2h-token and base_url are hashed.
+ * Returns: 0 on success, -1 if no playlist is available
  */
-const char *m3u_get_etag(void);
+int m3u_get_etag(const char *base_url, char *etag, size_t etag_size);
 
 /* Reset the transformed M3U playlist buffer
  * Called when configuration is reloaded

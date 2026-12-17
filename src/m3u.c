@@ -844,27 +844,17 @@ static int m3u_line_looks_like_url(const char *line) {
   return strstr(line, "://") != NULL;
 }
 
-/* Update ETag for transformed M3U playlist */
-static void update_m3u_etag(void) {
-  MD5Context ctx;
-  uint8_t digest[16];
+/* Invalidate the cached content digest */
+static void invalidate_m3u_digest(m3u_cache_t *cache) { cache->transformed_m3u_digest_valid = 0; }
 
-  if (!m3u_cache.transformed_m3u || m3u_cache.transformed_m3u_used == 0) {
-    m3u_cache.transformed_m3u_etag_valid = 0;
-    m3u_cache.transformed_m3u_etag[0] = '\0';
-    return;
+/* Hash a string, distinguishing NULL from empty */
+static void md5_update_string(MD5Context *ctx, const char *value) {
+  uint8_t present = value ? 1 : 0;
+
+  md5Update(ctx, &present, 1);
+  if (value) {
+    md5Update(ctx, (uint8_t *)(uintptr_t)value, strlen(value) + 1);
   }
-
-  /* Calculate MD5 hash of playlist content */
-  md5Init(&ctx);
-  md5Update(&ctx, (uint8_t *)m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_used);
-  md5Finalize(&ctx);
-
-  /* Convert digest to hex string */
-  memcpy(digest, ctx.digest, 16);
-  md5_to_hex(digest, m3u_cache.transformed_m3u_etag);
-
-  m3u_cache.transformed_m3u_etag_valid = 1;
 }
 
 /* Append string to transformed M3U buffer */
@@ -908,7 +898,7 @@ static int append_to_transformed_m3u(const char *str, service_source_t source) {
   m3u_cache.transformed_m3u[m3u_cache.transformed_m3u_used] = '\0';
 
   /* Invalidate ETag since content changed */
-  m3u_cache.transformed_m3u_etag_valid = 0;
+  invalidate_m3u_digest(&m3u_cache);
 
   return 0;
 }
@@ -922,8 +912,7 @@ static void free_transformed_m3u_buffer(m3u_cache_t *cache) {
   cache->transformed_m3u_used = 0;
   cache->transformed_m3u_inline_end = 0;
   cache->transformed_m3u_has_header = 0;
-  cache->transformed_m3u_etag_valid = 0;
-  cache->transformed_m3u_etag[0] = '\0';
+  invalidate_m3u_digest(cache);
 }
 
 /* Find a unique service name by adding numeric suffix if needed
@@ -1443,21 +1432,15 @@ const char *m3u_get_transformed_playlist(void) {
     return NULL;
   }
 
-  /* Update ETag if not valid */
-  if (!m3u_cache.transformed_m3u_etag_valid) {
-    update_m3u_etag();
-  }
-
   return m3u_cache.transformed_m3u;
 }
 
 /* Generate complete M3U playlist dynamically based on request headers
  * Returns malloc'd string, caller must free
  */
-char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto) {
+char *m3u_generate_playlist(const char *base_url) {
   const char *half_transformed = m3u_cache.transformed_m3u;
   size_t half_size = m3u_cache.transformed_m3u_used;
-  char *base_url = NULL;
   char *result = NULL;
   size_t result_size;
   size_t result_used = 0;
@@ -1466,14 +1449,7 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
   epg_cache_t *epg;
 
   /* Check if we have content to serve */
-  if (!half_transformed || half_size == 0) {
-    return NULL;
-  }
-
-  /* Build base URL based on headers and xff config */
-  base_url = build_proxy_base_url(host_header, x_forwarded_host, x_forwarded_proto);
-  if (!base_url) {
-    logger(LOG_ERROR, "Failed to build base URL for M3U generation");
+  if (!half_transformed || half_size == 0 || !base_url) {
     return NULL;
   }
 
@@ -1490,7 +1466,6 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
   result = malloc(result_size);
   if (!result) {
     logger(LOG_ERROR, "Failed to allocate result buffer for M3U generation");
-    free(base_url);
     return NULL;
   }
 
@@ -1563,7 +1538,6 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
         if (!new_result) {
           logger(LOG_ERROR, "Failed to grow result buffer");
           free(result);
-          free(base_url);
           return NULL;
         }
         result = new_result;
@@ -1584,7 +1558,6 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
         if (!new_result) {
           logger(LOG_ERROR, "Failed to grow result buffer");
           free(result);
-          free(base_url);
           return NULL;
         }
         result = new_result;
@@ -1600,21 +1573,41 @@ char *m3u_generate_playlist(const char *host_header, const char *x_forwarded_hos
   /* Null terminate */
   *dst_ptr = '\0';
 
-  free(base_url);
   return result;
 }
 
-const char *m3u_get_etag(void) {
-  /* Ensure ETag is calculated */
-  if (!m3u_cache.transformed_m3u_etag_valid && m3u_cache.transformed_m3u && m3u_cache.transformed_m3u_used > 0) {
-    update_m3u_etag();
+int m3u_get_etag(const char *base_url, char *etag, size_t etag_size) {
+  MD5Context ctx;
+  epg_cache_t *epg;
+  uint8_t flags;
+
+  if (!base_url || !etag || etag_size < 33 || !m3u_cache.transformed_m3u || m3u_cache.transformed_m3u_used == 0) {
+    return -1;
   }
 
-  if (!m3u_cache.transformed_m3u_etag_valid) {
-    return NULL;
+  /* The full-buffer hash only runs after the buffer changes */
+  if (!m3u_cache.transformed_m3u_digest_valid) {
+    md5Init(&ctx);
+    md5Update(&ctx, (uint8_t *)m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_used);
+    md5Finalize(&ctx);
+    memcpy(m3u_cache.transformed_m3u_digest, ctx.digest, sizeof(m3u_cache.transformed_m3u_digest));
+    m3u_cache.transformed_m3u_digest_valid = 1;
   }
 
-  return m3u_cache.transformed_m3u_etag;
+  /* Per request: hash the digest with the other inputs of
+   * m3u_generate_playlist(), which together are only a few dozen bytes */
+  epg = epg_get_cache();
+  flags = (uint8_t)(((epg && epg->url) ? 0x01 : 0) | ((epg && epg->is_gzipped) ? 0x02 : 0));
+
+  md5Init(&ctx);
+  md5Update(&ctx, m3u_cache.transformed_m3u_digest, sizeof(m3u_cache.transformed_m3u_digest));
+  md5Update(&ctx, &flags, 1);
+  md5_update_string(&ctx, config.r2h_token);
+  md5_update_string(&ctx, base_url);
+  md5Finalize(&ctx);
+
+  md5_to_hex(ctx.digest, etag);
+  return 0;
 }
 
 void m3u_reset_transformed_playlist(void) { free_transformed_m3u_buffer(&m3u_cache); }
@@ -1663,7 +1656,7 @@ void m3u_reset_external_playlist(void) {
     m3u_cache.transformed_m3u[m3u_cache.transformed_m3u_used] = '\0';
 
     /* Invalidate ETag since content changed */
-    m3u_cache.transformed_m3u_etag_valid = 0;
+    invalidate_m3u_digest(&m3u_cache);
   }
 
   /* If no inline content, reset header flag to allow external M3U header to be
