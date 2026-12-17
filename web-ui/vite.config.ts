@@ -16,6 +16,8 @@ export default defineConfig(({ mode }) => {
     build: {
       sourcemap: isDev,
       minify: !isDev,
+      // scripts/embed-dist.js reads the manifest to find files only the player uses.
+      manifest: true,
       rolldownOptions: {
         input: {
           status: resolve(import.meta.dirname, "status.html"),

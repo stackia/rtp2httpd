@@ -7,6 +7,9 @@
 
 /* Embedded web files - auto-generated, do not edit manually */
 
+/* embedded_file_t and feature macro defaults */
+#include "embedded_web.h"
+
 /* /assets/icon-192.png (8.3KB gzipped) */
 static const uint8_t data__assets_icon_192_png[] = {
     31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 21, 195, 9, 56, 147, 15, 3, 0, 240, 119, 166, 173, 152, 51,
@@ -2135,6 +2138,7 @@ static const uint8_t data__assets_icon_512_png[] = {
     0, 0
 };
 
+#if ENABLE_WEB_PLAYER
 /* /assets/mp2_decoder-CUYZ1Qm4.wasm (17.6KB gzipped) */
 static const uint8_t data__assets_mp2_decoder_CUYZ1Qm4_wasm[] = {
     31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 189, 125, 9, 124, 84, 213, 245, 240, 121, 247, 189, 89, 223, 76,
@@ -2870,7 +2874,9 @@ static const uint8_t data__assets_mp2_decoder_CUYZ1Qm4_wasm[] = {
     253, 229, 21, 251, 38, 209, 106, 3, 143, 189, 168, 142, 238, 229, 87, 222, 174, 165, 246, 131, 63, 88, 117, 60,
     168, 123, 71, 218, 230, 189, 253, 140, 255, 3, 232, 237, 146, 10, 97, 128, 0, 0
 };
+#endif /* ENABLE_WEB_PLAYER */
 
+#if ENABLE_WEB_PLAYER
 /* /assets/player-LtuQUSeN.js (146.3KB gzipped) */
 static const uint8_t data__assets_player_LtuQUSeN_js[] = {
     31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 236, 189, 91, 115, 219, 70, 182, 48, 250, 252, 125, 191, 2, 114,
@@ -8970,6 +8976,7 @@ static const uint8_t data__assets_player_LtuQUSeN_js[] = {
     97, 66, 48, 194, 72, 83, 131, 1, 23, 252, 85, 42, 10, 205, 43, 238, 132, 188, 192, 120, 9, 119, 107, 190,
     13, 243, 255, 1, 6, 180, 248, 124, 215, 167, 7, 0
 };
+#endif /* ENABLE_WEB_PLAYER */
 
 /* /assets/status-gQUGDMfN.js (13.3KB gzipped) */
 static const uint8_t data__assets_status_gQUGDMfN_js[] = {
@@ -13547,6 +13554,7 @@ static const uint8_t data__assets_use_theme_D5AEK__r_js[] = {
     254, 160, 99, 224, 134, 78, 129, 63, 105, 195, 240, 80, 31, 254, 6, 250, 226, 64, 230, 13, 143, 3, 0
 };
 
+#if ENABLE_WEB_PLAYER
 /* /player.html (4.8KB plain) */
 static const uint8_t data__player_html[] = {
     60, 33, 100, 111, 99, 116, 121, 112, 101, 32, 104, 116, 109, 108, 62, 10, 60, 104, 116, 109, 108, 32, 108, 97,
@@ -13750,6 +13758,7 @@ static const uint8_t data__player_html[] = {
     34, 114, 111, 111, 116, 34, 62, 60, 47, 100, 105, 118, 62, 10, 32, 32, 60, 47, 98, 111, 100, 121, 62, 10,
     60, 47, 104, 116, 109, 108, 62, 10
 };
+#endif /* ENABLE_WEB_PLAYER */
 
 /* /status.html (2.1KB plain) */
 static const uint8_t data__status_html[] = {
@@ -13843,21 +13852,24 @@ static const uint8_t data__status_html[] = {
     47, 104, 116, 109, 108, 62, 10
 };
 
-/* Include embedded_web.h for embedded_file_t definition */
-#include "embedded_web.h"
-
 static const embedded_file_t embedded_files[] = {
     {"/assets/icon-192.png", "image/png", "425cfc9d08c588264875af0f7fd4cae063b584ed65d132d9b56fa7cb644e8138", data__assets_icon_192_png, sizeof(data__assets_icon_192_png), false, true},
     {"/assets/icon-512.png", "image/png", "d3d5f09aec35159b9ff079977e6255bb60b33fea15eee62eff7715de6626bdac", data__assets_icon_512_png, sizeof(data__assets_icon_512_png), false, true},
+#if ENABLE_WEB_PLAYER
     {"/assets/mp2_decoder-CUYZ1Qm4.wasm", "application/wasm", NULL, data__assets_mp2_decoder_CUYZ1Qm4_wasm, sizeof(data__assets_mp2_decoder_CUYZ1Qm4_wasm), true, true},
+#endif
+#if ENABLE_WEB_PLAYER
     {"/assets/player-LtuQUSeN.js", "application/javascript; charset=utf-8", NULL, data__assets_player_LtuQUSeN_js, sizeof(data__assets_player_LtuQUSeN_js), true, true},
+#endif
     {"/assets/status-gQUGDMfN.js", "application/javascript; charset=utf-8", NULL, data__assets_status_gQUGDMfN_js, sizeof(data__assets_status_gQUGDMfN_js), true, true},
     {"/assets/use-theme-CNhYan1H.css", "text/css; charset=utf-8", NULL, data__assets_use_theme_CNhYan1H_css, sizeof(data__assets_use_theme_CNhYan1H_css), true, true},
     {"/assets/use-theme-D5AEK__r.js", "application/javascript; charset=utf-8", NULL, data__assets_use_theme_D5AEK__r_js, sizeof(data__assets_use_theme_D5AEK__r_js), true, true},
+#if ENABLE_WEB_PLAYER
     {"/player.html", "text/html; charset=utf-8", NULL, data__player_html, sizeof(data__player_html), false, false},
+#endif
     {"/status.html", "text/html; charset=utf-8", NULL, data__status_html, sizeof(data__status_html), false, false},
 };
 
-#define EMBEDDED_FILES_COUNT 9
+#define EMBEDDED_FILES_COUNT (sizeof(embedded_files) / sizeof(embedded_files[0]))
 
 #endif /* EMBEDDED_WEB_DATA_H */
