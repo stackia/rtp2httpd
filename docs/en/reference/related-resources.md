@@ -61,6 +61,13 @@ IPTV M3U player with a polished Apple ecosystem experience, covering iPhone, iPa
 
 Windows IPTV player based on libmpv playback engine and WPF native interface. Supports M3U playlists, FCC fast channel switching, EPG electronic program guide, time-shift playback, UDP multicast optimization, rtp2httpd [video snapshots](../guide/video-snapshot.md), and more.
 
+#### Aurora TV
+
+- Project: <https://github.com/heavenke/AuroraTV-Public>
+- Website: <https://aurora-tv.com>
+
+Multimedia aggregation player built natively for Android TV, compatible with Android TV, set-top boxes, phones, tablets, and car head units, with remote control, keyboard, and touch support. For live TV it supports M3U/TXT aggregation, multiple source lines, EPG (XMLTV, DIYP, and Super Live formats), and catch-up/time-shift playback, with dedicated optimizations for rtp2httpd HTTP TS / FCC fast channel switching. It can also connect to media servers such as fnOS, Emby, and Jellyfin, cloud drives, and TVBox VOD sources.
+
 #### iptvys
 
 - Project: <https://github.com/yydewf/iptvys/>
@@ -104,6 +111,12 @@ IPTV multicast sniffing, operator channel discovery, and rtp2httpd playlist work
 - Project: <https://github.com/mytv-android/IPTV-channels>
 
 Docker-based IPTV subscription acquisition tool for Sichuan Telecom. Automatically fetches channel addresses and EPG from the IPTV intranet and generates M3U playlists with FCC, FEC, and unicast playback addresses.
+
+#### luci-app-iptv-channels (Sichuan Telecom)
+
+- Project: <https://github.com/jiang7177/sciptv-channels>
+
+OpenWrt LuCI port of the IPTV-channels tool above that runs directly on the router without Docker. It authenticates with the Telecom EPG server over the IPTV line, fetches multicast addresses, time-shift playback addresses, and FCC/FEC parameters, then generates M3U / TXT playlists pointing to rtp2httpd plus an XMLTV program guide, served by a built-in HTTP server for players to subscribe to directly. Features include a LuCI management UI, scheduled automatic updates, and automatic discovery of authentication parameters by sniffing set-top box authentication traffic.
 
 #### iptv-cd-telecom (Sichuan Telecom)
 
