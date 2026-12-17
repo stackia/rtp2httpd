@@ -196,6 +196,9 @@ class MockFCCServer:
     send_unicast : bool
         Start the unicast stream after accepting a request. Set to False to
         simulate a unicast burst that never reaches the client.
+    tail_drop_offsets : tuple[int, ...]
+        After a normal termination reporting sequence S, skip the unicast
+        packets S - k for each k, simulating loss at the end of the burst.
     """
 
     def __init__(
@@ -214,6 +217,7 @@ class MockFCCServer:
         telecom_fcc_ip: str | None = None,
         telecom_echo_client_port: bool = False,
         send_unicast: bool = True,
+        tail_drop_offsets: tuple[int, ...] = (),
     ):
         self.port = port or find_free_udp_port()
         self.mcast_addr = mcast_addr
@@ -229,6 +233,7 @@ class MockFCCServer:
         self.telecom_fcc_ip = telecom_fcc_ip
         self.telecom_echo_client_port = telecom_echo_client_port
         self.send_unicast = send_unicast
+        self.tail_drop_offsets = tail_drop_offsets
 
         self._mcast_ip_be = socket.inet_aton(mcast_addr)
         self._sock: socket.socket | None = None
@@ -366,12 +371,14 @@ class MockFCCServer:
             stop_seq = self._unicast_stop_seq.get(client_addr)
             if stop_seq == -1 or (stop_seq is not None and ((seq - stop_seq) & 0xFFFF) < 0x8000):
                 break
-            pkt = make_rtp_packet(seq, ts)
-            try:
-                self._sock.sendto(pkt, send_addr)
-            except OSError:
-                break
-            self.unicast_packets_sent += 1
+            dropped = stop_seq is not None and ((stop_seq - seq) & 0xFFFF) in self.tail_drop_offsets
+            if not dropped:
+                pkt = make_rtp_packet(seq, ts)
+                try:
+                    self._sock.sendto(pkt, send_addr)
+                except OSError:
+                    break
+                self.unicast_packets_sent += 1
             sent_count += 1
             seq = (seq + 1) & 0xFFFF
             ts = (ts + 3600) & 0xFFFFFFFF

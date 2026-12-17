@@ -304,6 +304,50 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
   return total_bytes;
 }
 
+int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec_context_t *fec) {
+  if (!r->initialized || r->phase == 0) {
+    return 0;
+  }
+
+  int total_bytes = 0;
+  int lost_count = 0;
+  int keep_for_fec = fec && fec_is_enabled(fec);
+  uint16_t start_seq = r->base_seq;
+
+  /* count tracks undelivered packets; delivered ones may stay in slots for FEC,
+   * so match the slot's sequence before delivering. */
+  for (int i = 0; i < r->window_size && r->count > 0; i++) {
+    int slot = r->base_seq & r->window_mask;
+    buffer_ref_t *buf = r->slots[slot];
+
+    if (buf && r->seq[slot] == r->base_seq) {
+      int bytes = deliver_packet(r, buf, conn, is_snapshot);
+      if (bytes > 0)
+        total_bytes += bytes;
+      if (!keep_for_fec) {
+        buffer_ref_put(buf);
+        r->slots[slot] = NULL;
+      }
+      r->count--;
+    } else {
+      lost_count++;
+    }
+    r->base_seq++;
+  }
+
+  r->phase = 2;
+
+  if (lost_count > 0) {
+    logger(LOG_DEBUG, "RTP reorder: Drained seq %u-%u, skipped %d missing packets", start_seq,
+           (uint16_t)(r->base_seq - 1), lost_count);
+    if (fec) {
+      fec->packets_lost += lost_count;
+    }
+  }
+
+  return total_bytes;
+}
+
 buffer_ref_t *rtp_reorder_get(rtp_reorder_t *r, uint16_t seq) {
   int slot = seq & r->window_mask;
   if (r->slots[slot] && r->seq[slot] == seq) {

@@ -270,6 +270,61 @@ class TestTelecomFCC:
 
 
 # ---------------------------------------------------------------------------
+# Unicast to multicast switch
+# ---------------------------------------------------------------------------
+
+
+class TestFCCMulticastSwitch:
+    """The switch to multicast must not stall when the end of the unicast burst is lost."""
+
+    @pytest.mark.parametrize(
+        ("protocol", "tail_drop_offsets", "reason"),
+        [
+            # Termination reports S = N + 2; losing N - 2 leaves a hole the reorder can't fill.
+            ("telecom", (4,), "Reached termination sequence"),
+            ("huawei", (4,), "Reached termination sequence"),
+            # Losing N - 2 .. N + 1 means unicast never reaches N - 1.
+            ("telecom", (1, 2, 3, 4), "Unicast tail timeout"),
+        ],
+    )
+    def test_fcc_tail_loss_switches_without_stall(self, r2h_binary, protocol, tail_drop_offsets, reason):
+        mcast_port = find_free_udp_port()
+        sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=200)
+        fcc = MockFCCServer(
+            mcast_addr=MCAST_ADDR,
+            protocol=protocol,
+            unicast_pps=300,
+            sync_after=30,
+            tail_drop_offsets=tail_drop_offsets,
+        )
+        r2h = _start_r2h(r2h_binary, "-r", LOOPBACK_IF)
+        sock = None
+        try:
+            assert r2h.port is not None
+            sender.start()
+            fcc.start()
+            # Like a real FCC server, the unicast burst starts behind live multicast.
+            time.sleep(0.3)
+            sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
+            _read_stream(sock, lambda _: fcc.terminations_received > 0)
+            assert fcc.terminations_received > 0, "FCC transition never sent a termination"
+            term_seen = time.monotonic()
+            _read_stream(sock, lambda _: "Switching to multicast stream" in r2h.read_log(), timeout=3.0)
+            switch_delay = time.monotonic() - term_seen
+
+            log = r2h.read_log()
+            assert f"MCAST_REQUESTED -> MCAST_ACTIVE ({reason})" in log
+            assert "Unicast stream interrupted" not in log
+            assert switch_delay < 0.8, f"Switch took {switch_delay:.2f}s after termination"
+        finally:
+            if sock is not None:
+                sock.close()
+            r2h.stop()
+            fcc.stop()
+            sender.stop()
+
+
+# ---------------------------------------------------------------------------
 # Huawei FCC protocol
 # ---------------------------------------------------------------------------
 

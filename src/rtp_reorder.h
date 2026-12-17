@@ -64,6 +64,16 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
                        fec_context_t *fec);
 
 /**
+ * Deliver every buffered packet in sequence order, skipping holes
+ *
+ * Used when no more packets will arrive to fill the holes (e.g. FCC unicast
+ * has ended). Afterwards base_seq points past the last delivered packet.
+ *
+ * @return Total bytes delivered
+ */
+int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec_context_t *fec);
+
+/**
  * Get packet by sequence number (for FEC recovery)
  * @param r Reorder context
  * @param seq Sequence number to look up
