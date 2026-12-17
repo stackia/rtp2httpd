@@ -228,21 +228,6 @@ cmake --build build -j$(getconf _NPROCESSORS_ONLN)
 sudo cmake --install build
 ```
 
-### 编译选项
-
-| 选项                    | 默认值 | 说明                                                                    |
-| ----------------------- | ------ | ----------------------------------------------------------------------- |
-| `ENABLE_AGGRESSIVE_OPT` | `OFF`  | 启用 LTO、fast-math 等激进优化                                          |
-| `ENABLE_WEB_PLAYER`     | `ON`   | 内置 [Web 播放器](./web-player.md)。设为 `OFF` 可编译不含播放器的精简版 |
-
-官方发布的二进制文件均包含 Web 播放器。如果不需要内置播放器，可以在配置时关闭它，二进制体积约减少 170 KB：
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_WEB_PLAYER=OFF
-```
-
-精简版仍包含状态页面，`/player` 路径会返回 404，`player-page-path` 配置不起作用。
-
 ## 下一步
 
 - [快速上手](./quick-start.md)：OpenWrt 快速配置指南

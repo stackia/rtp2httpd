@@ -228,21 +228,6 @@ cmake --build build -j$(getconf _NPROCESSORS_ONLN)
 sudo cmake --install build
 ```
 
-### Build Options
-
-| Option                  | Default | Description                                                                                  |
-| ----------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `ENABLE_AGGRESSIVE_OPT` | `OFF`   | Enable aggressive optimizations such as LTO and fast-math                                    |
-| `ENABLE_WEB_PLAYER`     | `ON`    | Include the built-in [Web Player](./web-player.md). Set to `OFF` for a lite build without it |
-
-All official release binaries include the Web Player. If you do not need the built-in player, disable it at configure time to reduce the binary size by about 170 KB:
-
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DENABLE_WEB_PLAYER=OFF
-```
-
-The lite build still includes the status page. The `/player` path returns 404, and the `player-page-path` setting has no effect.
-
 ## Next Steps
 
 - [Quick Start](/en/guide/quick-start): OpenWrt quick configuration guide
