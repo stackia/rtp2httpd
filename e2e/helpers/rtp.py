@@ -47,7 +47,9 @@ class MulticastSender:
     at ~190 pps, produces roughly 2 Mbps of payload.
 
     *skip_seqs* lists RTP sequence numbers that are never sent, simulating
-    packet loss. *stop_after_seq* ends the stream after that sequence.
+    packet loss. Skipped sequences take no send time, so a long gap cannot
+    trip the receiver's no-data timeout on hosts with coarse sleep timing.
+    *stop_after_seq* ends the stream after that sequence.
     """
 
     def __init__(
@@ -103,9 +105,12 @@ class MulticastSender:
                 payload = self._payload
             pkt = make_rtp_packet(seq, ts, payload=payload) if self.encapsulate_rtp else payload
 
-            if seq in self.skip_seqs:
-                pass
-            elif self.reorder_distance > 1:
+            if seq in self.skip_seqs and seq != self.stop_after_seq:
+                seq = (seq + 1) & 0xFFFF
+                ts = (ts + 3600) & 0xFFFFFFFF
+                continue
+
+            if self.reorder_distance > 1:
                 buf.append(pkt)
                 if len(buf) >= self.reorder_distance:
                     for p in reversed(buf):

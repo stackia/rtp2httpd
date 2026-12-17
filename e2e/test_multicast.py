@@ -481,7 +481,7 @@ class TestRTPReorder:
         """A gap is logged once with its size and range, tagged with the reorder owner."""
         mcast_port = find_free_udp_port()
         r2h = R2HProcess(r2h_binary, find_free_port(), extra_args=["-v", "4", "-m", "100", "-r", LOOPBACK_IF])
-        sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=400, skip_seqs=range(400, 500))
+        sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=400, skip_seqs=range(200, 300))
         r2h.start()
         sender.start()
         try:
@@ -490,14 +490,15 @@ class TestRTPReorder:
                 "127.0.0.1",
                 r2h.port,
                 f"/rtp/{MCAST_ADDR}:{mcast_port}",
-                read_bytes=1_200_000,
+                read_bytes=450_000,
                 timeout=_MCAST_STREAM_TIMEOUT,
             )
             assert status == 200
-            assert len(body) >= 1_000_000, "Stream ended before the gap was passed"
+            # About 340 delivered packets: well past seq 331, where the gap is passed.
+            assert len(body) >= 440_000, "Stream ended before the gap was passed"
             loss_lines = [line for line in r2h.read_log().splitlines() if "RTP reorder" in line and "Lost" in line]
             assert len(loss_lines) == 1, loss_lines
-            assert loss_lines[0].endswith("RTP reorder (multicast source): Lost 100 packets (seq 400-499)")
+            assert loss_lines[0].endswith("RTP reorder (multicast source): Lost 100 packets (seq 200-299)")
         finally:
             sender.stop()
             r2h.stop()
@@ -505,7 +506,7 @@ class TestRTPReorder:
     def test_reorder_resumes_in_order_delivery_after_loss(self, multicast_r2h):
         """After a gap is skipped, buffered packets are delivered at once, not one window late.
 
-        The stream ends 40 packets after the gap. If the reorder stayed a full
+        The stream ends 41 packets after the gap. If the reorder stayed a full
         window behind, the last packets would never be delivered.
         """
         mcast_port = find_free_udp_port()
@@ -514,8 +515,8 @@ class TestRTPReorder:
             port=mcast_port,
             pps=400,
             unique_payloads=True,
-            skip_seqs=range(400, 500),
-            stop_after_seq=540,
+            skip_seqs=range(200, 300),
+            stop_after_seq=340,
         )
         sender.start()
         try:
@@ -530,8 +531,8 @@ class TestRTPReorder:
             markers = _extract_ts_markers(body)
             _assert_markers_ordered(markers)
             delivered = set(markers)
-            assert delivered.isdisjoint(range(400, 500))
-            missing = sorted(set(range(500, 541)) - delivered)
+            assert delivered.isdisjoint(range(200, 300))
+            missing = sorted(set(range(300, 341)) - delivered)
             assert not missing, f"Packets after the gap were not delivered: {missing[:5]}...{missing[-5:]}"
         finally:
             sender.stop()
