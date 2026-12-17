@@ -573,6 +573,7 @@ int mcast_session_join(mcast_session_t *session, stream_context_t *ctx) {
         mcast_source_free(source);
         return -1;
       }
+      source->reorder.name = "multicast source";
       source->shared_output = 1;
       source->reorder.deliver = mcast_source_append;
       source->reorder.deliver_arg = source;

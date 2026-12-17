@@ -140,9 +140,10 @@ fcc-listen-port-range = 40000-40100
 3. **查看日志**：
 
    - 出现 `FCC: Unicast stream started successfully` 表示 FCC 地址有效，并且成功收到单播流。
-   - 出现 `FCC: Server response timeout (80 ms), falling back to multicast` 有两种可能
+   - 出现 `FCC: Server response timeout (80 ms) from <IP>:<端口>, falling back to multicast` 表示 FCC 服务器完全没有回应，有两种可能
      1. FCC 地址无效。
      2. 你的网络配置不正确，导致无法连接到 FCC 服务器。一般来说必须通过 DHCP/IPoE/PPPoE 获得 IPTV 内网 IP 后，并启用 rtp2httpd `--upstream-interface-fcc` 或 `--upstream-interface` 选项指定 IPTV 接口后，才能访问 FCC。请结合 ping / traceroute 等工具判断。
+   - 出现 `FCC: Server <IP> accepted the request but no unicast arrived within 80 ms, falling back to multicast` 表示 FCC 服务器已接受请求，但单播流没有到达 rtp2httpd，通常是防火墙或 NAT 拦截了单播流。即使 rtp2httpd 所在设备直接获得了 IPTV 内网 IP，本机防火墙也可能拦截。请参考上文的 NAT 穿透配置，指定 `fcc-listen-port-range`，并放行该端口范围的 UDP 入站。
 
 ## 相关文档
 

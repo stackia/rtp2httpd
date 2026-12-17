@@ -63,8 +63,9 @@
 - `Multicast: Successfully joined group`：只表示内核接受了加组 socket 选项，不代表 IGMP 报文已经发出、上游接受了成员关系、媒体包已经返回，或防火墙已经放行。
 - `Multicast: No data received for 1 seconds, closing connection`：表示超时窗口内没有处理到组播媒体包。它和随后出现的 HTTP 503 是症状，不是根因。单纯延长超时无法修复完全收不到包的问题。
 - `Failed to create raw IGMP socket` 或 `Operation not permitted`：通常是可选的周期性原始 IGMP 重新加入功能缺少权限，例如容器没有 `CAP_NET_RAW`。它不证明普通的首次内核加组失败。
-- `FCC: Server response timeout ... falling back to multicast`：FCC 信令没有在期限内收到有效响应。检查 FCC 地址、协议类型、路由、源地址、运营商认证和双向 UDP，而不是只测试 ping。
-- FCC 已返回接受响应，但随后 first unicast packet timeout：信令已通，媒体流没有到达本地 FCC socket。重点检查动态回包端口、NAT、转发、防火墙和 ICMP port unreachable。
+- `FCC: Server response timeout (80 ms) from ... falling back to multicast`：FCC 信令没有在期限内收到有效响应。检查 FCC 地址、协议类型、路由、源地址、运营商认证和双向 UDP，而不是只测试 ping。
+- `FCC: Server ... accepted the request but no unicast arrived within 80 ms`：信令已通，媒体流没有到达本地 FCC socket。重点检查动态回包端口、NAT、转发、防火墙和 ICMP port unreachable。
+- `FCC (Telecom): Server returned our local port ... as media port`：服务器没有告知单播流的源端口，rtp2httpd 无法为它打开 NAT/防火墙通道。如果随后出现上一条超时，需要放行 `fcc-listen-port-range` 范围的 UDP 入站。
 - `FCC: Unicast stream started successfully`：FCC 媒体已经到达。如果之后在 `Switching to multicast stream` 附近失败，重点转向组播加入和媒体接收。
 - `Multicast: Periodic rejoin` 后出现权限错误：失败的是兼容性重加入功能，不要据此判断运营商不支持 IGMPv3。
 - `Failed to set SO_RCVBUF`、buffer pool exhausted 或丢包日志：只有在基本播放已经建立后，才考虑内核接收缓冲、码率、CPU 和性能问题。

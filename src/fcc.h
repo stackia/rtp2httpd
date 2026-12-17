@@ -23,6 +23,9 @@ typedef enum {
   80                                /* Timeout for signaling phase (FCC_STATE_REQUESTED or                             \
                                        FCC_STATE_UNICAST_PENDING) */
 #define FCC_TIMEOUT_UNICAST_SEC 1.0 /* Timeout for unicast media packets (FCC_STATE_UNICAST_ACTIVE) */
+#define FCC_TIMEOUT_UNICAST_TAIL_MS                                                                                    \
+  100 /* After termination is sent, unicast idle time that means the server has stopped (the worker ticks every        \
+         100 ms, so the effective wait is 100-200 ms) */
 #define FCC_TIMEOUT_SYNC_WAIT_SEC                                                                                      \
   15.0 /* Max wait time for server sync notification before joining multicast                                          \
         */
@@ -58,6 +61,10 @@ typedef struct {
   bool verify_server_ip; /* Verify server ip before processing packets */
   uint16_t fcc_term_seqn;
   int fcc_term_sent;
+  int64_t term_sent_time;     /* When the normal-flow termination was sent */
+  uint16_t unicast_max_seq;   /* Highest RTP sequence received on the unicast stream */
+  bool unicast_max_seq_valid; /* unicast_max_seq holds a received sequence */
+  int64_t last_unicast_time;  /* Timestamp of the last unicast media packet */
   int redirect_count;         /* Number of redirects followed */
   int64_t unicast_start_time; /* Timestamp when unicast started (for sync wait
                                  timeout) */
@@ -102,6 +109,18 @@ void fcc_session_init(fcc_session_t *fcc);
  * @param epoll_fd Epoll file descriptor for socket cleanup
  */
 void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd);
+
+/**
+ * Abandon FCC and switch to multicast
+ *
+ * Sends a termination packet (once per session) so the server stops any
+ * unicast stream it may be sending, then joins the multicast group.
+ *
+ * @param ctx Stream context
+ * @param reason Reason for the state change (logged)
+ * @return 0 on success, -1 if multicast could not be joined (stream must close)
+ */
+int fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason);
 
 /**
  * Periodic tick for FCC session (timeout checks)

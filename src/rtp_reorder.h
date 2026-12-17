@@ -39,6 +39,11 @@ typedef struct rtp_reorder_s {
   /* Optional shared-source output. NULL preserves per-client delivery. */
   int (*deliver)(void *arg, buffer_ref_t *buf);
   void *deliver_arg;
+  const char *name; /* Log label: "client" or "multicast source" */
+  /* Current run of lost sequences, logged as one line once the run ends */
+  uint16_t lost_first;
+  uint16_t lost_last;
+  uint32_t lost_run;
 } rtp_reorder_t;
 
 /**
@@ -62,6 +67,16 @@ void rtp_reorder_cleanup(rtp_reorder_t *r);
  */
 int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, connection_t *conn, int is_snapshot,
                        fec_context_t *fec);
+
+/**
+ * Deliver every buffered packet in sequence order, skipping holes
+ *
+ * Used when no more packets will arrive to fill the holes (e.g. FCC unicast
+ * has ended). Afterwards base_seq points past the last delivered packet.
+ *
+ * @return Total bytes delivered
+ */
+int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec_context_t *fec);
 
 /**
  * Get packet by sequence number (for FEC recovery)

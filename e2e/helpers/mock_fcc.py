@@ -189,6 +189,16 @@ class MockFCCServer:
         Optional Telecom media port returned in the FCC response.
     telecom_fcc_ip : str | None
         Optional Telecom FCC IP returned in the FCC response.
+    telecom_echo_client_port : bool
+        Return the requesting client's port as the Telecom media port, like
+        servers that echo the request field instead of announcing their
+        unicast source port.
+    send_unicast : bool
+        Start the unicast stream after accepting a request. Set to False to
+        simulate a unicast burst that never reaches the client.
+    tail_drop_offsets : tuple[int, ...]
+        After a normal termination reporting sequence S, skip the unicast
+        packets S - k for each k, simulating loss at the end of the burst.
     """
 
     def __init__(
@@ -205,6 +215,9 @@ class MockFCCServer:
         telecom_signal_port: int = 0,
         telecom_media_port: int = 0,
         telecom_fcc_ip: str | None = None,
+        telecom_echo_client_port: bool = False,
+        send_unicast: bool = True,
+        tail_drop_offsets: tuple[int, ...] = (),
     ):
         self.port = port or find_free_udp_port()
         self.mcast_addr = mcast_addr
@@ -218,6 +231,9 @@ class MockFCCServer:
         self.telecom_signal_port = telecom_signal_port
         self.telecom_media_port = telecom_media_port
         self.telecom_fcc_ip = telecom_fcc_ip
+        self.telecom_echo_client_port = telecom_echo_client_port
+        self.send_unicast = send_unicast
+        self.tail_drop_offsets = tail_drop_offsets
 
         self._mcast_ip_be = socket.inet_aton(mcast_addr)
         self._sock: socket.socket | None = None
@@ -229,6 +245,9 @@ class MockFCCServer:
         self.request_client_addrs: list[tuple[str, int]] = []
         self.terminations_received = 0
         self.unicast_packets_sent = 0
+        # Per-client unicast stop point: None = keep sending, -1 = stop now,
+        # otherwise stop before sending this RTP sequence number.
+        self._unicast_stop_seq: dict[tuple[str, int], int | None] = {}
 
     @property
     def _fmt_req(self) -> int:
@@ -270,8 +289,18 @@ class MockFCCServer:
                 self._handle_request(addr)
             elif pt == 205 and fmt == self._fmt_term:
                 self.terminations_received += 1
+                self._handle_termination(addr, data)
             # Huawei NAT traversal packets (0x00 0x03 prefix) are silently
             # accepted — no action needed from the mock server.
+
+    def _handle_termination(self, client_addr: tuple[str, int], data: bytes) -> None:
+        """Stop unicast like a real server: immediately for a forced stop,
+        otherwise just before the first multicast sequence the client reported."""
+        if len(data) < 16:
+            return
+        forced = data[12] == (0x02 if self.protocol == "huawei" else 0x01)
+        seq = struct.unpack_from("!H", data, 14)[0]
+        self._unicast_stop_seq[client_addr] = -1 if forced else seq
 
     def _handle_request(self, client_addr: tuple[str, int]) -> None:
         """Send response then start unicast streaming in a background thread."""
@@ -307,15 +336,17 @@ class MockFCCServer:
             resp = _build_telecom_response(
                 self._mcast_ip_be,
                 signal_port=self.telecom_signal_port,
-                media_port=self.telecom_media_port,
+                media_port=client_addr[1] if self.telecom_echo_client_port else self.telecom_media_port,
                 fcc_ip=telecom_fcc_ip,
             )
 
         for _ in range(3):
             self._sock.sendto(resp, client_addr)
 
-        if self.redirect_to is not None:
+        if self.redirect_to is not None or not self.send_unicast:
             return
+
+        self._unicast_stop_seq[client_addr] = None
 
         # Start unicast sender in a separate thread so the receive loop
         # keeps processing incoming packets (e.g. termination).
@@ -337,12 +368,17 @@ class MockFCCServer:
         ts = 0
         sent_count = 0
         while not self._stop.is_set():
-            pkt = make_rtp_packet(seq, ts)
-            try:
-                self._sock.sendto(pkt, send_addr)
-            except OSError:
+            stop_seq = self._unicast_stop_seq.get(client_addr)
+            if stop_seq == -1 or (stop_seq is not None and ((seq - stop_seq) & 0xFFFF) < 0x8000):
                 break
-            self.unicast_packets_sent += 1
+            dropped = stop_seq is not None and ((stop_seq - seq) & 0xFFFF) in self.tail_drop_offsets
+            if not dropped:
+                pkt = make_rtp_packet(seq, ts)
+                try:
+                    self._sock.sendto(pkt, send_addr)
+                except OSError:
+                    break
+                self.unicast_packets_sent += 1
             sent_count += 1
             seq = (seq + 1) & 0xFFFF
             ts = (ts + 3600) & 0xFFFFFFFF

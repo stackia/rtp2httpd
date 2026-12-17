@@ -163,9 +163,7 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
            "FCC (Telecom): Server response error code: %u, falling back to "
            "multicast",
            result_code);
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Server error");
-    mcast_session_join(&ctx->mcast, ctx);
-    return 0;
+    return fcc_fallback_to_multicast(ctx, "Server error");
   }
 
   /* Update server endpoints if provided */
@@ -182,6 +180,17 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
     fcc->fcc_server->sin_port = new_signal_port_be;
     logger(LOG_DEBUG, "FCC (Telecom): Server provided new signal port: %u", ntohs(fcc->fcc_server->sin_port));
     signal_port_changed = 1;
+  }
+
+  if (new_media_port_be && new_media_port_be == fcc->fcc_client.sin_port) {
+    /* Some servers echo the request's client port here instead of announcing the port
+     * they will send unicast from, so a NAT/firewall pinhole cannot be opened for it. */
+    logger(LOG_WARN,
+           "FCC (Telecom): Server returned our local port %u as media port and did not announce its unicast "
+           "source port; if unicast never arrives, a firewall/NAT is likely dropping it. Allow inbound UDP to "
+           "the FCC listen port (see fcc-listen-port-range)",
+           ntohs(new_media_port_be));
+    new_media_port_be = 0;
   }
 
   if (new_media_port_be && new_media_port_be != fcc->media_port) {
@@ -204,8 +213,7 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
   if (type == 1) {
     /* Join multicast immediately */
     logger(LOG_INFO, "FCC (Telecom): Server says no unicast needed, joining multicast");
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "No unicast needed");
-    mcast_session_join(&ctx->mcast, ctx);
+    return fcc_fallback_to_multicast(ctx, "No unicast needed");
   } else if (type == 2) {
     /* Normal FCC flow - server will start unicast stream */
     if (media_port_changed && fcc->media_port) {
@@ -226,9 +234,7 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
     fcc->redirect_count++;
     if (fcc->redirect_count > FCC_MAX_REDIRECTS) {
       logger(LOG_WARN, "FCC (Telecom): Too many redirects (%d), falling back to multicast", fcc->redirect_count);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Too many redirects");
-      mcast_session_join(&ctx->mcast, ctx);
-      return 0;
+      return fcc_fallback_to_multicast(ctx, "Too many redirects");
     }
     logger(LOG_DEBUG,
            "FCC (Telecom): Server requests redirection to new server %s:%u "
@@ -238,8 +244,7 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
     return 1;
   } else {
     logger(LOG_WARN, "FCC (Telecom): Unsupported type=%u, falling back to multicast", type);
-    fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Unsupported type");
-    mcast_session_join(&ctx->mcast, ctx);
+    return fcc_fallback_to_multicast(ctx, "Unsupported type");
   }
 
   return 0;

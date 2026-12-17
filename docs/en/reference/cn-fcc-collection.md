@@ -8,9 +8,10 @@ The following FCC (Fast Channel Change) server addresses were collected from the
 > 2. In some regions, the FCC IP is the same as the RTSP unicast source IP, only the port differs. If you can find the local RTSP unicast address, try changing the port to 8027 or 15970 to use as the FCC address.
 > 3. Check rtp2httpd logs to determine if FCC is working.
 >    - `FCC: Unicast stream started successfully` indicates the FCC address is valid and unicast stream is received successfully.
->    - `FCC: Server response timeout (80 ms), falling back to multicast` has two possible causes:
+>    - `FCC: Server response timeout (80 ms) from <IP>:<port>, falling back to multicast` means the FCC server did not respond at all. There are two possible causes:
 >      1. The FCC address is invalid.
 >      2. Your network configuration is incorrect, preventing connection to the FCC server. Generally, you need to obtain an IPTV internal IP via DHCP/IPoE/PPPoE and enable the rtp2httpd `--upstream-interface-fcc` or `--upstream-interface` option to specify the IPTV interface. Use ping/traceroute tools to diagnose.
+>    - `FCC: Server <IP> accepted the request but no unicast arrived within 80 ms, falling back to multicast` means the FCC address is valid, but a firewall or NAT is dropping the unicast stream. See NAT Traversal Configuration in [Fast Channel Change Configuration](../guide/fcc-setup.md).
 > 4. In some regions, different multicast addresses may require different FCC IPs, and some multicast channels may not have FCC enabled.
 > 5. Some regions have multiple IPTV platforms (ZTE, Huawei, FiberHome, etc.) from the same ISP, which may have different FCC addresses. User A and User B in the same region may experience different results if they are on different IPTV platforms.
 >    - Typically, port 8027 is used by Huawei platforms, port 15970 by ZTE/FiberHome platforms

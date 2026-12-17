@@ -10,6 +10,7 @@
 #include "stream.h"
 #include "utils.h"
 #include "worker.h"
+#include <arpa/inet.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <netinet/in.h>
@@ -277,18 +278,35 @@ ssize_t sendto_triple(int fd, const void *buf, size_t n, int flags, struct socka
   return n;
 }
 
+/* Send the termination packet if it has not been sent yet, then close the FCC sockets.
+ * Must not be called from inside fcc_handle_socket_event(), which is still reading them. */
+static void fcc_release_sockets(fcc_session_t *fcc, service_t *service, int epoll_fd, const char *reason) {
+  if (!fcc->fcc_term_sent && fcc->fcc_sock >= 0 && fcc->fcc_server && service) {
+    logger(LOG_DEBUG, "FCC: Sending termination packet (%s)", reason);
+    if (fcc_send_term_packet(fcc, service, 0, reason) == 0) {
+      fcc->fcc_term_sent = 1;
+    }
+  }
+
+  if (fcc->media_sock >= 0) {
+    worker_cleanup_socket_from_epoll(epoll_fd, fcc->media_sock);
+    fcc->media_sock = -1;
+    logger(LOG_DEBUG, "FCC: Media socket closed");
+  }
+
+  if (fcc->fcc_sock >= 0) {
+    worker_cleanup_socket_from_epoll(epoll_fd, fcc->fcc_sock);
+    fcc->fcc_sock = -1;
+    logger(LOG_DEBUG, "FCC: Socket closed");
+  }
+}
+
 void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd) {
   if (!fcc || !fcc->initialized) {
     return;
   }
 
-  /* Send termination message ONLY if not sent before */
-  if (!fcc->fcc_term_sent && fcc->fcc_sock >= 0 && fcc->fcc_server && service) {
-    logger(LOG_DEBUG, "FCC: Sending termination packet (cleanup)");
-    if (fcc_send_term_packet(fcc, service, 0, "cleanup") == 0) {
-      fcc->fcc_term_sent = 1;
-    }
-  }
+  fcc_release_sockets(fcc, service, epoll_fd, "cleanup");
 
   /* Clean up session resources - free pending buffer chain */
   buffer_ref_t *node = fcc->pending_list_head;
@@ -303,26 +321,13 @@ void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd) {
   fcc->pending_list_head = NULL;
   fcc->pending_list_tail = NULL;
 
-  /* Close media socket */
-  if (fcc->media_sock >= 0) {
-    worker_cleanup_socket_from_epoll(epoll_fd, fcc->media_sock);
-    fcc->media_sock = -1;
-    logger(LOG_DEBUG, "FCC: Media socket closed");
-  }
-
-  /* Close FCC socket */
-  if (fcc->fcc_sock >= 0) {
-    worker_cleanup_socket_from_epoll(epoll_fd, fcc->fcc_sock);
-    fcc->fcc_sock = -1;
-    logger(LOG_DEBUG, "FCC: Socket closed");
-  }
-
   /* Reset all session state to clean state */
   fcc->state = FCC_STATE_INIT;
   fcc->fcc_server = NULL; /* This was pointing to service memory, safe to NULL */
   fcc->media_port = 0;
   fcc->fcc_term_seqn = 0;
   fcc->fcc_term_sent = 0;
+  fcc->unicast_max_seq_valid = false;
 
   /* Clear client address structure */
   memset(&fcc->fcc_client, 0, sizeof(fcc->fcc_client));
@@ -332,10 +337,62 @@ void fcc_session_cleanup(fcc_session_t *fcc, service_t *service, int epoll_fd) {
   fcc->initialized = 0;
 }
 
+/* Join multicast for an FCC session. Without a multicast source no timeout would ever fire,
+ * so a failed join moves the session to ERROR and the caller must close the stream. */
+static int fcc_join_multicast(stream_context_t *ctx, const char *reason) {
+  if (mcast_session_join(&ctx->mcast, ctx) < 0) {
+    logger(LOG_ERROR, "FCC: Failed to join multicast (%s), closing stream", reason);
+    fcc_session_set_state(&ctx->fcc, FCC_STATE_ERROR, "Multicast join failed");
+    return -1;
+  }
+  return 0;
+}
+
+int fcc_fallback_to_multicast(stream_context_t *ctx, const char *reason) {
+  fcc_session_t *fcc = &ctx->fcc;
+
+  fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, reason);
+
+  /* The server may already be bursting unicast that never reaches us (e.g. dropped by a
+   * firewall), so stop it now instead of waiting for client disconnect. Cleanup will not
+   * send a second termination once fcc_term_sent is set. */
+  if (!fcc->fcc_term_sent && fcc->fcc_sock >= 0 && fcc_send_term_packet(fcc, ctx->service, 0, "fallback") == 0) {
+    fcc->fcc_term_sent = 1;
+  }
+
+  return fcc_join_multicast(ctx, reason);
+}
+
+/* Whether unicast has been received up to the packet before the first multicast packet.
+ * Uses the highest received sequence, not the reorder's delivered one: a lost packet near
+ * the end would otherwise stall delivery until a timeout. */
+static bool fcc_unicast_reached_term(const fcc_session_t *fcc) {
+  return fcc->state == FCC_STATE_MCAST_REQUESTED && fcc->fcc_term_sent && fcc->unicast_max_seq_valid &&
+         (int16_t)(fcc->unicast_max_seq - (uint16_t)(fcc->fcc_term_seqn - 1)) >= 0;
+}
+
+/* Unicast has reached the termination point. Holes still held by the reorder buffer can no
+ * longer be filled (the server has stopped and multicast starts at fcc_term_seqn), so
+ * deliver what is buffered and switch to the pending multicast. */
+static void fcc_complete_unicast(stream_context_t *ctx, const char *reason) {
+  rtp_reorder_drain(&ctx->reorder, ctx->conn, ctx->snapshot.initialized, ctx->fec.initialized ? &ctx->fec : NULL);
+  logger(LOG_INFO, "FCC: Switching to multicast stream (%s)", reason);
+  fcc_session_set_state(&ctx->fcc, FCC_STATE_MCAST_ACTIVE, reason);
+}
+
 int fcc_session_tick(stream_context_t *ctx, int64_t now) {
   fcc_session_t *fcc = &ctx->fcc;
 
   if (!fcc->initialized || fcc->fcc_sock < 0) {
+    return 0;
+  }
+
+  if (fcc->state == FCC_STATE_MCAST_ACTIVE) {
+    /* Fully on multicast: release the FCC ports for other clients once the
+     * transition buffer has been flushed. */
+    if (!fcc->pending_list_head) {
+      fcc_release_sockets(fcc, ctx->service, ctx->epoll_fd, "multicast active");
+    }
     return 0;
   }
 
@@ -345,15 +402,36 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
   if (fcc->state == FCC_STATE_REQUESTED || fcc->state == FCC_STATE_UNICAST_PENDING) {
     /* Signaling phase - waiting for server response */
     if (elapsed_ms >= FCC_TIMEOUT_SIGNALING_MS) {
-      logger(LOG_WARN, "FCC: Server response timeout (%d ms), falling back to multicast", FCC_TIMEOUT_SIGNALING_MS);
-      if (fcc->state == FCC_STATE_REQUESTED) {
-        fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Signaling timeout");
-      } else {
-        fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "First unicast packet timeout");
+      char server[INET_ADDRSTRLEN] = "?";
+      if (fcc->fcc_server) {
+        inet_ntop(AF_INET, &fcc->fcc_server->sin_addr, server, sizeof(server));
       }
-      mcast_session_join(&ctx->mcast, ctx);
+      if (fcc->state == FCC_STATE_REQUESTED) {
+        /* No signaling reply at all: the request or reply did not get through */
+        logger(LOG_WARN,
+               "FCC: Server response timeout (%d ms) from %s:%u, falling back to multicast; check the FCC address "
+               "and the route/upstream interface to it",
+               FCC_TIMEOUT_SIGNALING_MS, server, fcc->fcc_server ? ntohs(fcc->fcc_server->sin_port) : 0);
+        return fcc_fallback_to_multicast(ctx, "Signaling timeout");
+      }
+      /* Server accepted but unicast never arrived: usually dropped by a firewall/NAT */
+      logger(LOG_WARN,
+             "FCC: Server %s accepted the request but no unicast arrived within %d ms, falling back to multicast; "
+             "a firewall/NAT may be dropping it (allow inbound UDP to fcc-listen-port-range)",
+             server, FCC_TIMEOUT_SIGNALING_MS);
+      return fcc_fallback_to_multicast(ctx, "First unicast packet timeout");
     }
   } else if (fcc->state == FCC_STATE_UNICAST_ACTIVE || fcc->state == FCC_STATE_MCAST_REQUESTED) {
+    /* After termination the server stops at the requested sequence; if the last packets were
+     * lost, nothing will push the switch, so a short idle gap ends the unicast phase. */
+    if (fcc->state == FCC_STATE_MCAST_REQUESTED && fcc->fcc_term_sent) {
+      int64_t idle_since = fcc->last_unicast_time > fcc->term_sent_time ? fcc->last_unicast_time : fcc->term_sent_time;
+      if (now - idle_since >= FCC_TIMEOUT_UNICAST_TAIL_MS) {
+        fcc_complete_unicast(ctx, "Unicast tail timeout");
+        return 0;
+      }
+    }
+
     /* Already receiving unicast, check for stream interruption */
     int timeout_ms = (int)(FCC_TIMEOUT_UNICAST_SEC * 1000);
 
@@ -362,8 +440,7 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
              "FCC: Unicast stream interrupted (%.1f seconds), falling back "
              "to multicast",
              FCC_TIMEOUT_UNICAST_SEC);
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Unicast interrupted");
-      mcast_session_join(&ctx->mcast, ctx);
+      return fcc_fallback_to_multicast(ctx, "Unicast interrupted");
     }
 
     /* Check if we've been waiting too long for sync notification */
@@ -372,7 +449,7 @@ int fcc_session_tick(stream_context_t *ctx, int64_t now) {
       int64_t sync_wait_timeout_ms = (int64_t)(FCC_TIMEOUT_SYNC_WAIT_SEC * 1000);
 
       if (unicast_duration_ms >= sync_wait_timeout_ms) {
-        fcc_handle_sync_notification(ctx, FCC_TIMEOUT_SYNC_WAIT_SEC * 1000);
+        return fcc_handle_sync_notification(ctx, FCC_TIMEOUT_SYNC_WAIT_SEC * 1000);
       }
     }
   }
@@ -453,12 +530,11 @@ int fcc_handle_socket_event(stream_context_t *ctx, int fd, int64_t now) {
       int res = fcc_handle_server_response(ctx, recv_data, actualr);
       if (res == 1) {
         /* FCC redirect - retry request with new server */
-        if (fcc_initialize_and_request(ctx) < 0) {
-          logger(LOG_ERROR, "FCC redirect retry failed");
-          buffer_ref_put(recv_buf);
-          return -1;
-        }
         buffer_ref_put(recv_buf);
+        if (fcc_initialize_and_request(ctx) < 0) {
+          logger(LOG_WARN, "FCC: Redirect request failed, falling back to multicast");
+          return fcc_fallback_to_multicast(ctx, "Redirect request failed");
+        }
         return 0; /* Redirect handled successfully */
       }
       result = res;
@@ -639,9 +715,7 @@ int fcc_handle_sync_notification(stream_context_t *ctx, int timeout_ms) {
   fcc_session_set_state(fcc, FCC_STATE_MCAST_REQUESTED,
                         timeout_ms ? "Sync notification timeout" : "Sync notification received");
 
-  mcast_session_join(&ctx->mcast, ctx);
-
-  return 0; /* Signal to join multicast */
+  return fcc_join_multicast(ctx, "sync notification");
 }
 
 /*
@@ -650,8 +724,8 @@ int fcc_handle_sync_notification(stream_context_t *ctx, int timeout_ms) {
 int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
   fcc_session_t *fcc = &ctx->fcc;
 
-  /* Drop unicast packets if we've already switched to multicast */
-  if (fcc->state == FCC_STATE_MCAST_ACTIVE) {
+  /* Drop unicast packets if we've already switched to multicast or failed */
+  if (fcc->state == FCC_STATE_MCAST_ACTIVE || fcc->state == FCC_STATE_ERROR) {
     return 0;
   }
 
@@ -661,18 +735,22 @@ int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
     logger(LOG_INFO, "FCC: Unicast stream started successfully");
   }
 
+  /* Track the highest received sequence before the reorder buffer consumes the packet */
+  const uint8_t *rtp = (const uint8_t *)buf_ref->data + buf_ref->data_offset;
+  if (buf_ref->data_size >= 12 && (rtp[0] >> 6) == 2) {
+    uint16_t seqn = (uint16_t)((rtp[2] << 8) | rtp[3]);
+    if (!fcc->unicast_max_seq_valid || (int16_t)(seqn - fcc->unicast_max_seq) > 0) {
+      fcc->unicast_max_seq = seqn;
+      fcc->unicast_max_seq_valid = true;
+    }
+  }
+  fcc->last_unicast_time = get_time_ms();
+
   /* Forward RTP payload to client (with reordering) */
   stream_process_rtp_payload(ctx, buf_ref, STREAM_MEDIA_ORIGIN_FCC_UNICAST);
 
-  /* Check if we should terminate FCC based on reorder's delivered sequence.
-   * base_seq - 1 is the last sequence number successfully delivered.
-   * Only check when reorder is in active phase (phase == 2). */
-  if (fcc->fcc_term_sent && ctx->reorder.phase == 2 && fcc->state != FCC_STATE_MCAST_ACTIVE) {
-    uint16_t last_delivered = ctx->reorder.base_seq - 1;
-    if ((int16_t)(last_delivered - (fcc->fcc_term_seqn - 1)) >= 0) {
-      logger(LOG_INFO, "FCC: Switching to multicast stream (reached termination sequence)");
-      fcc_session_set_state(fcc, FCC_STATE_MCAST_ACTIVE, "Reached termination sequence");
-    }
+  if (fcc_unicast_reached_term(fcc)) {
+    fcc_complete_unicast(ctx, "Reached termination sequence");
   }
 
   return 0;
@@ -705,6 +783,7 @@ static int fcc_send_termination_message(stream_context_t *ctx, uint16_t mcast_se
     fcc->fcc_term_seqn = mcast_seqn;
     if (fcc_send_term_packet(fcc, ctx->service, fcc->fcc_term_seqn + 2, "normal flow") == 0) {
       fcc->fcc_term_sent = 1;
+      fcc->term_sent_time = get_time_ms();
       logger(LOG_DEBUG, "FCC: Normal termination message sent, term_seqn=%u (+2)", mcast_seqn);
     } else {
       return -1;
@@ -731,8 +810,15 @@ int fcc_handle_mcast_transition(stream_context_t *ctx, buffer_ref_t *buf_ref) {
   }
 
   /* Send termination message if not sent yet */
-  if (!fcc->fcc_term_sent && fcc_send_termination_message(ctx, seqn) < 0) {
-    return -1;
+  if (!fcc->fcc_term_sent) {
+    if (fcc_send_termination_message(ctx, seqn) < 0) {
+      return -1;
+    }
+    /* Unicast may already have caught up; this packet still goes to the pending list
+     * and is flushed with the next multicast packet. */
+    if (fcc_unicast_reached_term(fcc)) {
+      fcc_complete_unicast(ctx, "Reached termination sequence");
+    }
   }
 
   /* Keep original receive buffer alive for deferred sending */
