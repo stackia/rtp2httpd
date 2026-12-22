@@ -1,5 +1,5 @@
 import { clsx } from "clsx";
-import { CircleAlert, Play, X } from "lucide-react";
+import { CircleAlert, ExternalLink, Play, X } from "lucide-react";
 import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
@@ -14,6 +14,7 @@ import { createPortal } from "react-dom";
 import { usePlayerTouchGestures } from "../../hooks/use-player-touch-gestures";
 import { usePlayerTranslation } from "../../hooks/use-player-translation";
 import { useWallClockMinute } from "../../hooks/use-wall-clock-minute";
+import { getCodecErrorGuidance } from "../../lib/codec-error-guidance";
 import {
   getDocumentPictureInPicture,
   getDocumentPiPWindowOptions,
@@ -25,7 +26,7 @@ import {
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
 import { buildCatchupSegments } from "../../lib/m3u-parser";
-import { isVolumeControlSupported } from "../../lib/platform";
+import { getDesktopOS, isVolumeControlSupported } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
@@ -99,6 +100,7 @@ interface PlaybackErrorDisplay {
   statusText?: string;
   requestUrl?: string;
   suggestion?: string;
+  suggestionLink?: { href: string; label: string };
 }
 
 const MAX_RETRIES = 3;
@@ -741,8 +743,14 @@ function VideoPlayerComponent({
     }
 
     if (isCodecUnsupported) {
-      errorMessage = t("codecError");
-      errorDisplay = { message: errorMessage, description: technicalErrorMessage };
+      const guidance = getCodecErrorGuidance(playerError.codec, getDesktopOS());
+      errorMessage = t(guidance.messageKey);
+      errorDisplay = {
+        message: errorMessage,
+        description: technicalErrorMessage,
+        suggestion: t(guidance.suggestionKey),
+        suggestionLink: guidance.link && { href: guidance.link.href, label: t(guidance.link.labelKey) },
+      };
     } else if (!isUpstreamRequestError) {
       errorDisplay = { message: errorMessage };
     }
@@ -1976,6 +1984,17 @@ function VideoPlayerComponent({
               <div className="mt-3 rounded-lg border border-amber-200/15 bg-amber-100/8 px-3 py-2 text-xs leading-relaxed [@media(max-height:360px)]:mt-2 [@media(max-height:360px)]:py-1 md:text-sm">
                 <div className="font-medium text-amber-100">{t("suggestedAction")}</div>
                 <div className="mt-0.5 text-amber-50/70">{error.suggestion}</div>
+                {error.suggestionLink && (
+                  <a
+                    href={error.suggestionLink.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1.5 inline-flex items-center gap-1 font-medium text-amber-100 underline decoration-amber-100/40 underline-offset-2 hover:decoration-amber-100"
+                  >
+                    {error.suggestionLink.label}
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </a>
+                )}
               </div>
             )}
           </div>

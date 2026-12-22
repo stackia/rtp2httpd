@@ -26,6 +26,18 @@ export function isDesktopDevice(): boolean {
   return document.documentElement.dataset.playerPlatform === "desktop";
 }
 
+export type DesktopOS = "windows" | "macos";
+
+/** Desktop operating system for OS-specific guidance, or null when not a recognised desktop. */
+export function getDesktopOS(): DesktopOS | null {
+  if (!isDesktopDevice()) return null;
+  const platform = (navigator.userAgentData?.platform || navigator.platform || "").toLowerCase();
+  const ua = navigator.userAgent.toLowerCase();
+  if (platform.startsWith("win") || ua.includes("windows nt")) return "windows";
+  if (platform.startsWith("mac") || ua.includes("mac os x")) return "macos";
+  return null;
+}
+
 /**
  * Whether `HTMLMediaElement.volume` actually affects playback.
  *
