@@ -1,3 +1,4 @@
+import { H264ReferenceGuard } from "../h264/ref-guard";
 import { isFirefox } from "../utils/browser";
 import { IllegalStateException } from "../utils/exception";
 import Log from "../utils/logger";
@@ -136,8 +137,15 @@ class MP4Remuxer {
   private _videoTiming: TrackTimingState;
   private _pcmTiming: TrackTimingState;
   private _videoPresentationOffset: number | undefined;
+  /** Presentation offset in effect before the last discontinuity, reused when timestamps turn out continuous. */
+  private _videoPresentationOffsetBeforeDiscontinuity: number | undefined;
   private _videoInitialPresentationOffset: number | undefined;
   private _videoInitialOutputTime: number | undefined;
+  /** Keeps open-GOP / spliced H.264 decodable by strict decoders (null for other codecs). */
+  private _h264Guard: H264ReferenceGuard | null;
+  private _h264GuardAvcc: Uint8Array | undefined;
+  /** Set by insertDiscontinuity(); resolved against the next video sample's timestamps. */
+  private _videoDiscontinuityPending: boolean;
 
   private _audioMeta: TrackMetadata | null;
   private _videoMeta: TrackMetadata | null;
@@ -172,8 +180,12 @@ class MP4Remuxer {
     this._videoTiming = this._createTrackTimingState();
     this._pcmTiming = this._createTrackTimingState();
     this._videoPresentationOffset = undefined;
+    this._videoPresentationOffsetBeforeDiscontinuity = undefined;
     this._videoInitialPresentationOffset = undefined;
     this._videoInitialOutputTime = undefined;
+    this._h264Guard = null;
+    this._h264GuardAvcc = undefined;
+    this._videoDiscontinuityPending = false;
 
     this._audioMeta = null;
     this._videoMeta = null;
@@ -213,8 +225,12 @@ class MP4Remuxer {
     this._videoTiming = this._createTrackTimingState();
     this._pcmTiming = this._createTrackTimingState();
     this._videoPresentationOffset = undefined;
+    this._videoPresentationOffsetBeforeDiscontinuity = undefined;
     this._videoInitialPresentationOffset = undefined;
     this._videoInitialOutputTime = undefined;
+    this._h264Guard = null;
+    this._h264GuardAvcc = undefined;
+    this._videoDiscontinuityPending = false;
     this._audioMeta = null;
     this._videoMeta = null;
     this._onInitSegment = null;
@@ -256,11 +272,23 @@ class MP4Remuxer {
     this._audioNextDts = this._videoNextDts = undefined;
     this._silentAudioLastDts = undefined;
     this._silentAudioDurationResidual = 0;
+    if (this._videoPresentationOffset !== undefined) {
+      this._videoPresentationOffsetBeforeDiscontinuity = this._videoPresentationOffset;
+    }
     this._videoPresentationOffset = undefined;
+    this._videoDiscontinuityPending = true;
     // Resume quickly after a seek or stream discontinuity instead of waiting
     // for a complete steady-state batch.
     this._audioMediaSegmentEmitted = false;
     this._videoMediaSegmentEmitted = false;
+  }
+
+  /**
+   * The next video sample follows a gap in the coded stream (for example a
+   * reconnected live input): restart H.264 output at a random access point.
+   */
+  requireVideoRandomAccess(): void {
+    this._h264Guard?.requireRandomAccess();
   }
 
   setTsSegmentContinuityNormalization(enabled: boolean): void {
@@ -304,6 +332,20 @@ class MP4Remuxer {
     }
     const expectedDts = timing.lastOutputEndDts + bridgedDistance;
     return firstSampleOriginalDts - expectedDts;
+  }
+
+  /**
+   * A signaled discontinuity (TS discontinuity_indicator, demuxer resync) whose
+   * first DTS still continues the previous track timeline is not a real
+   * timeline break: keep the presentation mapping so open-GOP leading pictures
+   * stay where they belong instead of overlapping the previous segment.
+   */
+  private _continuesTrackTimeline(firstSampleOriginalDts: number, timing: TrackTimingState): boolean {
+    if (timing.lastOriginalEndDts === undefined) {
+      return false;
+    }
+    const tolerance = Math.max(100, 2 * (timing.lastOutputDuration ?? 40));
+    return Math.abs(firstSampleOriginalDts - timing.lastOriginalEndDts) <= tolerance;
   }
 
   private _recordTrackTiming(timing: TrackTimingState, sample: MP4Sample): void {
@@ -498,6 +540,28 @@ class MP4Remuxer {
     this._audioMediaSegmentEmitted = true;
   }
 
+  private _configureH264Guard(metadata: TrackMetadata): void {
+    const avcc = metadata.avcc instanceof Uint8Array ? metadata.avcc : undefined;
+    if (!avcc || !metadata.codec.startsWith("avc")) {
+      this._h264Guard = null;
+      this._h264GuardAvcc = undefined;
+      return;
+    }
+    const previous = this._h264GuardAvcc;
+    if (
+      this._h264Guard &&
+      previous &&
+      previous.byteLength === avcc.byteLength &&
+      previous.every((b, i) => b === avcc[i])
+    ) {
+      return;
+    }
+    // New codec configuration: the decoder is reinitialised, so output must
+    // restart at a random access point.
+    this._h264Guard = new H264ReferenceGuard(avcc);
+    this._h264GuardAvcc = avcc;
+  }
+
   private _onTrackMetadataReceived(type: string, metadata: TrackMetadata): void {
     let metabox: Uint8Array | null = null;
 
@@ -526,6 +590,7 @@ class MP4Remuxer {
     } else if (type === "video") {
       this._videoMeta = metadata;
       this._videoMediaSegmentEmitted = false;
+      this._configureH264Guard(metadata);
       metabox = MP4.generateInitSegment(metadata as unknown as import("./mp4-generator").MP4Meta);
     } else {
       return;
@@ -569,6 +634,14 @@ class MP4Remuxer {
     }
     this._dtsBase -= this._dtsBaseOffset;
     this._dtsBaseInited = true;
+  }
+
+  /** End of the last emitted video sample on the upstream DTS clock (ms), if any. */
+  getVideoUpstreamEndDts(): number | undefined {
+    if (!this._dtsBaseInited || this._videoTiming.lastOriginalEndDts === undefined) {
+      return undefined;
+    }
+    return this._videoTiming.lastOriginalEndDts + this._dtsBase;
   }
 
   getTimestampBase(): number | undefined {
@@ -893,7 +966,33 @@ class MP4Remuxer {
       return;
     }
 
+    if (this._videoDiscontinuityPending) {
+      this._videoDiscontinuityPending = false;
+      const originalDts = (samples[0] as VideoSample).dts - this._dtsBase;
+      if (!this._continuesTrackTimeline(originalDts, this._videoTiming)) {
+        // Real break in the coded stream: references from before it are gone.
+        this._h264Guard?.requireRandomAccess();
+      }
+    }
+    if (this._h264Guard?.awaitingRandomAccess) {
+      // Nothing before the next random access point is decodable; drop it before
+      // the timeline is anchored so the random access point anchors it instead.
+      while (samples.length > 0 && !(samples[0] as VideoSample).isKeyframe) {
+        mdatBytes -= (samples.shift() as VideoSample).length;
+      }
+      if (samples.length === 0) {
+        track.samples = [];
+        track.length = 0;
+        return;
+      }
+    }
+
     const firstSampleOriginalDts = (samples[0] as VideoSample).dts - this._dtsBase;
+    const reusePresentationOffset =
+      this._videoPresentationOffset === undefined &&
+      this._videoNextDts === undefined &&
+      this._videoPresentationOffsetBeforeDiscontinuity !== undefined &&
+      this._continuesTrackTimeline(firstSampleOriginalDts, this._videoTiming);
 
     const dtsCorrection = this._computeDtsCorrection(
       "video",
@@ -910,13 +1009,18 @@ class MP4Remuxer {
     for (let i = 0; i < samples.length; i++) {
       const sample = samples[i] as VideoSample;
       const originalDts = sample.dts - this._dtsBase;
-      const isKeyframe = sample.isKeyframe;
+      let isKeyframe = sample.isKeyframe;
+      let units = sample.units;
+      let size = sample.length;
 
       const dts = nextOutputDts;
       const originalPts = originalDts + sample.cts;
       const correctedPtsBase = this._tsSegmentContinuityNormalization ? originalPts - dtsCorrection : originalPts;
       if (this._videoPresentationOffset === undefined) {
-        this._videoPresentationOffset = correctedPtsBase - dts;
+        this._videoPresentationOffset =
+          reusePresentationOffset && this._videoPresentationOffsetBeforeDiscontinuity !== undefined
+            ? this._videoPresentationOffsetBeforeDiscontinuity
+            : correctedPtsBase - dts;
         if (this._videoInitialPresentationOffset === undefined) {
           this._videoInitialPresentationOffset = this._videoPresentationOffset;
         }
@@ -926,6 +1030,18 @@ class MP4Remuxer {
       if (pts < presentationFloor - 0.001) {
         mdatBytes -= sample.length;
         continue;
+      }
+
+      if (this._h264Guard) {
+        const guarded = this._h264Guard.process({ units, isKeyframe, pts: originalPts });
+        if (!guarded) {
+          mdatBytes -= sample.length;
+          continue;
+        }
+        mdatBytes += guarded.length - sample.length;
+        units = guarded.units;
+        size = guarded.length;
+        isKeyframe = guarded.isKeyframe;
       }
 
       if (firstDts === -1) {
@@ -943,8 +1059,8 @@ class MP4Remuxer {
         dts: dts,
         pts: pts,
         cts: cts,
-        units: sample.units,
-        size: sample.length,
+        units: units,
+        size: size,
         isKeyframe: isKeyframe,
         duration: sampleDuration,
         originalDts: originalDts,

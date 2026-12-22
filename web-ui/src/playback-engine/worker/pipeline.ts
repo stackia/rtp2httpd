@@ -67,6 +67,10 @@ const HLS_URL_RE = /\.m3u8?($|\?)/i;
 const CANCELLED = Symbol("cancelled");
 type SourceMode = "continuous-live-ts" | "static-ts-list" | "hls";
 const PCR_TIMESCALE = 90000;
+/** 33-bit MPEG-TS timestamp wrap, in milliseconds. */
+const TS_TIMESTAMP_WRAP_MS = 0x200000000 / 90;
+/** Max DTS distance for an HLS discontinuity to still count as the same timeline. */
+const HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS = 200;
 const BITRATE_MEDIA_WINDOW_MS = 5000;
 const BITRATE_STABLE_AFTER_MS = 500;
 const BITRATE_UPDATE_INTERVAL_MS = 1000;
@@ -141,6 +145,8 @@ class Pipeline {
   private _resumeGate: (() => void) | null = null;
   /** dts offset (ms) to apply when the remuxer is next created (HLS discontinuity / seek). */
   private _pendingDtsOffsetMs = 0;
+  /** Segment start (s) of a mid-session HLS-TS discontinuity whose reset waits for the first chunk's timestamps. */
+  private _deferredDiscontinuityStart: number | null = null;
 
   // --- fMP4 passthrough state ---
   private _fmp4Mode = false;
@@ -525,6 +531,7 @@ class Pipeline {
       this._remuxer = null;
     }
     this._pendingDtsOffsetMs = 0;
+    this._deferredDiscontinuityStart = null;
     this._fmp4Mode = false;
     this._fmp4InitSent = false;
     this._fmp4Chunks = [];
@@ -599,7 +606,14 @@ class Pipeline {
       try {
         if (meta.resetRemuxer) {
           const initSegmentChanged = meta.initUrl !== undefined && meta.initUrl !== this._lastInitUrl;
-          this._resetTransmux(meta.start, !this._fmp4Mode || initSegmentChanged);
+          if (this._hlsSource && !this._fmp4Mode && !meta.initUrl && this._demuxer && this._remuxer) {
+            // EXT-X-DISCONTINUITY between TS segments: many packagers tag
+            // boundaries whose timestamps are actually continuous. Decide from
+            // the first chunk instead of re-anchoring unconditionally.
+            this._deferredDiscontinuityStart = meta.start;
+          } else {
+            this._resetTransmux(meta.start, !this._fmp4Mode || initSegmentChanged);
+          }
         }
         if (meta.initUrl && meta.initUrl !== this._lastInitUrl) {
           if (!(await this._waitIfPaused(runId))) return;
@@ -621,6 +635,7 @@ class Pipeline {
           // Keep each HLS TS input segment as a hard batching boundary. Codec
           // metadata remains reusable, but all complete media samples must be
           // emitted before loading the next playlist segment.
+          this._demuxer?.flushPendingPESPackets();
           this._demuxer?.flushSegmentBoundary();
           this._remuxer?.flushStashedSamples();
         } else {
@@ -661,12 +676,17 @@ class Pipeline {
   }
 
   private _shouldAnchorSegment(meta: SegmentMeta): boolean {
+    // A deferred HLS discontinuity that turned out continuous keeps the existing remuxer.
+    if (meta.resetRemuxer && this._hlsSource && this._demuxer && this._remuxer) {
+      return false;
+    }
     return meta.resetRemuxer || !this._hlsSource;
   }
 
   private _finishTsInputBoundary(): void {
     // Flush stashed samples at every TS segment boundary so the next segment's first
     // remux batch is not mixed with the previous segment's tail.
+    this._demuxer?.flushPendingVideoField();
     this._demuxer?.flushSegmentBoundary();
     this._remuxer?.flushStashedSamples();
     this._workerAudioDecoder?.reset();
@@ -679,6 +699,8 @@ class Pipeline {
     }
 
     this._finishTsInputBoundary();
+    // The reconnected stream joins mid-GOP: references from before the gap are gone.
+    this._remuxer?.requireVideoRandomAccess();
     this._fmp4Mode = false;
     this._fmp4Chunks = [];
     ioctl.onDataArrival = (data, byteStart) => this._onInputChunk(meta, data, byteStart);
@@ -744,6 +766,7 @@ class Pipeline {
 
     const probeData = TSDemuxer.probe(data);
     if (probeData.match) {
+      this._resolveDeferredDiscontinuity(data, probeData);
       this._setupTSDemuxerRemuxer(probeData, meta);
       if (this._ioctl && this._demuxer) {
         const demuxer = this._demuxer;
@@ -775,6 +798,26 @@ class Pipeline {
   }
 
   // ---- MPEG-TS path ----
+
+  /** Keep the output timeline across a tagged discontinuity whose DTS continues the previous segment. */
+  private _resolveDeferredDiscontinuity(data: Uint8Array, probeData: ReturnType<typeof TSDemuxer.probe>): void {
+    const start = this._deferredDiscontinuityStart;
+    if (start === null) {
+      return;
+    }
+    this._deferredDiscontinuityStart = null;
+    const firstDts = TSDemuxer.peekFirstVideoDts(data, probeData);
+    const expectedDts = this._remuxer?.getVideoUpstreamEndDts();
+    if (firstDts !== undefined && expectedDts !== undefined) {
+      const wrapped = (((firstDts - expectedDts) % TS_TIMESTAMP_WRAP_MS) + TS_TIMESTAMP_WRAP_MS) % TS_TIMESTAMP_WRAP_MS;
+      const distance = Math.min(wrapped, TS_TIMESTAMP_WRAP_MS - wrapped);
+      if (distance <= HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS) {
+        Log.v(this.TAG, `HLS discontinuity with continuous timestamps (${Math.round(distance)}ms); keeping timeline`);
+        return;
+      }
+    }
+    this._resetTransmux(start, true);
+  }
 
   private _setupTSDemuxerRemuxer(probeData: unknown, meta: SegmentMeta): void {
     const shouldAnchor = this._shouldAnchorSegment(meta);

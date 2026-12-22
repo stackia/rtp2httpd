@@ -54,3 +54,148 @@ describe("TS packet offsets", () => {
     expect(demux.onError).not.toHaveBeenCalled();
   });
 });
+
+describe("H.264 field-coded video", () => {
+  const VIDEO_PID = 257;
+  let cc = 0;
+
+  /** Split a PES into TS packets on the video PID (adaptation-field stuffing on the last one). */
+  function pesPackets(payload: Uint8Array, pts?: number, dts?: number, rai = false): Uint8Array[] {
+    const header: number[] = [0, 0, 1, 0xe0, 0, 0, 0x80];
+    const timestamp = (prefix: number, value: number) => [
+      (prefix << 4) | ((Math.floor(value / 2 ** 30) & 7) << 1) | 1,
+      Math.floor(value / 2 ** 22) & 0xff,
+      ((Math.floor(value / 2 ** 15) & 0x7f) << 1) | 1,
+      Math.floor(value / 2 ** 7) & 0xff,
+      ((value & 0x7f) << 1) | 1,
+    ];
+    if (pts !== undefined && dts !== undefined) {
+      header.push(0xc0, 10, ...timestamp(3, pts), ...timestamp(1, dts));
+    } else if (pts !== undefined) {
+      header.push(0x80, 5, ...timestamp(2, pts));
+    } else {
+      header.push(0, 0);
+    }
+    const pes = new Uint8Array([...header, ...payload]);
+    const packets: Uint8Array[] = [];
+    for (let offset = 0, first = true; offset < pes.length; first = false) {
+      const flags = first && rai;
+      let adaptationBytes = flags ? 2 : 0;
+      const take = Math.min(pes.length - offset, 184 - adaptationBytes);
+      if (take < 184 - adaptationBytes) {
+        adaptationBytes = 184 - take;
+      }
+      const packet = new Uint8Array(188);
+      packet.set([
+        0x47,
+        (first ? 0x40 : 0) | (VIDEO_PID >> 8),
+        VIDEO_PID & 0xff,
+        (adaptationBytes ? 0x30 : 0x10) | (cc++ & 15),
+      ]);
+      let p = 4;
+      if (adaptationBytes) {
+        packet[p++] = adaptationBytes - 1;
+        if (adaptationBytes >= 2) {
+          packet[p++] = flags ? 0x40 : 0;
+          packet.fill(0xff, p, 4 + adaptationBytes);
+          p = 4 + adaptationBytes;
+        }
+      }
+      packet.set(pes.subarray(offset, offset + take), p);
+      packets.push(packet);
+      offset += take;
+    }
+    return packets;
+  }
+
+  function annexB(...nals: Uint8Array[]): Uint8Array {
+    const out: number[] = [];
+    for (const nal of nals) {
+      out.push(0, 0, 0, 1, ...nal);
+    }
+    return new Uint8Array(out);
+  }
+
+  it("emits complementary fields as one frame sample and honours recovery point SEI", async () => {
+    const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
+    const sps = buildSps();
+    const pps = buildPps();
+    const slice = (o: {
+      sliceType: number;
+      frameNum: number;
+      field: "top" | "bottom";
+      pocLsb: number;
+      refIdc?: number;
+    }) => buildSlice({ sps: sps.sps, pps: pps.pps, ...o });
+    const aud = new Uint8Array([0x09, 0xf0]);
+    const recovery = new Uint8Array([0x06, 0x06, 0x01, 0xc4, 0x80]);
+    const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
+    const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
+    const t0 = 900000;
+    const packets = [
+      pat,
+      pmt,
+      // No random_access_indicator: the recovery point SEI marks the entry picture.
+      ...pesPackets(
+        annexB(aud, sps.nal, pps.nal, recovery, slice({ sliceType: 7, frameNum: 5, field: "top", pocLsb: 20 })),
+        t0 + 7200,
+        t0,
+      ),
+      ...pesPackets(
+        annexB(aud, slice({ sliceType: 5, frameNum: 5, field: "bottom", pocLsb: 21 })),
+        t0 + 9000,
+        t0 + 1800,
+      ),
+      ...pesPackets(
+        annexB(aud, slice({ sliceType: 6, frameNum: 6, field: "top", pocLsb: 18, refIdc: 0 })),
+        t0 + 3600,
+        t0 + 3600,
+      ),
+      // A second field may come without PES timestamps.
+      ...pesPackets(annexB(aud, slice({ sliceType: 6, frameNum: 6, field: "bottom", pocLsb: 19, refIdc: 0 }))),
+      ...pesPackets(annexB(aud, slice({ sliceType: 5, frameNum: 6, field: "top", pocLsb: 28 })), t0 + 14400, t0 + 7200),
+      ...pesPackets(
+        annexB(aud, slice({ sliceType: 5, frameNum: 6, field: "bottom", pocLsb: 29 })),
+        t0 + 16200,
+        t0 + 9000,
+      ),
+    ];
+    const bytes = transport(packets, 188);
+    const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+    demux.onError = vi.fn();
+    demux.onTrackMetadata = vi.fn();
+    const samples: {
+      units: { type: number; data: Uint8Array }[];
+      isKeyframe: boolean;
+      dts: number;
+      pts: number;
+      length: number;
+    }[] = [];
+    demux.onDataAvailable = (_audio, video) => {
+      const track = video as unknown as { samples: typeof samples; length: number };
+      samples.push(...track.samples);
+      track.samples = [];
+      track.length = 0;
+    };
+    demux.parseChunks(bytes, 0);
+    demux.flushPendingPESPackets();
+    demux.flushSegmentBoundary();
+
+    expect(demux.onError).not.toHaveBeenCalled();
+    expect(samples.map((s) => [s.isKeyframe, s.dts, s.pts])).toEqual([
+      [true, 10000, 10080],
+      [false, 10040, 10040],
+      [false, 10080, 10160],
+    ]);
+    // Units before the init segment (AUD, SPS) are not part of the first sample;
+    // the second field's access unit delimiter is dropped.
+    expect(samples.map((s) => s.units.map((u) => u.type))).toEqual([
+      [8, 6, 1, 1],
+      [9, 1, 1],
+      [9, 1, 1],
+    ]);
+    for (const sample of samples) {
+      expect(sample.length).toBe(sample.units.reduce((n, u) => n + 4 + u.data.byteLength, 0));
+    }
+  });
+});

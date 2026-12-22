@@ -3,6 +3,7 @@ import type { PlayerConfig } from "../config";
 import { PlayerErrors } from "../errors";
 import { type LiveSessionAnchor, lagBehindLiveEdge } from "../timeline/wall-clock";
 import type { MSEPlaybackController, PlayerSegment } from "../types";
+import Log from "../utils/logger";
 import type { WorkerCommand, WorkerEvent } from "../worker/messages";
 import TransmuxWorker from "../worker/transmux-worker.ts?worker&inline";
 import { setupLiveSync } from "./live-sync";
@@ -23,6 +24,14 @@ export function isBuffered(video: HTMLMediaElement, seconds: number): boolean {
 const VOD_FORWARD_BUFFER_PAUSE = 30;
 const BACKPRESSURE_RESUME_BUFFER_AHEAD = 15;
 const LIVE_STATE_TOLERANCE = 3;
+const TAG = "MSEPlaybackController";
+/** The playhead must be frozen this long (while playing) before the gap watchdog intervenes. */
+const GAP_STALL_DETECT_MS = 500;
+const GAP_WATCHDOG_INTERVAL_MS = 250;
+/** Browsers stop slightly before a range end (about one frame); treat that as "at the end". */
+const GAP_RANGE_END_TOLERANCE = 0.25;
+/** Land slightly inside the next range so the element does not stall on its boundary. */
+const GAP_JUMP_OFFSET = 0.01;
 const HLS_URL_RE = /\.m3u8?($|\?)/i;
 
 type SourceMode = "continuous-live-ts" | "static-ts-list" | "hls";
@@ -38,6 +47,8 @@ export function createMSEPlaybackController(
   let pendingSegments: PlayerSegment[] | null = null;
   let destroyLiveSync: (() => void) | null = null;
   let mseGeneration = 0;
+  /** MSE generation whose media error has already been reported (one report per session). */
+  let mseErrorReportedGen = -1;
   let liveSyncEnabled = config.liveSync;
   /** Live edge assuming continuous playback since session start. */
   let liveSessionAnchor: LiveSessionAnchor | null = null;
@@ -436,6 +447,7 @@ export function createMSEPlaybackController(
         });
         return;
       }
+      mseErrorReportedGen = mseGeneration;
       impl.onError?.({
         category: "media",
         detail: PlayerErrors.MEDIA_MSE_ERROR,
@@ -460,6 +472,55 @@ export function createMSEPlaybackController(
   };
   video.addEventListener("play", onVideoPlay);
   video.addEventListener("timeupdate", onVideoTimeUpdate);
+
+  // A fatal decode error stops the media pipeline, but unless a later append
+  // fails nothing reports it: playback would freeze with video.error set.
+  const onVideoError = () => {
+    const mediaError = video.error;
+    if (!mse || mediaError?.code !== MediaError.MEDIA_ERR_DECODE) return;
+    if (mseErrorReportedGen === mseGeneration) return;
+    mseErrorReportedGen = mseGeneration;
+    impl.onError?.({
+      category: "media",
+      detail: PlayerErrors.MEDIA_MSE_ERROR,
+      info: `HTMLMediaElement.error: ${mediaError.message || `code=${mediaError.code}`}`,
+      code: mediaError.code,
+    });
+  };
+  video.addEventListener("error", onVideoError);
+
+  // Buffer-hole watchdog: MSE never plays across a gap between buffered ranges,
+  // it waits there forever without raising an error. Skip the hole once the
+  // playhead has stopped at the end of a range and more media is buffered after it.
+  let lastPlayheadTime = -1;
+  let lastPlayheadMoveAt = 0;
+  function checkBufferHole(): void {
+    const now = performance.now();
+    const currentTime = video.currentTime;
+    if (video.paused || video.seeking || video.ended || video.playbackRate === 0 || currentTime !== lastPlayheadTime) {
+      lastPlayheadTime = currentTime;
+      lastPlayheadMoveAt = now;
+      return;
+    }
+    if (now - lastPlayheadMoveAt < GAP_STALL_DETECT_MS || video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      return;
+    }
+    const buffered = video.buffered;
+    for (let i = 0; i < buffered.length; i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (currentTime >= start && currentTime < end - GAP_RANGE_END_TOLERANCE) {
+        return; // stalled with media ahead in the same range: not a buffer hole
+      }
+      if (start > currentTime) {
+        Log.w(TAG, `Skipping ${Math.round((start - currentTime) * 1000)}ms buffer hole at ${currentTime.toFixed(3)}s`);
+        lastPlayheadMoveAt = now;
+        video.currentTime = start + GAP_JUMP_OFFSET;
+        return;
+      }
+    }
+  }
+  const bufferHoleTimer = setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
 
   const impl: MSEPlaybackController = {
     onError: null,
@@ -531,6 +592,8 @@ export function createMSEPlaybackController(
       impl.suspend();
       video.removeEventListener("play", onVideoPlay);
       video.removeEventListener("timeupdate", onVideoTimeUpdate);
+      video.removeEventListener("error", onVideoError);
+      clearInterval(bufferHoleTimer);
       if (worker) {
         const cmd: WorkerCommand = { type: "destroy" };
         worker.postMessage(cmd);

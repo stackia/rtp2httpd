@@ -104,6 +104,12 @@ interface PlaybackErrorDisplay {
 }
 
 const MAX_RETRIES = 3;
+/**
+ * Decode errors are usually transient (upstream packet loss) and get free
+ * retries, but only this many in a row without stable playback in between:
+ * a stream the browser can never decode must not reload forever.
+ */
+const MAX_FREE_DECODE_ERROR_RETRIES = 5;
 const INACTIVE_RENDER_STATE: PlayerRenderState = { active: false, deinterlacing: false };
 
 type SlotId = "a" | "b";
@@ -351,6 +357,7 @@ function VideoPlayerComponent({
   const hideControlsTimeoutRef = useRef<number>(0);
   const [retryCount, setRetryCount] = useState(0);
   const [retryBaseline, setRetryBaseline] = useState(0);
+  const [decodeErrorStreak, setDecodeErrorStreak] = useState(0);
   /** Synchronous flag: segments reload is error recovery, not a user/channel switch. */
   const isRetrySeekRef = useRef(false);
   const stablePlaybackTimeoutRef = useRef<number>(0);
@@ -715,7 +722,10 @@ function VideoPlayerComponent({
       if (playerError.detail === PlayerErrors.MEDIA_MSE_ERROR) {
         const video = slotVideoRef(slotId).current;
         if (playerError.info?.includes("HTMLMediaElement.error")) {
-          if (video?.error?.message?.includes("PIPELINE_ERROR_DECODE")) {
+          if (
+            video?.error?.message?.includes("PIPELINE_ERROR_DECODE") &&
+            decodeErrorStreak < MAX_FREE_DECODE_ERROR_RETRIES
+          ) {
             decodingErrorRetry = true;
           }
           if (video?.error?.message && !errorMessage.includes(video.error.message)) {
@@ -762,6 +772,7 @@ function VideoPlayerComponent({
         console.log(`Retrying playback (attempt ${retryCount + 1 - retryBaseline}/${MAX_RETRIES})...`);
       } else {
         setRetryBaseline(retryBaseline + 1);
+        setDecodeErrorStreak(decodeErrorStreak + 1);
         console.log(`Retrying playback due to decoding error...`);
       }
       isRetrySeekRef.current = true;
@@ -821,6 +832,7 @@ function VideoPlayerComponent({
     } else {
       setRetryCount(0);
       setRetryBaseline(0);
+      setDecodeErrorStreak(0);
       isRetrySeekRef.current = false;
     }
   }
@@ -1234,6 +1246,7 @@ function VideoPlayerComponent({
         console.log(`Resetting accepted retry count after stable playback`);
         setRetryBaseline(retryCount);
       }
+      setDecodeErrorStreak(0);
     }, 30000);
   });
 
