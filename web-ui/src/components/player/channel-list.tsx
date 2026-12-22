@@ -1,5 +1,5 @@
 import { clsx } from "clsx";
-import { Search } from "lucide-react";
+import { ChevronDown, Search } from "lucide-react";
 import { memo, type RefObject, useCallback, useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePlayerTranslation } from "../../hooks/use-player-translation";
 import { useWallClockMinute } from "../../hooks/use-wall-clock-minute";
@@ -87,6 +87,137 @@ const ChannelListResults = memo(function ChannelListResults({
           currentProgram={currentProgramMap[channel.id]}
         />
       ))}
+    </div>
+  );
+});
+
+interface ChannelGroupsProps {
+  groups: string[];
+  selectedGroup: string | null;
+  onSelectGroup: (group: string | null) => void;
+  locale: Locale;
+}
+
+const COLLAPSED_GROUP_ROWS = 2;
+
+const ChannelGroups = memo(function ChannelGroups({
+  groups,
+  selectedGroup,
+  onSelectGroup,
+  locale,
+}: ChannelGroupsProps) {
+  const t = usePlayerTranslation(locale);
+  const [expanded, setExpanded] = useState(false);
+  // Height of the collapsed viewport, or null when every chip fits in the collapsed rows.
+  const [collapsedHeight, setCollapsedHeight] = useState<number | null>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const chipsRef = useRef<HTMLDivElement>(null);
+
+  // Find where the first hidden row starts so the toggle only appears when chips overflow, and
+  // cut the viewport midway through the row gap: ending exactly on the last visible chip's edge
+  // lets subpixel rounding clip its bottom border.
+  useLayoutEffect(() => {
+    const chips = chipsRef.current;
+    if (!chips) return;
+    const measure = () => {
+      let rows = 0;
+      let rowTop = Number.NaN;
+      let visibleBottom = 0;
+      let height: number | null = null;
+      for (const child of chips.children) {
+        const chip = child as HTMLElement;
+        if (chip.offsetTop !== rowTop) {
+          rowTop = chip.offsetTop;
+          rows += 1;
+          if (rows > COLLAPSED_GROUP_ROWS) {
+            height = Math.round((visibleBottom + rowTop) / 2);
+            break;
+          }
+        }
+        visibleBottom = Math.max(visibleBottom, chip.offsetTop + chip.offsetHeight);
+      }
+      setCollapsedHeight(height);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(chips);
+    return () => observer.disconnect();
+  }, []);
+
+  // Keep the selected chip visible inside the collapsed two-row viewport.
+  useLayoutEffect(() => {
+    if (expanded) return;
+    const viewport = viewportRef.current;
+    const chips = chipsRef.current;
+    if (!viewport || !chips) return;
+    const selectedIndex = selectedGroup === null ? 0 : groups.indexOf(selectedGroup) + 1;
+    const selected = chips.children[selectedIndex] as HTMLElement | undefined;
+    if (!selectedIndex || !selected) {
+      viewport.scrollTop = 0;
+      return;
+    }
+    const top = selected.offsetTop;
+    const bottom = top + selected.offsetHeight;
+    if (top < viewport.scrollTop) {
+      viewport.scrollTop = top;
+    } else if (bottom > viewport.scrollTop + viewport.clientHeight) {
+      viewport.scrollTop = bottom - viewport.clientHeight;
+    }
+  }, [expanded, selectedGroup, groups]);
+
+  const handleSelect = (group: string | null) => {
+    onSelectGroup(group);
+    setExpanded(false);
+  };
+
+  const overflowing = collapsedHeight !== null;
+  const isExpanded = expanded && overflowing;
+
+  return (
+    <div className="player-performance-channel-groups mt-2 flex items-start gap-1.5 border-blue-950/10 border-y bg-[linear-gradient(90deg,rgba(224,242,254,0.55),rgba(238,242,255,0.68))] px-2 py-2 dark:border-blue-100/10 dark:bg-[linear-gradient(90deg,rgba(4,19,42,0.6),rgba(20,17,58,0.58))]">
+      <div
+        ref={viewportRef}
+        id="channel-groups"
+        className={clsx(
+          "relative min-w-0 flex-1 overflow-y-auto overscroll-contain",
+          isExpanded ? "max-h-[min(50vh,24rem)]" : "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        )}
+        style={isExpanded || collapsedHeight === null ? undefined : { maxHeight: collapsedHeight }}
+      >
+        <div ref={chipsRef} className="flex flex-wrap items-center gap-1.5">
+          {[null, ...groups].map((group) => (
+            <button
+              type="button"
+              key={group ?? "all"}
+              aria-pressed={selectedGroup === group}
+              onClick={() => handleSelect(group)}
+              className={clsx(
+                "player-performance-effect player-performance-motion min-h-7 max-w-full overflow-hidden text-ellipsis whitespace-nowrap rounded-full border px-2.5 py-1 font-medium text-xs leading-none transition-[color,background-color,border-color,box-shadow]",
+                selectedGroup === group
+                  ? "player-performance-group-selected border-blue-400/30 bg-blue-500/10 text-blue-700 shadow-[0_4px_12px_rgba(37,99,235,0.1)] dark:border-blue-300/20 dark:bg-blue-400/14 dark:text-blue-200 dark:shadow-[0_4px_12px_rgba(37,99,235,0.08)]"
+                  : "player-performance-group-default cursor-pointer border border-blue-900/8 bg-white/55 text-slate-500 hover:border-blue-400/30 hover:bg-blue-50/80 hover:text-blue-800 dark:border-blue-100/10 dark:bg-slate-950/35 dark:text-slate-400 dark:hover:bg-blue-300/10 dark:hover:text-blue-100",
+              )}
+            >
+              {group ?? t("allChannels")}
+            </button>
+          ))}
+        </div>
+      </div>
+      {overflowing && (
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          aria-expanded={isExpanded}
+          aria-controls="channel-groups"
+          aria-label={isExpanded ? t("collapseGroups") : t("expandGroups")}
+          title={isExpanded ? t("collapseGroups") : t("expandGroups")}
+          className="player-performance-group-default player-performance-motion flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full border border-blue-900/8 bg-white/55 text-slate-500 transition-[color,background-color,border-color] hover:border-blue-400/30 hover:bg-blue-50/80 hover:text-blue-800 dark:border-blue-100/10 dark:bg-slate-950/35 dark:text-slate-400 dark:hover:bg-blue-300/10 dark:hover:text-blue-100"
+        >
+          <ChevronDown
+            className={clsx("player-performance-motion h-4 w-4 transition-transform", isExpanded && "rotate-180")}
+          />
+        </button>
+      )}
     </div>
   );
 });
@@ -224,25 +355,7 @@ function ChannelListComponent({
 
       {/* Groups */}
       {groups && groups.length > 0 && (
-        <div className="player-performance-channel-groups mt-2 border-blue-950/10 border-y bg-[linear-gradient(90deg,rgba(224,242,254,0.55),rgba(238,242,255,0.68))] px-2 py-2 dark:border-blue-100/10 dark:bg-[linear-gradient(90deg,rgba(4,19,42,0.6),rgba(20,17,58,0.58))]">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[null, ...groups].map((group) => (
-              <button
-                type="button"
-                key={group ?? "all"}
-                onClick={() => setSelectedGroup(group)}
-                className={clsx(
-                  "player-performance-effect player-performance-motion min-h-7 max-w-full overflow-hidden text-ellipsis whitespace-nowrap rounded-full border px-2.5 py-1 font-medium text-xs leading-none transition-[color,background-color,border-color,box-shadow]",
-                  selectedGroup === group
-                    ? "player-performance-group-selected border-blue-400/30 bg-blue-500/10 text-blue-700 shadow-[0_4px_12px_rgba(37,99,235,0.1)] dark:border-blue-300/20 dark:bg-blue-400/14 dark:text-blue-200 dark:shadow-[0_4px_12px_rgba(37,99,235,0.08)]"
-                    : "player-performance-group-default cursor-pointer border border-blue-900/8 bg-white/55 text-slate-500 hover:border-blue-400/30 hover:bg-blue-50/80 hover:text-blue-800 dark:border-blue-100/10 dark:bg-slate-950/35 dark:text-slate-400 dark:hover:bg-blue-300/10 dark:hover:text-blue-100",
-                )}
-              >
-                {group ?? t("allChannels")}
-              </button>
-            ))}
-          </div>
-        </div>
+        <ChannelGroups groups={groups} selectedGroup={selectedGroup} onSelectGroup={setSelectedGroup} locale={locale} />
       )}
 
       {/* Channel List */}
