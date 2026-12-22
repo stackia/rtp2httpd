@@ -20,6 +20,8 @@ const base: TranslationDict = {
   // Channel list
   searchChannels: "Search channels...",
   allChannels: "All",
+  expandGroups: "Show all groups",
+  collapseGroups: "Collapse groups",
   catchup: "Catchup",
   catchupSupported: "Catchup supported",
   mediaLinkCopied: "Media link copied",
@@ -171,6 +173,8 @@ const zhHans: TranslationDict = {
   // 频道列表
   searchChannels: "搜索频道...",
   allChannels: "全部",
+  expandGroups: "展开全部分组",
+  collapseGroups: "收起分组",
   catchup: "回看",
   catchupSupported: "支持回看",
   mediaLinkCopied: "已复制媒体直链",
@@ -321,6 +325,8 @@ const zhHant: TranslationDict = {
   // 頻道列表
   searchChannels: "搜尋頻道...",
   allChannels: "全部",
+  expandGroups: "展開全部分組",
+  collapseGroups: "收起分組",
   catchup: "回看",
   catchupSupported: "支援回看",
   mediaLinkCopied: "已複製媒體直鏈",
