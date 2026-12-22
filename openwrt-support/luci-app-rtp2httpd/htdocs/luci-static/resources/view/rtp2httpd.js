@@ -664,13 +664,13 @@ return view.extend({
     o = s.taboption(
       "player",
       form.Button,
-      "_refresh_m3u",
-      _("Refresh M3U / EPG"),
+      "_reload_m3u",
+      _("Reload M3U / EPG"),
       _(
-        "Make the running service fetch the external M3U playlist and EPG again right away, without waiting for the update interval. Save & Apply pending changes first. In config file mode, /etc/rtp2httpd.conf is reloaded as well."
+        "Make the running service download the external M3U playlist and EPG again and reload them now, without waiting for the update interval. Save & Apply pending changes first. In config file mode, /etc/rtp2httpd.conf is reloaded as well."
       )
     );
-    o.inputtitle = _("Refresh Now");
+    o.inputtitle = _("Reload Now");
     o.inputstyle = "reload";
     o.onclick = function (ev, section_id) {
       return uci.load("rtp2httpd").then(function () {
@@ -680,7 +680,7 @@ return view.extend({
           "use_config_file"
         );
 
-        // In UCI mode there is nothing to refresh without an external M3U
+        // In UCI mode there is nothing to reload without an external M3U
         if (use_config_file !== "1") {
           var m3u = uci.get("rtp2httpd", section_id, "external_m3u");
           if (!m3u || m3u.trim() === "") {
@@ -690,7 +690,7 @@ return view.extend({
         }
 
         return fs
-          .exec("/etc/init.d/rtp2httpd", ["refresh"])
+          .exec("/etc/init.d/rtp2httpd", ["reload_m3u"])
           .then(function (res) {
             if (res.code !== 0) {
               var output = (res.stderr || res.stdout || "").trim();
@@ -699,7 +699,7 @@ return view.extend({
             var message = E(
               "p",
               _(
-                "Refresh triggered. Check the status dashboard or system log for the result."
+                "M3U / EPG reload started. Check the status dashboard or system log for the result."
               )
             );
             if (ui.addTimeLimitedNotification) {
@@ -711,7 +711,7 @@ return view.extend({
           .catch(function (err) {
             ui.addNotification(
               null,
-              E("p", _("Refresh failed: %s").format(err.message || err)),
+              E("p", _("Failed to reload M3U / EPG: %s").format(err.message || err)),
               "danger"
             );
           });

@@ -11,7 +11,7 @@
       "uci": ["rtp2httpd"],
       "file": {
         "/etc/rtp2httpd.conf": ["write"],
-        "/etc/init.d/rtp2httpd refresh": ["exec"]
+        "/etc/init.d/rtp2httpd reload_m3u": ["exec"]
       }
     }
   }
