@@ -471,9 +471,10 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
   }
 
   if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                               service->seek_end_offset_seconds, service->user_agent, service->seek_mode,
-                               service->seek_mode_tz_explicit, service->seek_mode_tz_offset_seconds,
-                               service->seek_mode_window_seconds, &seek_parse_result) != 0) {
+                               service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
+                               service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
+                               service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
+                               &seek_parse_result) != 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse seek parameters");
     return -1;
   }
@@ -552,12 +553,17 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
     }
 
     if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                                 service->seek_end_offset_seconds, service->user_agent, service->seek_mode,
-                                 service->seek_mode_tz_explicit, service->seek_mode_tz_offset_seconds,
-                                 service->seek_mode_window_seconds, &seek_parse_result) != 0) {
+                                 service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
+                                 service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
+                                 service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
+                                 &seek_parse_result) != 0) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to parse seek parameters");
       return -1;
     }
+
+    /* Once this request has settled the seek time zone, times an upstream puts
+     * into a redirect Location are UTC; mark rewritten Locations accordingly. */
+    ctx->http_proxy->seek_tz_resolved = service->seek_tz_explicit || seek_parse_result.tz_applied;
 
     /* Build proxy URL with template substitution or seek param append */
     char proxy_url[2048];

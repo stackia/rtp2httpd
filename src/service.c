@@ -776,6 +776,84 @@ static void service_strip_query_param(char *query_start, const char *param_name)
   }
 }
 
+/**
+ * Extract r2h-seek-tz from a query string (removes it in place). The value uses
+ * the same syntax as User-Agent TZ/ markers: UTC, UTC+N, or UTC-N. Invalid
+ * values are logged and ignored so the request falls back to the User-Agent.
+ */
+static void service_extract_seek_tz_param(char *query_start, int *out_explicit, int *out_offset_seconds) {
+  char tz_buf[32];
+  int tz_seconds = 0;
+  const char *tz_endptr = NULL;
+
+  if (!out_explicit || !out_offset_seconds)
+    return;
+  *out_explicit = 0;
+  *out_offset_seconds = 0;
+
+  if (!query_start || *query_start != '?')
+    return;
+
+  if (extract_query_param(&query_start, "r2h-seek-tz", tz_buf, sizeof(tz_buf)) != 1)
+    return;
+
+  if (timezone_parse_utc_offset(tz_buf, &tz_seconds, &tz_endptr) != 0 || !tz_endptr || *tz_endptr != '\0') {
+    logger(LOG_WARN, "Invalid r2h-seek-tz value '%s' (expected UTC, UTC+N or UTC-N), ignoring", tz_buf);
+    return;
+  }
+
+  *out_explicit = 1;
+  *out_offset_seconds = tz_seconds;
+  logger(LOG_DEBUG, "Found r2h-seek-tz parameter: UTC%+d (%d seconds)", tz_seconds / 3600, tz_seconds);
+}
+
+int service_append_seek_tz_utc(char *url, size_t url_size) {
+  static const char param[] = "r2h-seek-tz=UTC";
+  char *fragment;
+  char *query;
+  size_t url_len;
+  size_t insert_pos;
+  size_t insert_len;
+
+  if (!url || url_size == 0)
+    return -1;
+
+  url_len = strlen(url);
+  fragment = strchr(url, '#');
+  insert_pos = fragment ? (size_t)(fragment - url) : url_len;
+
+  query = memchr(url, '?', insert_pos);
+  if (query) {
+    char saved = url[insert_pos];
+    int present;
+
+    url[insert_pos] = '\0';
+    present = find_query_param(query, "r2h-seek-tz", strlen("r2h-seek-tz")) != NULL;
+    url[insert_pos] = saved;
+    if (present)
+      return 0;
+  }
+
+  /* Separator ('?' or '&') + parameter, skipping the '&' after a bare '?'. */
+  insert_len = sizeof(param) - 1;
+  if (!query || query + 1 != url + insert_pos)
+    insert_len++;
+
+  if (url_len + insert_len >= url_size) {
+    logger(LOG_ERROR, "URL too long to append r2h-seek-tz");
+    return -1;
+  }
+
+  memmove(url + insert_pos + insert_len, url + insert_pos, url_len - insert_pos + 1);
+  if (insert_len > sizeof(param) - 1) {
+    url[insert_pos] = query ? '&' : '?';
+    memcpy(url + insert_pos + 1, param, sizeof(param) - 1);
+  } else {
+    memcpy(url + insert_pos, param, sizeof(param) - 1);
+  }
+  return 1;
+}
+
 static int is_valid_seek_time_value(const char *value) {
   time_t parsed_time;
 
@@ -815,9 +893,9 @@ static const char *find_seek_range_separator(const char *value) {
 }
 
 int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
-                             const char *user_agent, seek_mode_t seek_mode, int seek_mode_tz_explicit,
-                             int seek_mode_tz_offset_seconds, int seek_mode_window_seconds,
-                             seek_parse_result_t *parse_result) {
+                             const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
+                             seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
+                             int seek_mode_window_seconds, seek_parse_result_t *parse_result) {
   const char *dash_pos;
 
   if (!parse_result)
@@ -828,7 +906,10 @@ int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset
   parse_result->seek_end_offset_seconds = seek_end_offset_seconds;
   parse_result->now_utc = time(NULL);
 
-  if (user_agent)
+  /* r2h-seek-tz takes precedence over the User-Agent TZ/ marker. */
+  if (seek_tz_explicit)
+    parse_result->tz_offset_seconds = seek_tz_offset_seconds;
+  else if (user_agent)
     timezone_parse_from_user_agent(user_agent, &parse_result->tz_offset_seconds);
 
   if (!seek_param_value || seek_param_value[0] == '\0')
@@ -865,6 +946,22 @@ int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset
   if (parse_result->has_end && timezone_parse_to_utc(parse_result->end_str, parse_result->tz_offset_seconds,
                                                      seek_end_offset_seconds, &parse_result->end_utc) == 0) {
     parse_result->end_parsed = 1;
+  }
+
+  /* Record whether the time zone actually shifted a zone-less time. Formats
+   * carrying their own zone (timestamp, GMT, Z, +HH:MM) parse identically with
+   * any tz offset, so comparing against a UTC parse detects this without
+   * duplicating format classification. */
+  if (parse_result->tz_offset_seconds != 0) {
+    time_t utc_only;
+    if ((parse_result->begin_parsed &&
+         timezone_parse_to_utc(parse_result->begin_str, 0, seek_begin_offset_seconds, &utc_only) == 0 &&
+         utc_only != parse_result->begin_utc) ||
+        (parse_result->end_parsed &&
+         timezone_parse_to_utc(parse_result->end_str, 0, seek_end_offset_seconds, &utc_only) == 0 &&
+         utc_only != parse_result->end_utc)) {
+      parse_result->tz_applied = 1;
+    }
   }
 
   if (parse_result->begin_parsed) {
@@ -1239,6 +1336,7 @@ service_t *service_create_from_http_url(const char *http_url) {
                                 &result->seek_begin_offset_seconds, &result->seek_end_offset_seconds,
                                 &result->seek_mode, &result->seek_mode_tz_explicit,
                                 &result->seek_mode_tz_offset_seconds, &result->seek_mode_window_seconds);
+    service_extract_seek_tz_param(query_start, &result->seek_tz_explicit, &result->seek_tz_offset_seconds);
     service_extract_ifname_params(query_start, &result->ifname, &result->ifname_fcc);
     service_strip_query_param(query_start, "r2h-token");
     service_strip_query_param(query_start, "r2h-filename");
@@ -1296,6 +1394,8 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
   int seek_mode_tz_explicit = 0;
   int seek_mode_tz_offset_seconds = 0;
   int seek_mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
+  int seek_tz_explicit = 0;
+  int seek_tz_offset_seconds = 0;
 
   /* Validate input */
   size_t url_len;
@@ -1336,6 +1436,7 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
                                     &seek_mode_tz_offset_seconds, &seek_mode_window_seconds) < 0) {
       return NULL;
     }
+    service_extract_seek_tz_param(query_start, &seek_tz_explicit, &seek_tz_offset_seconds);
     service_extract_ifname_params(query_start, &ifname, &ifname_fcc);
     service_strip_query_param(query_start, "r2h-token");
     service_strip_query_param(query_start, "r2h-filename");
@@ -1378,6 +1479,8 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
   result->seek_mode_tz_explicit = seek_mode_tz_explicit;
   result->seek_mode_tz_offset_seconds = seek_mode_tz_offset_seconds;
   result->seek_mode_window_seconds = seek_mode_window_seconds;
+  result->seek_tz_explicit = seek_tz_explicit;
+  result->seek_tz_offset_seconds = seek_tz_offset_seconds;
 
   result->url = strdup(http_url);
   if (!result->url) {
@@ -1556,6 +1659,25 @@ service_t *service_create_with_query_merge(service_t *configured_service, const 
       strcat(merged_url, seek_mode_param);
     } else {
       logger(LOG_ERROR, "Merged %s URL with r2h-seek-mode too long", type_name);
+      return NULL;
+    }
+  }
+
+  if (configured_service->seek_tz_explicit && !request_query_has(query_start, "r2h-seek-tz")) {
+    char seek_tz_param[32];
+    const char *separator = strchr(merged_url, '?') ? "&" : "?";
+    int tz_hours = configured_service->seek_tz_offset_seconds / 3600;
+    if (tz_hours > 0) {
+      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC%%2B%d", separator, tz_hours);
+    } else if (tz_hours < 0) {
+      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC%d", separator, tz_hours);
+    } else {
+      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC", separator);
+    }
+    if (strlen(merged_url) + strlen(seek_tz_param) < sizeof(merged_url)) {
+      strcat(merged_url, seek_tz_param);
+    } else {
+      logger(LOG_ERROR, "Merged %s URL with r2h-seek-tz too long", type_name);
       return NULL;
     }
   }
@@ -1996,6 +2118,8 @@ service_t *service_clone(service_t *service) {
   cloned->seek_mode_tz_explicit = service->seek_mode_tz_explicit;
   cloned->seek_mode_tz_offset_seconds = service->seek_mode_tz_offset_seconds;
   cloned->seek_mode_window_seconds = service->seek_mode_window_seconds;
+  cloned->seek_tz_explicit = service->seek_tz_explicit;
+  cloned->seek_tz_offset_seconds = service->seek_tz_offset_seconds;
 
   if (service->user_agent) {
     cloned->user_agent = strdup(service->user_agent);

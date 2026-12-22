@@ -75,6 +75,25 @@ http://192.168.1.1:5140/rtsp/iptv.example.com:554/channel1?playseek=202401011200
 >
 > 在 Range Seek 模式下，offset 也会进入窗口判定——offset 后的起始时间一旦落出窗口，同样回退为透传。使用 `a,b` 形式时，Range Seek 只使用起始时间，因此只有 `a` 会影响窗口判定和 `Range: clock=` 头。
 
+### r2h-seek-tz（可选）
+
+声明「不自带时区」的时移时间属于哪个时区，优先级高于 User-Agent 里的 `TZ/` 标记。取值语法与 `TZ/` 相同：`UTC`、`UTC+N`、`UTC-N`。
+
+```
+# 时移时间是北京时间（东八区），不依赖播放器 UA
+?playseek=20240101200000-20240101210000&r2h-seek-tz=UTC%2B8
+
+# 时移时间已经是 UTC，忽略 UA 里的 TZ/
+?playseek=20240101120000-20240101130000&r2h-seek-tz=UTC
+```
+
+- RTSP 代理和 HTTP 代理都适用，参数本身不会转发给上游
+- 写在 URL 里时，`+` 建议编码为 `%2B`（如 `UTC%2B8`）
+- 对「自带时区」的时间格式不生效；`r2h-seek-offset` 仍然照常叠加
+- 无法识别的值会被忽略（记录警告日志），回退到 UA 的 `TZ/`
+
+适合无法修改 User-Agent 的播放器，或者需要明确声明「这里的时间已经是 UTC」的场景（例如外部服务生成的回看地址，参见[经过 30x 重定向时](#经过-30x-重定向时)）。
+
 ### r2h-seek-mode（可选，仅 RTSP）
 
 控制是否启用「Range Seek 模式」（参见上方[两种模式说明](#时移回看的两种模式)）。
@@ -82,7 +101,7 @@ http://192.168.1.1:5140/rtsp/iptv.example.com:554/channel1?playseek=202401011200
 | 取值                                           | 行为                                                          |
 | ---------------------------------------------- | ------------------------------------------------------------- |
 | 不传 / `passthrough`                           | 默认。使用 Playseek 透传                                      |
-| `range` / `range()`                            | 启用 Range Seek，时区从 UA `TZ/` 推导（无则 UTC），窗口默认 1 小时 |
+| `range` / `range()`                            | 启用 Range Seek，时区从 `r2h-seek-tz` 或 UA `TZ/` 推导（都没有则 UTC），窗口默认 1 小时 |
 | `range(UTC+8)` / `range(UTC-5)` / `range(UTC)` | 显式指定时区，窗口默认 1 小时                                 |
 | `range(7200)`                                  | 自动推导时区，窗口 7200 秒                                    |
 | `range(UTC+8/7200)`                            | 同时显式指定时区与窗口                                        |
@@ -119,7 +138,7 @@ rtp2httpd 能识别下面的时间格式。**输出格式始终与输入保持�
 | 完整 ISO 8601 + `Z` / `±HH:MM`      | `2024-01-01T12:00:00Z`        | 是               |
 | 完整 ISO 8601 + 毫秒                | `2024-01-01T12:00:00.123Z`    | 视后缀而定       |
 
-「自带时区」的格式 rtp2httpd 不会再去推导时区——任何外部时区配置（UA `TZ/...`、`r2h-seek-mode=range(<TZ>)`）都被忽略，但 `r2h-seek-offset` 仍然会叠加。「不自带时区」的格式按下文「时区推导」处理。
+「自带时区」的格式 rtp2httpd 不会再去推导时区——任何外部时区配置（`r2h-seek-tz`、UA `TZ/...`、`r2h-seek-mode=range(<TZ>)`）都被忽略，但 `r2h-seek-offset` 仍然会叠加。「不自带时区」的格式按下文「时区推导」处理。
 
 > [!NOTE]
 > `yyyyMMddHHmmssGMT` 的 `GMT` 后缀语义与 ISO 8601 的 `Z` 等价——都视为「自带 UTC 时区」。
@@ -130,7 +149,13 @@ rtp2httpd 能识别下面的时间格式。**输出格式始终与输入保持�
 
 ### 默认（Playseek 透传）
 
-rtp2httpd 从 User-Agent 头里查找 `TZ/` 标记获取客户端时区：
+按下面的优先级取时区：
+
+1. URL 参数 `r2h-seek-tz=UTC+N`
+2. User-Agent 头里的 `TZ/` 标记
+3. UTC（不做时区转换）
+
+User-Agent 里的 `TZ/` 标记写法：
 
 ```
 TZ/UTC      → UTC
@@ -138,17 +163,31 @@ TZ/UTC+8    → 东八区
 TZ/UTC-5    → 西五区
 ```
 
-UA 里没有 `TZ/` 标记时，按 UTC 处理（不做时区转换）。
-
 ### Range Seek 模式
 
 启用 `r2h-seek-mode=range(...)` 时，**仅 Range Seek 路径**按下面的优先级取时区：
 
 1. `range(UTC+N)` 显式声明
-2. UA `TZ/UTC+N`
-3. UTC
+2. `r2h-seek-tz=UTC+N`
+3. UA `TZ/UTC+N`
+4. UTC
 
 回退到 Playseek 透传时，时区推导回到上面「默认」一节的规则——`range()` 里的时区不参与。
+
+### 经过 30x 重定向时
+
+常见链路：`catchup-source` 指向一个外部 HTTP 服务（经 rtp2httpd 的 `/http/` 代理），该服务再 302 到真实的 RTSP 回看地址。rtp2httpd 会把 `Location` 改写回本实例（参见 [URL 格式说明](./url-formats.md#上游-30x-重定向)），播放器随后**带着同一个 User-Agent** 请求改写后的地址。
+
+如果第一次请求已经按 `TZ/`（或 `r2h-seek-tz`）把本地时间换算成 UTC 交给外部服务，外部服务返回的地址里的时间就已经是 UTC。为了避免第二次请求再按 UA 换算一遍，rtp2httpd 改写 `Location` 时会自动追加 `r2h-seek-tz=UTC`。追加条件：
+
+- 当前请求显式带了 `r2h-seek-tz`（任意值，包括上一跳自动追加的），或者按非零时区换算过「不自带时区」的时移时间
+- `Location` 是会被改写为 `/rtsp/...` 或 `/http/...` 的绝对地址
+- `Location` 里还没有 `r2h-seek-tz`
+
+因此在多跳重定向中，这个标记会一路传递下去。以下情况不追加：第一次请求没有识别到时移参数、UA 没有时区（或为 `TZ/UTC`）、时移时间自带时区；根路径相对地址（如 `/rtsp/...`）、`rtp://` / `udp://` 以及未改写的 `https://` 地址也保持原样。
+
+> [!TIP]
+> 外部服务如果返回的是本地时间，或者希望自行声明时区，可以在 `Location` 里自带 `r2h-seek-tz`，rtp2httpd 不会覆盖它。
 
 ## 相关文档
 
