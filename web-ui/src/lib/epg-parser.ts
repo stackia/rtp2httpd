@@ -115,9 +115,37 @@ export function parseEPG(xmlText: string, validChannelIds?: Set<string>): EPGDat
   // Sort programs by start time for each channel
   for (const programs of new Set(Object.values(epgData))) {
     programs.sort((a, b) => a.start.getTime() - b.start.getTime());
+    dedupeChannelPrograms(programs);
   }
 
   return epgData;
+}
+
+/**
+ * Drop rows that repeat an earlier row of the channel exactly (same start, end and title), and
+ * make every remaining id unique within the channel. Guides merged from several sources list
+ * programmes twice or start two rows at the same moment, while the id is the programme's React
+ * key in the timeline and the guide list: two rows sharing a key leave stale rows on screen after
+ * a channel switch. Compacts `programs` in place, because channel aliases share the array.
+ */
+function dedupeChannelPrograms(programs: EPGProgram[]): void {
+  const rows = new Set<string>();
+  const ids = new Set<string>();
+  let kept = 0;
+  for (const program of programs) {
+    const row = `${program.start.getTime()}|${program.end.getTime()}|${program.title ?? ""}`;
+    if (rows.has(row)) continue;
+    rows.add(row);
+
+    let id = program.id;
+    for (let suffix = 2; ids.has(id); suffix++) {
+      id = `${program.id}-${suffix}`;
+    }
+    ids.add(id);
+    program.id = id;
+    programs[kept++] = program;
+  }
+  programs.length = kept;
 }
 
 function extractChannelLookupKeys(channelElements: XmlChannel[]): Record<string, string[]> {

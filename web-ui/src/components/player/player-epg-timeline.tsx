@@ -20,6 +20,7 @@ import {
   clampEpgPan,
   clampPercent,
   createEpgAxisLabels,
+  createEpgProgramSpans,
   createEpgTicks,
   createEpgTimelineBlocks,
   createEpgTimelineWindow,
@@ -29,6 +30,7 @@ import {
   type EpgProgramState,
   type EpgTapAction,
   type EpgTickTier,
+  type EpgTimelineBlock,
   type EpgTimelineWindow,
   findEpgProgramAt,
   getEpgAnchorBounds,
@@ -64,6 +66,9 @@ import { useEpgViewAnchor } from "./use-epg-view-anchor";
  * The window is bounded (±45–90 minutes, narrower on narrow rulers) rather than a scroll
  * container, and it moves continuously: every frame of a glide or a drag is laid out as a window of
  * its own, so nothing re-centres or re-pins when the motion ends.
+ *
+ * Programmes share one lane: guide rows that overlap are laid end to end (createEpgProgramSpans),
+ * each cut where a later row starts.
  *
  * The band always sits on the video, which is dark in both themes, so it has a single (dark)
  * palette and deliberately no `dark:` branch; the `player-simple:` variant only flattens effects.
@@ -243,10 +248,10 @@ function stopTrackPointer(event: ReactPointerEvent) {
 /**
  * Everything that moves with playback, and the only part of the band that re-renders on the 1 Hz
  * media clock: the playhead (with its scrub handle), the live edge, the frame and elapsed fill of
- * the programme being watched, and the edge markers pointing back to a playhead outside the window.
+ * the block being watched, and the edge markers pointing back to a playhead outside the window.
  */
 const EpgMarkers = memo(function EpgMarkers({
-  programs,
+  blocks,
   timelineWindow,
   seekStartTime,
   isLive,
@@ -256,7 +261,7 @@ const EpgMarkers = memo(function EpgMarkers({
   onFollowPlayback,
   t,
 }: {
-  programs: readonly EPGProgram[];
+  blocks: readonly EpgTimelineBlock[];
   timelineWindow: EpgTimelineWindow;
   seekStartTime: Date;
   isLive: boolean;
@@ -285,11 +290,14 @@ const EpgMarkers = memo(function EpgMarkers({
   const playheadPercent = timeToPercent(timelineWindow, playbackMs);
   const playheadInWindow = hasPlayhead && isTimeInWindow(timelineWindow, playbackMs);
 
-  // The programme being watched, framed where it intersects the window. During catch-up it is not
-  // the highlighted programme on air.
-  const playing = hasPlayhead ? findEpgProgramAt(programs, playbackMs) : null;
-  const frameLeft = playing ? clampPercent(timeToPercent(timelineWindow, playing.start.getTime())) : 0;
-  const frameRight = playing ? clampPercent(timeToPercent(timelineWindow, playing.end.getTime())) : 0;
+  // The block being watched, framed where it intersects the window: the stretch drawn, not the
+  // programme's full range, which an overlapping row may have cut. During catch-up it is not the
+  // highlighted block on air.
+  const playing = hasPlayhead
+    ? blocks.find((block) => block.startMs <= playbackMs && playbackMs < block.endMs)
+    : undefined;
+  const frameLeft = playing ? clampPercent(timeToPercent(timelineWindow, playing.startMs)) : 0;
+  const frameRight = playing ? clampPercent(timeToPercent(timelineWindow, playing.endMs)) : 0;
   const fillRight = Math.min(frameRight, Math.max(frameLeft, clampPercent(playheadPercent)));
 
   return (
@@ -430,9 +438,11 @@ function PlayerEpgTimelineComponent({
   );
   const ticks = useMemo(() => createEpgTicks(timelineWindow, tickMinutes), [timelineWindow, tickMinutes]);
   const hourTicks = useMemo(() => ticks.filter((tick) => tick.tier === "hour"), [ticks]);
+  // Overlaps are resolved once per guide; each frame of a glide only picks what the window shows.
+  const spans = useMemo(() => createEpgProgramSpans(programs), [programs]);
   const blocks = useMemo(
-    () => createEpgTimelineBlocks(programs, timelineWindow, nowMinuteMs, supportsCatchup),
-    [programs, timelineWindow, nowMinuteMs, supportsCatchup],
+    () => createEpgTimelineBlocks(spans, timelineWindow, nowMinuteMs, supportsCatchup),
+    [spans, timelineWindow, nowMinuteMs, supportsCatchup],
   );
   const axisLabels = useMemo(() => createEpgAxisLabels(timelineWindow, ticks, blocks), [timelineWindow, ticks, blocks]);
   const anchorBounds = useMemo(
@@ -980,12 +990,13 @@ function PlayerEpgTimelineComponent({
 
           {blocks.map((block) => {
             const title = block.program.title || t("excellentProgram");
-            const startMs = block.program.start.getTime();
+            const programStartMs = block.program.start.getTime();
             // Anything that has started and can be replayed can be played from its start.
             const restartable = block.catchup || (supportsCatchup && block.state === "live");
             return (
               <div
-                key={block.program.id}
+                // A programme that picks up again after an overlapping row draws a second block.
+                key={`${block.program.id}@${block.startMs}`}
                 className="group/epg-slot @container/epg-slot absolute inset-y-0.75 min-w-0.75"
                 style={{ left: `${block.leftPercent}%`, width: `calc(${block.widthPercent}% - 2px)` }}
               >
@@ -1003,7 +1014,7 @@ function PlayerEpgTimelineComponent({
                     if (event.detail !== 0) return;
                     // An activation names the whole programme: the one on air means "watch it live".
                     if (block.state === "live") seekTo(Date.now());
-                    else runTapAction(startMs);
+                    else runTapAction(programStartMs);
                   }}
                   className={clsx(
                     "@container/epg-block absolute inset-0 flex flex-col justify-center gap-px overflow-hidden rounded px-1.5 text-center",
@@ -1012,10 +1023,10 @@ function PlayerEpgTimelineComponent({
                     supportsCatchup && block.playable && BLOCK_HOVER_CLASS,
                   )}
                 >
-                  {/* The ruler names every programme's start, so a block only carries it where the
-                    name cannot be shown at all. */}
+                  {/* The ruler names where every block starts, so a block only carries that time where
+                    the name cannot be shown at all. */}
                   <span className="hidden text-[10px] leading-3 opacity-85 tabular-nums @max-[5rem]/epg-block:block [@container_video_(max-height:_320px)]:text-[9px] [@container_video_(max-height:_320px)]:leading-2.75">
-                    {formatRulerClock(startMs)}
+                    {formatRulerClock(block.startMs)}
                   </span>
                   {/* Zero line-height on the clip so the line box is exactly as tall as the name; the
                     inherited strut would otherwise push the text off the block's centre. */}
@@ -1038,13 +1049,13 @@ function PlayerEpgTimelineComponent({
                     type="button"
                     tabIndex={-1}
                     aria-label={`${t("epgPlayFromStart")}: ${title}`}
-                    title={`${t("epgPlayFromStart")} · ${formatRulerClock(startMs)}`}
+                    title={`${t("epgPlayFromStart")} · ${formatRulerClock(programStartMs)}`}
                     className={clsx(
                       TRACK_BUTTON_CLASS,
                       "top-1/2 left-1 size-4.5 -translate-y-1/2 rounded-full opacity-0 player-simple:transition-none group-hover/epg-slot:opacity-100 [@media(hover:none)]:opacity-100 @max-[4rem]/epg-slot:hidden [@container_video_(max-height:_320px)]:size-4",
                     )}
                     onPointerDown={stopTrackPointer}
-                    onClick={() => seekTo(startMs)}
+                    onClick={() => seekTo(programStartMs)}
                   >
                     <SkipBack className="size-2.5 fill-current" />
                   </button>
@@ -1054,7 +1065,7 @@ function PlayerEpgTimelineComponent({
           })}
 
           <EpgMarkers
-            programs={programs}
+            blocks={blocks}
             timelineWindow={timelineWindow}
             seekStartTime={seekStartTime}
             isLive={isLive}

@@ -16,6 +16,7 @@ export interface Channel {
 }
 
 export interface EPGProgram {
+  /** Unique among the channel's programmes: the timeline and the guide list key their rows by it. */
   id: string;
   title?: string;
   start: Date;
