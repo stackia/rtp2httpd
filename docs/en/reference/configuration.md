@@ -328,7 +328,3 @@ The [status page](/en/guide/url-formats#status-page) provides equivalent managem
 
 - **Reload Config**: equivalent to `SIGHUP` (API: `POST <status-page-path>/api/reload-config`)
 - **Restart Workers**: equivalent to `SIGUSR1` (API: `POST <status-page-path>/api/restart-workers`)
-
-### On OpenWrt
-
-`/etc/init.d/rtp2httpd refresh` sends `SIGHUP` to the supervisor through procd, with the same effect as "Reload Config". The "Refresh Now" button on the "Player & M3U" tab in LuCI runs this command, so you can re-fetch the external M3U and EPG immediately instead of waiting for `external-m3u-update-interval`.

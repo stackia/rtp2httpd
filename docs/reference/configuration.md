@@ -326,7 +326,3 @@ kill -USR1 12345
 
 - **重载配置**：对应 `SIGHUP`（API：`POST <status-page-path>/api/reload-config`）
 - **重启工作进程**：对应 `SIGUSR1`（API：`POST <status-page-path>/api/restart-workers`）
-
-### 在 OpenWrt 上操作
-
-`/etc/init.d/rtp2httpd refresh` 会通过 procd 向 supervisor 发送 `SIGHUP`，效果与"重载配置"相同。LuCI "播放器与 M3U" 页签中的"立即刷新"按钮执行的就是这条命令，可用于在不等待 `external-m3u-update-interval` 的情况下立即重新获取外部 M3U 和 EPG。
