@@ -7,6 +7,7 @@
 #include "http_proxy_rewrite.h"
 #include "platform_compat.h"
 #include "poller.h"
+#include "service.h"
 #include "status.h"
 #include "utils.h"
 #include "worker.h"
@@ -1055,6 +1056,22 @@ static int http_proxy_is_redirect_status(int status_code) {
   return (status_code == 301 || status_code == 302 || status_code == 303 || status_code == 307 || status_code == 308);
 }
 
+/*
+ * The client follows a rewritten Location with the same User-Agent. If this
+ * request already resolved the seek time zone, seek times the upstream put
+ * into the Location are UTC, so mark the follow-up RTSP/HTTP proxy request with
+ * r2h-seek-tz=UTC to keep its User-Agent TZ/ from shifting them again.
+ */
+static void http_proxy_mark_redirect_seek_tz(const http_proxy_session_t *session, const char *location, char *rewritten,
+                                             size_t rewritten_size) {
+  if (!session->seek_tz_resolved)
+    return;
+  if (strncasecmp(location, "rtsp://", 7) != 0 && strncasecmp(location, "http://", 7) != 0)
+    return;
+  if (service_append_seek_tz_utc(rewritten, rewritten_size) == 1)
+    logger(LOG_DEBUG, "HTTP Proxy: Marked redirect seek times as UTC");
+}
+
 /* Queue optional r2h-token Set-Cookie, then the header-block terminator. */
 static int http_proxy_queue_cookie_and_end_headers(http_proxy_session_t *session) {
   if (session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
@@ -1210,6 +1227,7 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
         if (http_proxy_get_app_base_path(app_base_path, sizeof(app_base_path)) == 0 &&
             http_proxy_build_url(location_header, app_base_path, rewritten_location, sizeof(rewritten_location)) == 0) {
           location_rewritten = 1;
+          http_proxy_mark_redirect_seek_tz(session, location_header, rewritten_location, sizeof(rewritten_location));
           logger(LOG_DEBUG, "HTTP Proxy: Rewritten Location: %s -> %s", location_header, rewritten_location);
         }
       }

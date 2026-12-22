@@ -75,6 +75,8 @@ typedef struct service_s {
   int seek_mode_tz_explicit;       /* 1 if range(...) explicitly specified a TZ */
   int seek_mode_tz_offset_seconds; /* TZ offset from range(TZ/...) when explicit */
   int seek_mode_window_seconds;    /* Recency window from range(.../seconds) */
+  int seek_tz_explicit;            /* 1 if r2h-seek-tz specified the seek time zone */
+  int seek_tz_offset_seconds;      /* TZ offset from r2h-seek-tz (overrides User-Agent TZ/) */
   char *user_agent;                /* User-Agent header for timezone detection */
   char *ifname;                    /* Per-service upstream interface override (from r2h-ifname) */
   char *ifname_fcc;                /* Per-service FCC interface override (from r2h-ifname-fcc) */
@@ -162,6 +164,8 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
  * @param seek_begin_offset_seconds Additional begin seek offset in seconds
  * @param seek_end_offset_seconds Additional end seek offset in seconds
  * @param user_agent User-Agent header for timezone detection
+ * @param seek_tz_explicit 1 if r2h-seek-tz specified the seek time zone
+ * @param seek_tz_offset_seconds TZ offset from r2h-seek-tz (overrides User-Agent TZ/)
  * @param seek_mode Seek mode from r2h-seek-mode parameter
  * @param seek_mode_tz_explicit 1 if range(...) explicitly specified a TZ
  * @param seek_mode_tz_offset_seconds TZ offset when explicit
@@ -170,9 +174,21 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
  * @return 0 on success, -1 on invalid parameters
  */
 int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
-                             const char *user_agent, seek_mode_t seek_mode, int seek_mode_tz_explicit,
-                             int seek_mode_tz_offset_seconds, int seek_mode_window_seconds,
-                             seek_parse_result_t *parse_result);
+                             const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
+                             seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
+                             int seek_mode_window_seconds, seek_parse_result_t *parse_result);
+
+/**
+ * Append r2h-seek-tz=UTC to a proxy URL unless it already carries r2h-seek-tz.
+ * Used when rewriting redirect Locations after this request already resolved
+ * the seek time zone, so the follow-up request does not re-apply the
+ * User-Agent TZ/ to times that are already UTC.
+ *
+ * @param url URL to modify in place (query is inserted before any '#fragment')
+ * @param url_size Size of the url buffer
+ * @return 1 if appended, 0 if already present, -1 if the buffer is too small
+ */
+int service_append_seek_tz_utc(char *url, size_t url_size);
 
 /**
  * Convert a parsed seek value to upstream UTC query form.

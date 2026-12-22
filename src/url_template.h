@@ -12,6 +12,9 @@ typedef struct seek_parse_result_s {
   int begin_parsed;
   int end_parsed;
   int tz_offset_seconds;
+  /* 1 when a zone-less begin/end time was shifted by a non-zero tz_offset_seconds,
+   * i.e. this request already converted client-local seek times to UTC. */
+  int tz_applied;
   int seek_begin_offset_seconds;
   int seek_end_offset_seconds;
   int is_recent;

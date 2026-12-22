@@ -117,6 +117,12 @@ typedef struct {
   char x_forwarded_host[HTTP_PROXY_HOST_SIZE]; /* X-Forwarded-Host header */
   char x_forwarded_proto[16];                  /* X-Forwarded-Proto header */
 
+  /* 1 when this request already resolved the seek time zone (explicit
+   * r2h-seek-tz, or a zone-less seek time shifted by a non-zero TZ). Rewritten
+   * redirect Locations then get r2h-seek-tz=UTC so the follow-up request does
+   * not apply the User-Agent TZ/ a second time. */
+  int seek_tz_resolved;
+
   /* Per-service upstream interface override (resolved at init, non-owning) */
   const char *upstream_ifname;
 

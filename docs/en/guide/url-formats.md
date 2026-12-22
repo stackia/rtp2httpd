@@ -88,6 +88,7 @@ http://192.168.1.1:5140/rtsp/iptv.example.com:554/channel1?r2h-ifname=eth0
 This is caused by timezone mismatch. You need to perform timezone conversion. Try the following methods:
 
 - Modify the player's User-Agent setting by adding `TZ/UTC+8` or `TZ/UTC-8`. For example, `AptvPlayer/1.3.3 TZ/UTC+8`.
+- Modify the playback URL by adding the parameter `&r2h-seek-tz=UTC%2B8` to declare that time-shift times are in UTC+8 (takes precedence over `TZ/` in the User-Agent).
 - Modify the playback URL by adding the parameter `&r2h-seek-offset=28800` or `&r2h-seek-offset=-28800`. If you only need to adjust the begin/end boundaries, use a form like `&r2h-seek-offset=12,-12` to offset them separately
 
 For detailed information on time-shift parameter handling (timezone, offset), see [Time Processing Guide](/en/guide/time-processing).
@@ -149,7 +150,7 @@ http://192.168.1.1:5140/http/api.example.com/video?auth=xxx&quality=hd
 
 ### Time-Shifted Playback Support
 
-HTTP proxy also supports the `r2h-seek-name` and `r2h-seek-offset` parameters, as well as User-Agent timezone conversion. The handling is the same as RTSP proxy.
+HTTP proxy also supports the `r2h-seek-name`, `r2h-seek-offset`, and `r2h-seek-tz` parameters, as well as User-Agent timezone conversion. The handling is the same as RTSP proxy.
 
 ```url
 # Auto-detect playseek parameter and perform timezone conversion
@@ -178,6 +179,8 @@ When the upstream returns `301` / `302` / `303` / `307` / `308`, rtp2httpd rewri
 | `https://...` or other unsupported schemes | forwarded unchanged |
 
 The rewrite covers the same URL formats M3U transform recognizes: `http://`, `rtsp://`, `rtp://`, and `udp://`. This covers the case where `catchup-source` first points to an HTTP auth/token service, which then 302-redirects to the real playback URL. If `app-path-prefix` is configured, rewritten locations include that prefix.
+
+If this request already converted time-shift times to UTC using the User-Agent `TZ/` or `r2h-seek-tz`, rewritten `http://` / `rtsp://` locations automatically get `r2h-seek-tz=UTC` appended, so they are not converted again when the player follows the redirect. See [Time Processing Guide](/en/guide/time-processing#across-30x-redirects) for details.
 
 ### Notes
 

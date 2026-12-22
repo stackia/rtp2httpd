@@ -88,6 +88,7 @@ http://192.168.1.1:5140/rtsp/iptv.example.com:554/channel1?r2h-ifname=eth0
 这是由于时区未能匹配。需要做时区转换。你可以尝试以下几种方式。
 
 - 修改播放器 User Agent 设置，加上 `TZ/UTC+8` 或 `TZ/UTC-8`。例如 `AptvPlayer/1.3.3 TZ/UTC+8`。
+- 修改播放链接，加上参数 `&r2h-seek-tz=UTC%2B8`，声明时移时间是东八区时间（优先级高于 User Agent 里的 `TZ/`）。
 - 修改播放链接，加上参数 `&r2h-seek-offset=28800` 或 `&r2h-seek-offset=-28800`。如果只需要调整起始/结束边界，可以使用 `&r2h-seek-offset=12,-12` 这样的形式分别偏移起始和结束时间
 
 关于时移回看的参数处理（时区、偏移），详见 [时间处理说明](./time-processing.md)。
@@ -149,7 +150,7 @@ http://192.168.1.1:5140/http/api.example.com/video?auth=xxx&quality=hd
 
 ### 时移回看支持
 
-HTTP 代理同样支持 `r2h-seek-name`、`r2h-seek-offset` 参数和 User-Agent 时区转换，处理方式与 RTSP 代理一致。
+HTTP 代理同样支持 `r2h-seek-name`、`r2h-seek-offset`、`r2h-seek-tz` 参数和 User-Agent 时区转换，处理方式与 RTSP 代理一致。
 
 ```url
 # 自动识别 playseek 参数并进行时区转换
@@ -178,6 +179,8 @@ http://192.168.1.1:5140/http/iptv.example.com/channel1?r2h-ifname=eth0
 | `https://...` 或其他未支持的协议 | 原样转发 |
 
 改写范围与 M3U 可识别的 URL 格式一致：`http://`、`rtsp://`、`rtp://`、`udp://`。这适用于 `catchup-source` 先指向一个 HTTP 鉴权/换链服务，再由该服务 302 到真实播放地址的场景。如果配置了 `app-path-prefix`，改写后的地址会带上此前缀。
+
+如果本次请求已经按 User-Agent 的 `TZ/` 或 `r2h-seek-tz` 把时移时间换算成了 UTC，改写后的 `http://` / `rtsp://` 地址会自动追加 `r2h-seek-tz=UTC`，避免播放器跟随重定向时再被换算一次。详见 [时间处理说明](./time-processing.md#经过-30x-重定向时)。
 
 ### 注意事项
 
