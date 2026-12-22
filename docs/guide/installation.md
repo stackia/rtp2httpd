@@ -23,6 +23,7 @@ OpenWrt 是 rtp2httpd 的最佳运行环境。在中国大陆，通常需要先�
 - [ImmortalWrt](https://github.com/immortalwrt/immortalwrt)：已加入官方源
 - [AutoBuildImmortalWrt](https://github.com/wukongdaily/AutoBuildImmortalWrt)：[store](https://github.com/wukongdaily/store) 已内置 rtp2httpd，轻松构建
 - [潘多拉 QWRT for K2P](https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8346913&fromuid=402348)：已内置 rtp2httpd
+- [Entware](https://entware.net)：已加入官方源，适用于华硕梅林等支持 Entware 的路由器固件，详见 [华硕梅林 / Entware 部署](#华硕梅林-entware-部署)
 
 ## Homebrew 部署
 
@@ -152,6 +153,31 @@ docker run --network=host --cap-add=NET_ADMIN --rm \
 
 > [!TIP]
 > 你可以使用这个示例文件 [rtp2httpd.conf](https://github.com/stackia/rtp2httpd/blob/main/rtp2httpd.conf) 作为基础来修改配置。具体说明见 [配置参数详解](../reference/configuration.md)。
+
+## 华硕梅林 / Entware 部署
+
+适用于 [华硕梅林固件（Asuswrt-Merlin）](https://www.asuswrt-merlin.net) 及其他支持 [Entware](https://entware.net) 的路由器固件。Entware 需要路由器外接 U 盘等存储设备，梅林固件可以通过 SSH 运行 `amtm` 安装 Entware。
+
+安装 Entware 后，通过 opkg 安装 rtp2httpd：
+
+```bash
+opkg update
+opkg install rtp2httpd
+```
+
+配置文件位于 `/opt/etc/rtp2httpd.conf`，修改后重启服务生效：
+
+```bash
+/opt/etc/init.d/S29rtp2httpd restart
+```
+
+服务会随 Entware 开机自动启动。
+
+> [!NOTE]
+>
+> - 路由器需要先接入 IPTV 网络（IPTV VLAN、DHCP Option 60 认证、IGMP、防火墙放行等），具体做法因地区和运营商而异，可参考 [相关教程和软件](../reference/related-resources.md) 中的华硕路由器教程，以及 [#396](https://github.com/stackia/rtp2httpd/issues/396) 中分享的脚本。
+> - 内核版本低于 3.9 的设备不支持多工作进程，`workers` 请保持默认值 `1`，日志中的 `SO_REUSEPORT failed` 报错可以忽略。
+> - 使用 2.6 内核的老款 ARMv7 机型，Entware 源中没有 rtp2httpd 软件包，可以尝试 [静态二进制文件部署](#静态二进制文件部署)。
 
 ## OpenWrt 编译安装
 

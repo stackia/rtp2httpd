@@ -23,6 +23,7 @@ The following firmware distributions and platforms include rtp2httpd, or offer i
 - [ImmortalWrt](https://github.com/immortalwrt/immortalwrt): rtp2httpd has been added to the official repository
 - [AutoBuildImmortalWrt](https://github.com/wukongdaily/AutoBuildImmortalWrt): rtp2httpd is built into [store](https://github.com/wukongdaily/store) for easy builds
 - [Pandora QWRT for K2P](https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8346913&fromuid=402348): rtp2httpd is built in
+- [Entware](https://entware.net): rtp2httpd has been added to the official repository, for router firmware that supports Entware, such as ASUS Merlin. See [ASUS Merlin / Entware Deployment](#asus-merlin-entware-deployment)
 
 ## Homebrew Deployment
 
@@ -152,6 +153,31 @@ docker run --network=host --cap-add=NET_ADMIN --rm \
 
 > [!TIP]
 > You can use this example file [rtp2httpd.conf](https://github.com/stackia/rtp2httpd/blob/main/rtp2httpd.conf) as a base to modify your configuration. See [Configuration Reference](/en/reference/configuration) for details.
+
+## ASUS Merlin / Entware Deployment
+
+This applies to [Asuswrt-Merlin](https://www.asuswrt-merlin.net) and other router firmware that supports [Entware](https://entware.net). Entware requires external storage such as a USB drive attached to the router. On Merlin, you can install Entware by running `amtm` over SSH.
+
+After installing Entware, install rtp2httpd with opkg:
+
+```bash
+opkg update
+opkg install rtp2httpd
+```
+
+The configuration file is located at `/opt/etc/rtp2httpd.conf`. After editing it, restart the service to apply the changes:
+
+```bash
+/opt/etc/init.d/S29rtp2httpd restart
+```
+
+The service starts automatically at boot along with Entware.
+
+> [!NOTE]
+>
+> - The router must first be connected to the IPTV network (IPTV VLAN, DHCP Option 60 authentication, IGMP, firewall rules, etc.). The exact setup varies by region and ISP; see the ASUS router tutorials in [Related Tutorials and Software](../reference/related-resources.md) and the scripts shared in [#396](https://github.com/stackia/rtp2httpd/issues/396).
+> - Devices with kernels older than 3.9 do not support multiple worker processes; keep `workers` at the default value `1`. The `SO_REUSEPORT failed` error in the log can be ignored.
+> - Older ARMv7 models running a 2.6 kernel have no rtp2httpd package in the Entware repository; you can try [Static Binary Deployment](#static-binary-deployment) instead.
 
 ## OpenWrt Build Integration
 
