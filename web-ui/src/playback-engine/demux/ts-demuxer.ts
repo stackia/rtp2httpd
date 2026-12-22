@@ -1,4 +1,7 @@
 import type { DemuxErrorDetail } from "../errors";
+import { type H264Pps, type H264Sps, parsePps, parseSps } from "../h264/params";
+import { findRecoveryPoint } from "../h264/sei";
+import { type H264PictureId, isComplementaryField, parseSlicePictureId } from "../h264/slice-header";
 import { IllegalStateException } from "../utils/exception";
 import Log from "../utils/logger";
 import { AACADTSParser, type AACFrame, AACLOASParser, AudioSpecificConfig, type LOASAACFrame } from "./aac";
@@ -180,6 +183,18 @@ class TSDemuxer {
   private soft_decode_audio_codec_: "mp2" | null = null;
   private audio_drop_until_sync_ = false;
   private drop_video_until_keyframe_ = true;
+  /** H.264 parameter sets by id, for reading slice headers. */
+  private h264_sps_ = new Map<number, H264Sps>();
+  private h264_pps_ = new Map<number, H264Pps>();
+  private readonly h264_params_ = {
+    sps: (id: number) => this.h264_sps_.get(id),
+    pps: (id: number) => this.h264_pps_.get(id),
+  };
+  /** First field of a field-coded H.264 frame, held until its complementary field arrives. */
+  private pending_video_field_: {
+    sample: Record<string, unknown> & { units: unknown[]; length: number };
+    field: H264PictureId;
+  } | null = null;
 
   private video_track_ = {
     type: "video",
@@ -221,6 +236,7 @@ class TSDemuxer {
 
     this.video_track_ = null as unknown as typeof this.video_track_;
     this.audio_track_ = null as unknown as typeof this.audio_track_;
+    this.pending_video_field_ = null;
 
     this.onError = null;
     this.onTrackMetadata = null;
@@ -245,6 +261,36 @@ class TSDemuxer {
     }
   }
 
+  /**
+   * Parse media PES packets still queued at the end of a well-formed input
+   * segment. Unbounded (length 0) video PES are normally completed by the next
+   * payload_unit_start_indicator, which never arrives for a segment's last PES;
+   * without this the final frame of every HLS segment is lost.
+   */
+  public flushPendingPESPackets(): void {
+    if (!this.pmt_) {
+      return;
+    }
+    for (const key of Object.keys(this.pes_slice_queues_)) {
+      const pid = Number(key);
+      const slice_queue = this.pes_slice_queues_[pid];
+      if (!slice_queue || slice_queue.total_length === 0 || !this.isMediaPid(pid)) {
+        continue;
+      }
+      if (slice_queue.expected_length === 0 || slice_queue.expected_length === slice_queue.total_length) {
+        this.emitPESSlices(slice_queue, {
+          pid,
+          stream_type: this.pmt_.pid_stream_type[pid],
+          file_position: slice_queue.file_position,
+          payload_unit_start_indicator: 0,
+          continuity_conunter: 0,
+        });
+      } else {
+        this.clearSlices(slice_queue);
+      }
+    }
+  }
+
   public flushSegmentBoundary(): void {
     if (this.shouldWaitForVideoKeyframe() || !this.isInitSegmentDispatched()) {
       return;
@@ -252,6 +298,69 @@ class TSDemuxer {
     if (this.audio_track_.length || this.video_track_.length) {
       this.onDataAvailable?.(this.audio_track_, this.video_track_, true);
     }
+  }
+
+  /**
+   * Read the DTS (ms, modulo the 33-bit wrap) of the first video PES in a TS
+   * chunk without touching demuxer state. Returns undefined when the chunk does
+   * not contain PAT, PMT and a video PES header.
+   */
+  public static peekFirstVideoDts(data: Uint8Array, probe: TSProbeResult): number | undefined {
+    const packetSize = probe.ts_packet_size as number;
+    let pmtPid = -1;
+    let videoPid = -1;
+    for (let offset = (probe.sync_offset as number) + (packetSize === 192 ? 4 : 0); offset + 188 <= data.byteLength; ) {
+      const packet = data.subarray(offset, offset + 188);
+      offset += packetSize;
+      if (packet[0] !== 0x47 || (packet[1] & 0x40) === 0) {
+        continue;
+      }
+      const pid = ((packet[1] & 0x1f) << 8) | packet[2];
+      const afc = (packet[3] & 0x30) >>> 4;
+      if (afc === 0x02) {
+        continue;
+      }
+      let p = afc === 0x03 ? 5 + packet[4] : 4;
+      if (pid === 0 || pid === pmtPid) {
+        p += 1 + packet[p]; // pointer_field
+        const sectionLength = ((packet[p + 1] & 0x0f) << 8) | packet[p + 2];
+        const end = Math.min(188, p + 3 + sectionLength - 4);
+        if (pid === 0) {
+          for (let i = p + 8; i + 4 <= end; i += 4) {
+            if (((packet[i] << 8) | packet[i + 1]) !== 0) {
+              pmtPid = ((packet[i + 2] & 0x1f) << 8) | packet[i + 3];
+              break;
+            }
+          }
+        } else {
+          for (let i = p + 12 + (((packet[p + 10] & 0x0f) << 8) | packet[p + 11]); i + 5 <= end; ) {
+            const streamType = packet[i];
+            if (streamType === StreamType.kH264 || streamType === StreamType.kH265) {
+              videoPid = ((packet[i + 1] & 0x1f) << 8) | packet[i + 2];
+              break;
+            }
+            i += 5 + (((packet[i + 3] & 0x0f) << 8) | packet[i + 4]);
+          }
+        }
+        continue;
+      }
+      if (pid !== videoPid || packet[p] !== 0 || packet[p + 1] !== 0 || packet[p + 2] !== 1) {
+        continue;
+      }
+      const ptsDtsFlags = (packet[p + 7] & 0xc0) >>> 6;
+      if (ptsDtsFlags !== 0x02 && ptsDtsFlags !== 0x03) {
+        return undefined;
+      }
+      const t = p + (ptsDtsFlags === 0x03 ? 14 : 9);
+      const ts =
+        (packet[t] & 0x0e) * 536870912 +
+        packet[t + 1] * 4194304 +
+        (packet[t + 2] & 0xfe) * 16384 +
+        packet[t + 3] * 128 +
+        (packet[t + 4] & 0xfe) / 2;
+      return Math.floor(ts / 90);
+    }
+    return undefined;
   }
 
   public static probe(data: Uint8Array): TSProbeResult {
@@ -391,6 +500,7 @@ class TSDemuxer {
     delete this.pes_slice_queues_[pid];
 
     if (this.isVideoPid(pid)) {
+      this.flushPendingVideoField();
       this.flushMediaBeforeTrackDiscontinuity();
       this.clearVideoTrack();
       this.drop_video_until_keyframe_ = true;
@@ -1000,6 +1110,10 @@ class TSDemuxer {
     const units: { type: H264NaluType; data: Uint8Array; lengthPrefixed: false }[] = [];
     let length = 0;
     let keyframe = false;
+    let has_non_idr_slice = false;
+    let recovery_point = false;
+    let first_picture: H264PictureId | null = null;
+    let unpaired_field: H264PictureId | null = null;
 
     nalu_payload = annexb_parser.readNextNaluPayload();
     while (nalu_payload != null) {
@@ -1007,6 +1121,10 @@ class TSDemuxer {
         const nalu_avc1 = new H264NaluAVC1(nalu_payload);
         // Notice: parseSPS requires Nalu without startcode or length-header
         const details = SPSParser.parseSPS(nalu_payload.data) as unknown as Record<string, unknown>;
+        const sps = parseSps(nalu_payload.data);
+        if (sps) {
+          this.h264_sps_.set(sps.id, sps);
+        }
         if (!this.video_init_segment_dispatched_) {
           this.video_metadata_.sps = nalu_avc1;
           this.video_metadata_.details = details;
@@ -1022,6 +1140,10 @@ class TSDemuxer {
         }
       } else if (nalu_payload.type === H264NaluType.kSlicePPS) {
         const nalu_avc1 = new H264NaluAVC1(nalu_payload);
+        const pps = parsePps(nalu_payload.data);
+        if (pps) {
+          this.h264_pps_.set(pps.id, pps);
+        }
         if (!this.video_init_segment_dispatched_ || this.video_metadata_changed_) {
           this.video_metadata_.pps = nalu_avc1;
           if (this.video_metadata_.sps && this.video_metadata_.pps) {
@@ -1033,11 +1155,23 @@ class TSDemuxer {
             this.dispatchVideoInitSegment();
           }
         }
-      } else if (nalu_payload.type === H264NaluType.kSliceIDR) {
-        keyframe = true;
-      } else if (nalu_payload.type === H264NaluType.kSliceNonIDR && random_access_indicator === 1) {
-        // For open-gop stream, use random_access_indicator to identify keyframe
-        keyframe = true;
+      } else if (nalu_payload.type === H264NaluType.kSliceSEI) {
+        if (findRecoveryPoint(nalu_payload.data) === 0) {
+          recovery_point = true;
+        }
+      } else if (nalu_payload.type === H264NaluType.kSliceIDR || nalu_payload.type === H264NaluType.kSliceNonIDR) {
+        if (nalu_payload.type === H264NaluType.kSliceIDR) {
+          keyframe = true;
+        } else {
+          has_non_idr_slice = true;
+        }
+        // Track field structure so field-coded frames can be emitted as one sample.
+        const picture = parseSlicePictureId(nalu_payload.data, this.h264_params_);
+        if (picture && picture.firstMb === 0) {
+          first_picture ??= picture;
+          unpaired_field =
+            picture.field && !(unpaired_field && isComplementaryField(unpaired_field, picture)) ? picture : null;
+        }
       }
 
       // Push samples to remuxer only if initialization metadata has been dispatched
@@ -1047,6 +1181,30 @@ class TSDemuxer {
       }
 
       nalu_payload = annexb_parser.readNextNaluPayload();
+    }
+
+    // Open-GOP streams mark random access points with the TS random_access_indicator
+    // or a recovery point SEI (recovery_frame_cnt 0) instead of IDR pictures.
+    if (has_non_idr_slice && (random_access_indicator === 1 || recovery_point)) {
+      keyframe = true;
+    }
+
+    // Second field of a field-coded frame: append it to the held first field.
+    // Its PES may legitimately carry no timestamps.
+    const pending = this.pending_video_field_;
+    if (pending) {
+      this.pending_video_field_ = null;
+      if (first_picture && units.length && isComplementaryField(pending.field, first_picture)) {
+        for (const unit of units) {
+          if (unit.type !== H264NaluType.kSliceAUD) {
+            pending.sample.units.push(unit);
+            pending.sample.length += 4 + unit.data.byteLength;
+          }
+        }
+        this.pushVideoSample(pending.sample);
+        return;
+      }
+      this.pushVideoSample(pending.sample);
     }
 
     if (pts == null || dts == null) {
@@ -1063,7 +1221,6 @@ class TSDemuxer {
     }
 
     if (units.length) {
-      const track = this.video_track_;
       const avc_sample = {
         units,
         length,
@@ -1073,8 +1230,29 @@ class TSDemuxer {
         cts: pts_ms - dts_ms,
         file_position,
       };
-      track.samples.push(avc_sample);
-      track.length += length;
+      if (unpaired_field) {
+        // MP4 samples are frames: wait for the complementary field.
+        this.pending_video_field_ = { sample: avc_sample, field: unpaired_field };
+        return;
+      }
+      this.pushVideoSample(avc_sample);
+    }
+  }
+
+  private pushVideoSample(sample: Record<string, unknown> & { length: number }): void {
+    this.video_track_.samples.push(sample);
+    this.video_track_.length += sample.length;
+  }
+
+  /**
+   * Emit a held first field on its own (its pair is not coming), e.g. before a
+   * separate TS input whose fields must not be paired with this one's.
+   */
+  public flushPendingVideoField(): void {
+    const pending = this.pending_video_field_;
+    if (pending) {
+      this.pending_video_field_ = null;
+      this.pushVideoSample(pending.sample);
     }
   }
 
@@ -1317,6 +1495,7 @@ class TSDemuxer {
   }
 
   private dispatchVideoMediaSegment() {
+    this.flushPendingVideoField();
     if (this.shouldWaitForVideoKeyframe()) {
       return;
     }
