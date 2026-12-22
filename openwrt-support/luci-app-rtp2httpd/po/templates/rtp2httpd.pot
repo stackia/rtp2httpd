@@ -43,6 +43,24 @@ msgstr ""
 msgid "Config File Content"
 msgstr ""
 
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Failed to reload M3U / EPG: %s"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"M3U / EPG reload started. Check the status dashboard or system log for the "
+"result."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Make the running service download the external M3U playlist and EPG again "
+"and reload them now, without waiting for the update interval. Save & Apply "
+"pending changes first. In config file mode, /etc/rtp2httpd.conf is reloaded "
+"as well."
+msgstr ""
+
 #: htdocs/luci-static/resources/view/rtp2httpd.js:748
 msgid ""
 "Nginx-style access log format. Empty uses the default format. Supported "
@@ -248,6 +266,14 @@ msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js
 msgid "Public mount path prefix for all rtp2httpd HTTP resources, for example /app/rtp2httpd."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Reload M3U / EPG"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Reload Now"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:760

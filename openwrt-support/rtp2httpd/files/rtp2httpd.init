@@ -3,6 +3,9 @@
 START=99
 USE_PROCD=1
 
+EXTRA_COMMANDS="reload_m3u"
+EXTRA_HELP="	reload_m3u	Re-download and reload external M3U/EPG now (also reloads the config file in config file mode)"
+
 append_arg() {
   local cfg="$1"
   local var="$2"
@@ -116,6 +119,14 @@ start_instance() {
   procd_set_param stderr 1
 
   procd_close_instance
+}
+
+reload_m3u() {
+  if type procd_running >/dev/null 2>&1 && ! procd_running rtp2httpd; then
+    echo "rtp2httpd is not running" >&2
+    return 1
+  fi
+  procd_send_signal rtp2httpd '*' HUP
 }
 
 service_triggers() {

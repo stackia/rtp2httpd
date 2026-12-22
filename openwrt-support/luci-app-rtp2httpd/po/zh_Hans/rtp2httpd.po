@@ -52,6 +52,24 @@ msgstr "CORS 允许的源"
 msgid "Config File Content"
 msgstr "配置文件内容"
 
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Failed to reload M3U / EPG: %s"
+msgstr "重新加载 M3U / EPG 失败：%s"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"M3U / EPG reload started. Check the status dashboard or system log for the "
+"result."
+msgstr "已开始重新加载 M3U / EPG，结果请查看状态面板或系统日志。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Make the running service download the external M3U playlist and EPG again "
+"and reload them now, without waiting for the update interval. Save & Apply "
+"pending changes first. In config file mode, /etc/rtp2httpd.conf is reloaded "
+"as well."
+msgstr "让正在运行的服务立即重新下载并加载外部 M3U 播放列表和 EPG，无需等待自动更新间隔。如有未保存的修改，请先保存并应用。使用配置文件模式时，还会同时重新加载 /etc/rtp2httpd.conf。"
+
 #: htdocs/luci-static/resources/view/rtp2httpd.js:748
 msgid ""
 "Nginx-style access log format. Empty uses the default format. Supported "
@@ -278,6 +296,14 @@ msgstr "请先配置外部 M3U URL"
 #: htdocs/luci-static/resources/view/rtp2httpd.js
 msgid "Public mount path prefix for all rtp2httpd HTTP resources, for example /app/rtp2httpd."
 msgstr "所有 rtp2httpd HTTP 资源的公开挂载路径前缀，例如 /app/rtp2httpd。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Reload M3U / EPG"
+msgstr "重新加载 M3U / EPG"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Reload Now"
+msgstr "立即重新加载"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:760
 msgid "Use Relative Paths in M3U"
