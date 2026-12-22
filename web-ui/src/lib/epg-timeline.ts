@@ -51,14 +51,25 @@ export interface EpgTick {
 
 export type EpgProgramState = "past" | "live" | "future";
 
+/** A stretch of the band drawn for one programme (see createEpgProgramSpans). */
+export interface EpgProgramSpan {
+  program: EPGProgram;
+  startMs: number;
+  endMs: number;
+}
+
 export interface EpgTimelineBlock {
   program: EPGProgram;
+  /** The stretch the block draws: the programme's own range unless an overlapping row cut it. */
+  startMs: number;
+  endMs: number;
   leftPercent: number;
   widthPercent: number;
+  /** Classified by the stretch drawn, so only the block under the clock is on air. */
   state: EpgProgramState;
-  /** Past programme that the current source can actually replay. */
+  /** Past block that the current source can actually replay. */
   catchup: boolean;
-  /** Live, or a past programme with catch-up: the only blocks a click may act on. */
+  /** Live, or a past block with catch-up: the only blocks a click may act on. */
   playable: boolean;
 }
 
@@ -155,8 +166,12 @@ export function createEpgTicks(window: EpgTimelineWindow, tickMinutes: number): 
 }
 
 export function getEpgProgramState(program: Pick<EPGProgram, "start" | "end">, nowMs: number): EpgProgramState {
-  if (program.end.getTime() <= nowMs) return "past";
-  if (program.start.getTime() > nowMs) return "future";
+  return getEpgRangeState(program.start.getTime(), program.end.getTime(), nowMs);
+}
+
+function getEpgRangeState(startMs: number, endMs: number, nowMs: number): EpgProgramState {
+  if (endMs <= nowMs) return "past";
+  if (startMs > nowMs) return "future";
   return "live";
 }
 
@@ -172,10 +187,11 @@ export interface EpgAxisLabel {
 }
 
 /**
- * Labels for the ruler: the whole hours that name the scale, plus every programme boundary, so
- * the guide reads like a TV listing instead of a bare clock. A programme that is already running
- * when the window opens is a continuation rather than a boundary and gets no label; a programme
- * starting exactly on the hour keeps that hour's label instead of a duplicate.
+ * Labels for the ruler: the whole hours that name the scale, plus every block boundary (where a
+ * programme starts, or picks up again after a row that overlapped it), so the guide reads like a
+ * TV listing instead of a bare clock. A block that is already running when the window opens is a
+ * continuation rather than a boundary and gets no label; a block starting exactly on the hour
+ * keeps that hour's label instead of a duplicate.
  */
 export function createEpgAxisLabels(
   window: EpgTimelineWindow,
@@ -196,8 +212,7 @@ export function createEpgAxisLabels(
     });
   }
 
-  for (const block of blocks) {
-    const startMs = block.program.start.getTime();
+  for (const { startMs } of blocks) {
     if (!isTimeInWindow(window, startMs) || labels.has(startMs)) continue;
     const date = new Date(startMs);
     labels.set(startMs, {
@@ -227,9 +242,52 @@ export function getLocalDayOffset(timeMs: number, referenceMs: number): number {
   return Math.round((getLocalDayStart(timeMs) - getLocalDayStart(referenceMs)) / (24 * 60 * MINUTE_MS));
 }
 
-/** Programmes intersecting the window, clamped to it and classified against `nowMs`. */
+/**
+ * The stretches the band draws each programme over. XMLTV allows rows to overlap, but the band
+ * has a single lane: at every moment it shows the programme that started last and is still
+ * running, the rule `findEpgProgramAt` applies. An overlapped row is therefore cut where the
+ * later row starts, so partial overlaps come out end to end, and it picks up again if it outlasts
+ * that row. Back-to-back rows come out unchanged, a row covered for its whole run gets no stretch,
+ * and malformed rows (inverted or unparsable ranges, which would draw as full-width bars) are
+ * skipped. `programs` must be sorted by start time; the stretches come out sorted and disjoint.
+ */
+export function createEpgProgramSpans(programs: readonly EPGProgram[]): EpgProgramSpan[] {
+  const spans: EpgProgramSpan[] = [];
+  // Rows that have started and not yet ended, in start order: the last one is on screen.
+  const running: EpgProgramSpan[] = [];
+  // Everything before this moment is laid out.
+  let cursorMs = Number.NEGATIVE_INFINITY;
+
+  /** Lays the band out up to `timeMs`, retiring rows as they end. */
+  const advance = (timeMs: number) => {
+    while (running.length > 0) {
+      const top = running[running.length - 1];
+      const untilMs = Math.min(top.endMs, timeMs);
+      if (untilMs > cursorMs) {
+        spans.push({ program: top.program, startMs: cursorMs, endMs: untilMs });
+        cursorMs = untilMs;
+      }
+      if (top.endMs > timeMs) return;
+      // A row that ended while covered reaches the top with nothing left and is retired the same way.
+      running.pop();
+    }
+    cursorMs = Math.max(cursorMs, timeMs);
+  };
+
+  for (const program of programs) {
+    const startMs = program.start.getTime();
+    const endMs = program.end.getTime();
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+    advance(startMs);
+    running.push({ program, startMs, endMs });
+  }
+  advance(Number.POSITIVE_INFINITY);
+  return spans;
+}
+
+/** The stretches intersecting the window, clamped to it and classified against `nowMs`. */
 export function createEpgTimelineBlocks(
-  programs: readonly EPGProgram[],
+  spans: readonly EpgProgramSpan[],
   window: EpgTimelineWindow,
   nowMs: number,
   supportsCatchup: boolean,
@@ -237,20 +295,20 @@ export function createEpgTimelineBlocks(
   if (window.spanMs <= 0) return [];
 
   const blocks: EpgTimelineBlock[] = [];
-  for (const program of programs) {
-    const startMs = program.start.getTime();
-    const endMs = program.end.getTime();
-    // Malformed rows (inverted or unparsable ranges) would otherwise render as full-width bars.
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
-    if (endMs <= window.startMs || startMs >= window.endMs) continue;
+  for (const { program, startMs, endMs } of spans) {
+    // Sorted and disjoint: nothing after a stretch that starts past the window can reach it.
+    if (startMs >= window.endMs) break;
+    if (endMs <= window.startMs) continue;
 
     const leftPercent = clampPercent(timeToPercent(window, startMs));
     const rightPercent = clampPercent(timeToPercent(window, endMs));
-    const state = getEpgProgramState(program, nowMs);
+    const state = getEpgRangeState(startMs, endMs, nowMs);
     const catchup = state === "past" && supportsCatchup;
 
     blocks.push({
       program,
+      startMs,
+      endMs,
       leftPercent,
       widthPercent: Math.max(MIN_BLOCK_WIDTH_PERCENT, rightPercent - leftPercent),
       state,

@@ -61,6 +61,27 @@ function block(html: string, id: string): string {
   return html.match(new RegExp(`<button[^>]*data-epg-block-id="${id}"[^>]*>.*?</button>`))?.[0] ?? "";
 }
 
+interface Placement {
+  left: number;
+  width: number;
+}
+
+/** Where the slot holding the block with this `data-epg-block-id` sits, in percent of the track. */
+function slot(html: string, id: string): Placement {
+  const match = html.match(
+    new RegExp(`style="left:([^%]+)%;width:calc\\(([^%]+)% - 2px\\)"><button[^>]*data-epg-block-id="${id}"`),
+  );
+  if (!match) throw new Error(`no block rendered for ${id}`);
+  return { left: Number(match[1]), width: Number(match[2]) };
+}
+
+/** Where the frame around the block being watched sits, in percent of the track. */
+function frame(html: string): Placement {
+  const match = html.match(/rgba\(255,255,255,0\.72\)[^"]*" style="left:([^%]+)%;width:calc\(([^%]+)% - 2px\)"/);
+  if (!match) throw new Error("no frame rendered");
+  return { left: Number(match[1]), width: Number(match[2]) };
+}
+
 const past = program(-80 * MINUTE, -50 * MINUTE, "past-show");
 const live = program(-20 * MINUTE, 20 * MINUTE, "live-show");
 const future = program(30 * MINUTE, 60 * MINUTE, "future-show");
@@ -132,6 +153,17 @@ describe("PlayerEpgTimeline", () => {
     // Without a media clock the playhead sits at the stream start, inside the live programme.
     expect(render(programmes)).toContain("inset_0_0_0_1px_rgba(255,255,255,0.72)");
     expect(render(programmes, false)).toContain("inset_0_0_0_1px_rgba(255,255,255,0.72)");
+  });
+
+  it("lays overlapping programmes end to end and frames only the stretch being watched", () => {
+    // `overrun` runs five minutes into `next`; the playhead (the stream start, now) sits in what
+    // is left of `overrun`.
+    const overrun = program(-20 * MINUTE, 10 * MINUTE, "overrun-show");
+    const next = program(5 * MINUTE, 40 * MINUTE, "next-show");
+    const html = render([overrun, next]);
+    const overrunSlot = slot(html, "overrun-show");
+    expect(overrunSlot.left + overrunSlot.width).toBeCloseTo(slot(html, "next-show").left, 6);
+    expect(frame(html)).toEqual(overrunSlot);
   });
 
   it("offers play-from-start on every programme that has started and can be replayed", () => {

@@ -7,6 +7,7 @@ import {
   clampPercent,
   clampToRange,
   createEpgAxisLabels,
+  createEpgProgramSpans,
   createEpgTicks,
   createEpgTimelineBlocks,
   createEpgTimelineWindow,
@@ -35,6 +36,16 @@ function program(startHour: number, startMinute: number, endHour: number, endMin
   const start = local(startHour, startMinute);
   const end = local(endHour, endMinute);
   return { id: `${start.getTime()}-${end.getTime()}`, title: `${startHour}:${startMinute}`, start, end };
+}
+
+/** A programme named for the overlap tests, which read better by name than by start time. */
+function show(title: string, startHour: number, startMinute: number, endHour: number, endMinute: number): EPGProgram {
+  return { ...program(startHour, startMinute, endHour, endMinute), id: title, title };
+}
+
+/** The band's blocks for a guide, through the same overlap resolution the band uses. */
+function blocksFor(programs: readonly EPGProgram[], nowMs: number, supportsCatchup = true) {
+  return createEpgTimelineBlocks(createEpgProgramSpans(programs), window, nowMs, supportsCatchup);
 }
 
 describe("snapToTick", () => {
@@ -193,7 +204,7 @@ describe("createEpgAxisLabels", () => {
   const ticks = createEpgTicks(window, 15);
 
   it("labels whole hours and every programme boundary", () => {
-    const blocks = createEpgTimelineBlocks([program(11, 30, 12, 15), program(12, 15, 13, 0)], window, now, true);
+    const blocks = blocksFor([program(11, 30, 12, 15), program(12, 15, 13, 0)], now);
     const labels = createEpgAxisLabels(window, ticks, blocks);
     expect(labels.map((label) => [label.hour, label.minute, label.kind])).toEqual([
       [11, 0, "hour"],
@@ -205,7 +216,7 @@ describe("createEpgAxisLabels", () => {
   });
 
   it("keeps the hour label when a programme starts exactly on the hour", () => {
-    const blocks = createEpgTimelineBlocks([program(12, 0, 13, 0)], window, now, true);
+    const blocks = blocksFor([program(12, 0, 13, 0)], now);
     const labels = createEpgAxisLabels(window, ticks, blocks);
     const noon = labels.filter((label) => label.timeMs === local(12).getTime());
     expect(noon).toHaveLength(1);
@@ -213,14 +224,23 @@ describe("createEpgAxisLabels", () => {
   });
 
   it("does not label a programme that was already running when the window opened", () => {
-    const blocks = createEpgTimelineBlocks([program(9, 0, 11, 0)], window, now, true);
+    const blocks = blocksFor([program(9, 0, 11, 0)], now);
     const labels = createEpgAxisLabels(window, ticks, blocks);
     expect(labels.every((label) => label.kind === "hour")).toBe(true);
     expect(labels.some((label) => label.timeMs === local(9).getTime())).toBe(false);
   });
 
+  it("labels where a programme picks up again after a row inside it ends", () => {
+    const blocks = blocksFor([show("A", 11, 0, 13, 0), show("B", 11, 45, 12, 15)], now);
+    const labels = createEpgAxisLabels(window, ticks, blocks).filter((label) => label.kind === "program");
+    expect(labels.map((label) => [label.hour, label.minute])).toEqual([
+      [11, 45],
+      [12, 15],
+    ]);
+  });
+
   it("carries a position inside the window and stays sorted", () => {
-    const blocks = createEpgTimelineBlocks([program(11, 30, 12, 15)], window, now, true);
+    const blocks = blocksFor([program(11, 30, 12, 15)], now);
     const labels = createEpgAxisLabels(window, ticks, blocks);
     expect(labels.map((label) => label.timeMs)).toEqual([...labels.map((label) => label.timeMs)].sort((a, b) => a - b));
     const start = labels.find((label) => label.kind === "program");
@@ -258,32 +278,42 @@ describe("createEpgTimelineBlocks", () => {
   const programs = [program(9, 0, 10, 0), program(11, 0, 12, 0), program(12, 0, 13, 0), program(13, 0, 14, 0)];
 
   it("keeps only the programmes intersecting the window", () => {
-    const blocks = createEpgTimelineBlocks(programs, window, now, true);
+    const blocks = blocksFor(programs, now);
     expect(blocks.map((block) => block.program.start.getHours())).toEqual([11, 12, 13]);
   });
 
   it("classifies states and catch-up availability", () => {
-    const blocks = createEpgTimelineBlocks(programs, window, now, true);
+    const blocks = blocksFor(programs, now);
     expect(blocks.map((block) => block.state)).toEqual(["past", "live", "future"]);
     expect(blocks.map((block) => block.catchup)).toEqual([true, false, false]);
     expect(blocks.map((block) => block.playable)).toEqual([true, true, false]);
   });
 
   it("makes past programmes unplayable without catch-up support", () => {
-    const blocks = createEpgTimelineBlocks(programs, window, now, false);
+    const blocks = blocksFor(programs, now, false);
     expect(blocks[0].catchup).toBe(false);
     expect(blocks[0].playable).toBe(false);
     expect(blocks[1].playable).toBe(true);
   });
 
+  it("classifies each stretch against the clock, so only the block on air is live", () => {
+    // A runs 11:00-13:00 with B inside it: at noon only B is on screen.
+    const blocks = blocksFor([show("A", 11, 0, 13, 0), show("B", 11, 45, 12, 15)], now);
+    expect(blocks.map((block) => [block.program.title, block.state])).toEqual([
+      ["A", "past"],
+      ["B", "live"],
+      ["A", "future"],
+    ]);
+  });
+
   it("clamps blocks to the window edges and keeps a minimum width", () => {
     const spanning = [{ id: "sp", start: local(6), end: local(20) }];
-    const [block] = createEpgTimelineBlocks(spanning, window, now, true);
+    const [block] = blocksFor(spanning, now);
     expect(block.leftPercent).toBe(0);
     expect(block.widthPercent).toBe(100);
 
     const sliver = [{ id: "sl", start: local(12, 0, 0), end: local(12, 0, 2) }];
-    expect(createEpgTimelineBlocks(sliver, window, now, true)[0].widthPercent).toBeGreaterThan(0);
+    expect(blocksFor(sliver, now)[0].widthPercent).toBeGreaterThan(0);
   });
 
   it("skips malformed and unparsable ranges", () => {
@@ -291,11 +321,79 @@ describe("createEpgTimelineBlocks", () => {
       { id: "inverted", start: local(13), end: local(12) },
       { id: "nan", start: new Date(Number.NaN), end: local(13) },
     ];
-    expect(createEpgTimelineBlocks(broken, window, now, true)).toEqual([]);
+    expect(blocksFor(broken, now)).toEqual([]);
   });
 
   it("returns nothing for a collapsed window", () => {
-    expect(createEpgTimelineBlocks(programs, { startMs: 0, endMs: 0, spanMs: 0 }, now, true)).toEqual([]);
+    const collapsed = { startMs: 0, endMs: 0, spanMs: 0 };
+    expect(createEpgTimelineBlocks(createEpgProgramSpans(programs), collapsed, now, true)).toEqual([]);
+  });
+});
+
+describe("createEpgProgramSpans", () => {
+  const clock = (timeMs: number) => {
+    const date = new Date(timeMs);
+    return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  };
+  /** The band's layout as "title HH:MM-HH:MM" stretches. */
+  const layout = (programs: readonly EPGProgram[]) =>
+    createEpgProgramSpans(programs).map((span) => `${span.program.title} ${clock(span.startMs)}-${clock(span.endMs)}`);
+
+  it("leaves back-to-back programmes and the gaps between them as they are", () => {
+    expect(layout([show("A", 10, 0, 10, 30), show("B", 10, 30, 11, 0), show("C", 11, 30, 12, 0)])).toEqual([
+      "A 10:00-10:30",
+      "B 10:30-11:00",
+      "C 11:30-12:00",
+    ]);
+  });
+
+  it("cuts a programme where an overlapping one starts, so the two meet end to end", () => {
+    expect(layout([show("A", 10, 0, 10, 40), show("B", 10, 30, 11, 0)])).toEqual(["A 10:00-10:30", "B 10:30-11:00"]);
+  });
+
+  it("picks a programme up again once a row inside it ends", () => {
+    expect(layout([show("A", 10, 0, 11, 0), show("B", 10, 20, 10, 40)])).toEqual([
+      "A 10:00-10:20",
+      "B 10:20-10:40",
+      "A 10:40-11:00",
+    ]);
+  });
+
+  it("gives a shared start to the row listed later", () => {
+    expect(layout([show("A", 10, 0, 10, 45), show("B", 10, 0, 10, 30)])).toEqual(["B 10:00-10:30", "A 10:30-10:45"]);
+    // A row covered for its whole run is not drawn at all.
+    expect(layout([show("A", 10, 0, 10, 30), show("B", 10, 0, 10, 45)])).toEqual(["B 10:00-10:45"]);
+  });
+
+  it("skips malformed, unparsable and empty ranges", () => {
+    const rows = [
+      show("inverted", 11, 0, 10, 0),
+      { id: "nan", title: "nan", start: new Date(Number.NaN), end: local(13) },
+      show("empty", 12, 0, 12, 0),
+      show("A", 12, 0, 12, 30),
+    ];
+    expect(layout(rows)).toEqual(["A 12:00-12:30"]);
+  });
+
+  it("draws, at every moment, the programme findEpgProgramAt reports there", () => {
+    const programs = [
+      show("A", 9, 0, 12, 0),
+      show("B", 9, 30, 10, 0),
+      show("C", 9, 45, 10, 15),
+      show("D", 10, 15, 10, 15),
+      show("E", 10, 30, 11, 0),
+      show("F", 10, 30, 10, 45),
+      show("G", 11, 50, 12, 30),
+      show("H", 12, 40, 13, 0),
+    ];
+    const spans = createEpgProgramSpans(programs);
+    for (let index = 1; index < spans.length; index++) {
+      expect(spans[index].startMs).toBeGreaterThanOrEqual(spans[index - 1].endMs);
+    }
+    for (let timeMs = local(8, 30).getTime(); timeMs <= local(13, 30).getTime(); timeMs += 30_000) {
+      const drawn = spans.find((span) => span.startMs <= timeMs && timeMs < span.endMs)?.program ?? null;
+      expect(drawn, clock(timeMs)).toBe(findEpgProgramAt(programs, timeMs));
+    }
   });
 });
 
