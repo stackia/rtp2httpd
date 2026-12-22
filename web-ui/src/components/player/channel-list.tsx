@@ -108,21 +108,35 @@ const ChannelGroups = memo(function ChannelGroups({
 }: ChannelGroupsProps) {
   const t = usePlayerTranslation(locale);
   const [expanded, setExpanded] = useState(false);
-  const [overflowing, setOverflowing] = useState(false);
+  // Height of the collapsed viewport, or null when every chip fits in the collapsed rows.
+  const [collapsedHeight, setCollapsedHeight] = useState<number | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
   const chipsRef = useRef<HTMLDivElement>(null);
 
-  // Count wrapped rows so the toggle only appears when the chips exceed the collapsed height.
+  // Find where the first hidden row starts so the toggle only appears when chips overflow, and
+  // cut the viewport midway through the row gap: ending exactly on the last visible chip's edge
+  // lets subpixel rounding clip its bottom border.
   useLayoutEffect(() => {
     const chips = chipsRef.current;
     if (!chips) return;
     const measure = () => {
-      const rowTops = new Set<number>();
+      let rows = 0;
+      let rowTop = Number.NaN;
+      let visibleBottom = 0;
+      let height: number | null = null;
       for (const child of chips.children) {
-        rowTops.add((child as HTMLElement).offsetTop);
-        if (rowTops.size > COLLAPSED_GROUP_ROWS) break;
+        const chip = child as HTMLElement;
+        if (chip.offsetTop !== rowTop) {
+          rowTop = chip.offsetTop;
+          rows += 1;
+          if (rows > COLLAPSED_GROUP_ROWS) {
+            height = Math.round((visibleBottom + rowTop) / 2);
+            break;
+          }
+        }
+        visibleBottom = Math.max(visibleBottom, chip.offsetTop + chip.offsetHeight);
       }
-      setOverflowing(rowTops.size > COLLAPSED_GROUP_ROWS);
+      setCollapsedHeight(height);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -156,6 +170,7 @@ const ChannelGroups = memo(function ChannelGroups({
     setExpanded(false);
   };
 
+  const overflowing = collapsedHeight !== null;
   const isExpanded = expanded && overflowing;
 
   return (
@@ -165,10 +180,9 @@ const ChannelGroups = memo(function ChannelGroups({
         id="channel-groups"
         className={clsx(
           "relative min-w-0 flex-1 overflow-y-auto overscroll-contain",
-          isExpanded
-            ? "max-h-[min(50vh,24rem)]"
-            : "max-h-[3.875rem] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+          isExpanded ? "max-h-[min(50vh,24rem)]" : "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         )}
+        style={isExpanded || collapsedHeight === null ? undefined : { maxHeight: collapsedHeight }}
       >
         <div ref={chipsRef} className="flex flex-wrap items-center gap-1.5">
           {[null, ...groups].map((group) => (
