@@ -148,6 +148,8 @@ http://192.168.1.1:5140/rtp/239.253.64.200:5140$高清
 | `${(e)yyyyMMddHHmmss}`        | 节目结束时间（本地时间，long format）   | 20250115203045           |
 | `${(b)yyyyMMdd\|UTC}`         | 节目开始时间（UTC，long format）        | 20250115103045           |
 | `${(e)yyyyMMdd\|UTC}`         | 节目结束时间（UTC，long format）        | 20250115123045           |
+| `${(b)yyyyMMdd:utc}`          | 同 `${(b)yyyyMMdd\|UTC}`                | 20250115103045           |
+| `${(e)yyyyMMdd:utc}`          | 同 `${(e)yyyyMMdd\|UTC}`                | 20250115123045           |
 | `${(b)timestamp}`             | 节目开始时间的 Unix 时间戳（秒）        | 1736937045               |
 | `${(e)timestamp}`             | 节目结束时间的 Unix 时间戳（秒）        | 1736944245               |
 | `${yyyy}`                     | 节目开始时间：4 位年份（本地时间）      | 2025                     |
@@ -181,6 +183,8 @@ http://192.168.1.1:5140/rtp/239.253.64.200:5140$高清
 | `{(e)YmdHMS}`        | 节目结束时间（本地时间，short format）   | 20250115203045           |
 | `{(b)YmdHMS\|UTC}`   | 节目开始时间（UTC，short format）        | 20250115103045           |
 | `{(e)YmdHMS\|UTC}`   | 节目结束时间（UTC，short format）        | 20250115123045           |
+| `{(b)YmdHMS:utc}`    | 同 `{(b)YmdHMS\|UTC}`                    | 20250115103045           |
+| `{(e)YmdHMS:utc}`    | 同 `{(e)YmdHMS\|UTC}`                    | 20250115123045           |
 | `{(b)timestamp}`     | 节目开始时间的 Unix 时间戳（秒）         | 1736937045               |
 | `{(e)timestamp}`     | 节目结束时间的 Unix 时间戳（秒）         | 1736944245               |
 | `{Y}`                | 节目开始时间：4 位年份（本地时间）       | 2025                     |

@@ -148,6 +148,8 @@ The built-in web player supports the following time placeholder formats, which c
 | `${(e)yyyyMMddHHmmss}`        | Program end time (local time, long format)            | 20250115203045           |
 | `${(b)yyyyMMdd\|UTC}`         | Program start time (UTC, long format)                 | 20250115103045           |
 | `${(e)yyyyMMdd\|UTC}`         | Program end time (UTC, long format)                   | 20250115123045           |
+| `${(b)yyyyMMdd:utc}`          | Same as `${(b)yyyyMMdd\|UTC}`                         | 20250115103045           |
+| `${(e)yyyyMMdd:utc}`          | Same as `${(e)yyyyMMdd\|UTC}`                         | 20250115123045           |
 | `${(b)timestamp}`             | Program start time Unix timestamp (seconds)           | 1736937045               |
 | `${(e)timestamp}`             | Program end time Unix timestamp (seconds)             | 1736944245               |
 | `${yyyy}`                     | Program start time: 4-digit year (local time)         | 2025                     |
@@ -181,6 +183,8 @@ The built-in web player supports the following time placeholder formats, which c
 | `{(e)YmdHMS}`            | Program end time (local time, short format)            | 20250115203045           |
 | `{(b)YmdHMS\|UTC}`       | Program start time (UTC, short format)                 | 20250115103045           |
 | `{(e)YmdHMS\|UTC}`       | Program end time (UTC, short format)                   | 20250115123045           |
+| `{(b)YmdHMS:utc}`        | Same as `{(b)YmdHMS\|UTC}`                             | 20250115103045           |
+| `{(e)YmdHMS:utc}`        | Same as `{(e)YmdHMS\|UTC}`                             | 20250115123045           |
 | `{(b)timestamp}`         | Program start time Unix timestamp (seconds)            | 1736937045               |
 | `{(e)timestamp}`         | Program end time Unix timestamp (seconds)              | 1736944245               |
 | `{Y}`                    | Program start time: 4-digit year (local time)          | 2025                     |

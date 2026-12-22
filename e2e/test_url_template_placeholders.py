@@ -174,17 +174,24 @@ class TestPlaceholderSyntaxComponentsAndDuration:
 
 @pytest.mark.http_proxy
 class TestPlaceholderSyntaxModifiers:
-    """Placeholder modifiers like |UTC."""
+    """Placeholder modifiers like |UTC and :utc."""
 
     @pytest.mark.parametrize(
         "path_template, expected_path",
         [
             pytest.param("/stream/${(b)yyyyMMddHHmmss|UTC}", "/stream/20240101040000", id="begin-utc"),
             pytest.param("/stream/${(e)yyyyMMddHHmmss|UTC}", "/stream/20240101050000", id="end-utc"),
+            pytest.param("/stream/${(b)yyyyMMddHHmmss:utc}", "/stream/20240101040000", id="begin-colon-utc"),
+            pytest.param("/stream/${(e)yyyyMMddHHmmss:UTC}", "/stream/20240101050000", id="end-colon-utc"),
+            pytest.param("/stream/{(b)YmdHMS:utc}", "/stream/20240101040000", id="begin-short-colon-utc"),
+            # Seek value is UTC+8 local time, so the epoch is 8 hours earlier.
+            pytest.param(
+                "/stream/${(b)timestamp:utc}", f"/stream/{_BEGIN_EPOCH - 8 * 3600}", id="begin-timestamp-colon-utc"
+            ),
         ],
     )
     def test_pipe_utc_modifier(self, shared_r2h, path_template, expected_path):
-        """The |UTC modifier should force UTC output even with a timezone header."""
+        """The |UTC and :utc modifiers should force UTC output even with a timezone header."""
         _assert_template_path(shared_r2h, path_template, expected_path, headers=_TZ_PLUS_8_HEADERS)
 
 

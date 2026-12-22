@@ -597,12 +597,6 @@ static int render_be_format(const char *fmt, size_t fmt_len, int is_begin, int u
   if (fmt_len == 0)
     return timezone_format_time_iso8601(tm_utc, 0, "Z", val, val_size);
 
-  if (strcmp(fmt, "timestamp") == 0) {
-    if (snprintf(val, val_size, "%lld", (long long)epoch) >= (int)val_size)
-      return -1;
-    return 0;
-  }
-
   {
     int force_utc = 0;
     char clean_fmt[128];
@@ -612,9 +606,17 @@ static int render_be_format(const char *fmt, size_t fmt_len, int is_begin, int u
     strncpy(clean_fmt, fmt, sizeof(clean_fmt) - 1);
     clean_fmt[sizeof(clean_fmt) - 1] = '\0';
     clean_len = strlen(clean_fmt);
-    if (clean_len >= 4 && strcmp(clean_fmt + clean_len - 4, "|UTC") == 0) {
+    /* "|UTC" and ":utc" both force UTC output. */
+    if (clean_len >= 4 &&
+        (strcasecmp(clean_fmt + clean_len - 4, "|UTC") == 0 || strcasecmp(clean_fmt + clean_len - 4, ":UTC") == 0)) {
       clean_fmt[clean_len - 4] = '\0';
       force_utc = 1;
+    }
+
+    if (strcmp(clean_fmt, "timestamp") == 0) {
+      if (snprintf(val, val_size, "%lld", (long long)epoch) >= (int)val_size)
+        return -1;
+      return 0;
     }
 
     which = force_utc ? tm_utc : (is_begin ? &ctx->begin_tm_local : &ctx->end_tm_local);

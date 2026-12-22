@@ -38,6 +38,18 @@ function parseShortDate(date: Date, format: string, useUTC = false): string {
 }
 
 /**
+ * Strip a trailing UTC modifier from a (b)/(e) format.
+ * Accepts `|UTC` and `:utc` (case-insensitive).
+ */
+function splitUtcModifier(format: string): { cleanFormat: string; useUTC: boolean } {
+  const match = /(\|utc|:utc)$/i.exec(format);
+  if (!match) {
+    return { cleanFormat: format, useUTC: false };
+  }
+  return { cleanFormat: format.slice(0, -match[0].length), useUTC: true };
+}
+
+/**
  * Build a single catchup URL for a time range.
  *
  * Supported formats:
@@ -61,6 +73,7 @@ function parseShortDate(date: Date, format: string, useUTC = false): string {
  *   ${(e)yyyyMMddHHmmss} - End time in local time with long format
  *   ${(b)yyyyMMdd|UTC} - Start time in UTC with long format (|UTC suffix)
  *   ${(e)yyyyMMdd|UTC} - End time in UTC with long format (|UTC suffix)
+ *   ${(b)yyyyMMddHHmmss:utc} - Same as |UTC
  *   ${(b)timestamp} - Start time unix timestamp (seconds)
  *   ${(e)timestamp} - End time unix timestamp (seconds)
  *   ${yyyy} - 4-digit year (YYYY) of start time in local time
@@ -89,6 +102,7 @@ function parseShortDate(date: Date, format: string, useUTC = false): string {
  *   {(e)YmdHMS} - End time in local time with short format
  *   {(b)YmdHMS|UTC} - Start time in UTC with short format (|UTC suffix)
  *   {(e)YmdHMS|UTC} - End time in UTC with short format (|UTC suffix)
+ *   {(b)YmdHMS:utc} - Same as |UTC
  *   {(b)timestamp} - Start time unix timestamp (seconds)
  *   {(e)timestamp} - End time unix timestamp (seconds)
  *   {Y} - 4-digit year (YYYY) of start time in local time
@@ -118,11 +132,10 @@ export function buildCatchupUrl(
   const currentTimestamp = Math.floor(now.getTime() / 1000);
 
   // Handle ${(b)format} and ${(e)format} - local time with long format
-  // Supports |UTC suffix to force UTC output, e.g. ${(b)yyyyMMdd|UTC}
+  // Supports |UTC or :utc suffix to force UTC output, e.g. ${(b)yyyyMMdd|UTC}
   processedSource = processedSource.replace(/\$\{(\([be]\))([^}]+)\}/g, (_match, timeType, format) => {
     const date = timeType === "(b)" ? segmentStartTime : segmentEndTime;
-    const useUTC = format.endsWith("|UTC");
-    const cleanFormat = useUTC ? format.slice(0, -4) : format;
+    const { cleanFormat, useUTC } = splitUtcModifier(format);
     if (cleanFormat === "timestamp") {
       return Math.floor(date.getTime() / 1000).toString();
     }
@@ -136,11 +149,10 @@ export function buildCatchupUrl(
   });
 
   // Handle {(b)format} and {(e)format} - local time with short format
-  // Supports |UTC suffix to force UTC output, e.g. {(b)YmdHMS|UTC}
+  // Supports |UTC or :utc suffix to force UTC output, e.g. {(b)YmdHMS|UTC}
   processedSource = processedSource.replace(/\{(\([be]\))([^}]+)\}/g, (_match, timeType, format) => {
     const date = timeType === "(b)" ? segmentStartTime : segmentEndTime;
-    const useUTC = format.endsWith("|UTC");
-    const cleanFormat = useUTC ? format.slice(0, -4) : format;
+    const { cleanFormat, useUTC } = splitUtcModifier(format);
     if (cleanFormat === "timestamp") {
       return Math.floor(date.getTime() / 1000).toString();
     }
