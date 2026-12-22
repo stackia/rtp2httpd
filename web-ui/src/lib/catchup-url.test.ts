@@ -30,6 +30,19 @@ describe("buildCatchupUrl", () => {
     );
   });
 
+  it("treats the :utc suffix like |UTC", () => {
+    const source: Source = {
+      url: "http://live.example/ch",
+      catchup: "default",
+      catchupSource:
+        // biome-ignore lint/suspicious/noTemplateCurlyInString: literal catchup template placeholders
+        "/ch/catchup?playseek=${(b)yyyyMMddHHmmss:utc}-${(e)yyyyMMddHHmmss:UTC}&s={(b)YmdHMS:utc}&t=${(b)timestamp:utc}",
+    };
+    expect(buildCatchupUrl(source, START, END, NOW)).toBe(
+      `/ch/catchup?playseek=20260902100000-20260902113000&s=20260902100000&t=${START.getTime() / 1000}`,
+    );
+  });
+
   it("substitutes duration in seconds", () => {
     const source: Source = {
       url: "http://live.example/ch",
