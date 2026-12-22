@@ -112,7 +112,8 @@ http://192.168.1.1:5140/内网HLS源
 2. **更新策略**
    - 默认 2 小时自动更新外部 M3U
    - 可根据源更新频率调整 `external-m3u-update-interval`
-   - 设为 0 禁用自动更新（需手动重启服务更新）
+   - 设为 0 禁用自动更新
+   - 需要立即更新时，可发送 `SIGHUP`、使用状态页面的"重载配置"，或在 OpenWrt 上点击 LuCI "播放器与 M3U"中的"立即刷新"按钮（命令行：`/etc/init.d/rtp2httpd refresh`），参见 [运行时配置管理](../reference/configuration.md#运行时配置管理)
 
 3. **混合使用**
    - 可同时配置外部 M3U 和内联 M3U

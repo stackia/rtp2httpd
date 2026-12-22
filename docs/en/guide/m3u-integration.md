@@ -112,7 +112,8 @@ http://192.168.1.1:5140/Internal-HLS-Source
 2. **Update Strategy**
    - External M3U is auto-updated every 2 hours by default
    - Adjust `external-m3u-update-interval` based on source update frequency
-   - Set to 0 to disable auto-update (requires manual service restart to update)
+   - Set to 0 to disable auto-update
+   - To update immediately, send `SIGHUP`, use "Reload Config" on the status page, or on OpenWrt click the "Refresh Now" button under "Player & M3U" in LuCI (command line: `/etc/init.d/rtp2httpd refresh`). See [Runtime Configuration Management](../reference/configuration.md#runtime-configuration-management)
 
 3. **Mixed Usage**
    - External M3U and inline M3U can be configured simultaneously

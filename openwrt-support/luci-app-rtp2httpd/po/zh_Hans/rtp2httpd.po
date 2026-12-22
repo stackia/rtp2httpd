@@ -191,6 +191,14 @@ msgstr ""
 msgid "Logging level"
 msgstr "日志级别"
 
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Make the running service fetch the external M3U playlist and EPG again "
+"right away, without waiting for the update interval. Save & Apply pending "
+"changes first. In config file mode, /etc/rtp2httpd.conf is reloaded as "
+"well."
+msgstr "让正在运行的服务立即重新获取外部 M3U 播放列表及 EPG，无需等待自动更新间隔。如有未保存的修改，请先保存并应用。使用配置文件模式时，还会同时重新加载 /etc/rtp2httpd.conf。"
+
 #: htdocs/luci-static/resources/view/rtp2httpd.js:500
 msgid "Max clients allowed"
 msgstr "最大客户端数"
@@ -298,6 +306,24 @@ msgstr "RTSP STUN 服务器"
 #: htdocs/luci-static/resources/view/rtp2httpd.js:751
 msgid "RTSP User-Agent"
 msgstr "RTSP User-Agent"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh M3U / EPG"
+msgstr "刷新 M3U / EPG"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh Now"
+msgstr "立即刷新"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh failed: %s"
+msgstr "刷新失败：%s"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Refresh triggered. Check the status dashboard or system log for the "
+"result."
+msgstr "已触发刷新，结果请查看状态面板或系统日志。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:306
 msgid "Respawn"

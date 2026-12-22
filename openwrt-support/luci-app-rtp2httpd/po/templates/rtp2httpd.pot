@@ -170,6 +170,14 @@ msgstr ""
 msgid "Logging level"
 msgstr ""
 
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Make the running service fetch the external M3U playlist and EPG again "
+"right away, without waiting for the update interval. Save & Apply pending "
+"changes first. In config file mode, /etc/rtp2httpd.conf is reloaded as "
+"well."
+msgstr ""
+
 #: htdocs/luci-static/resources/view/rtp2httpd.js:500
 msgid "Max clients allowed"
 msgstr ""
@@ -268,6 +276,24 @@ msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:751
 msgid "RTSP User-Agent"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh M3U / EPG"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh Now"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Refresh failed: %s"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid ""
+"Refresh triggered. Check the status dashboard or system log for the "
+"result."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:306
