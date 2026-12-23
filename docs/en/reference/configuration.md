@@ -76,6 +76,11 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 - `-H, --hostname <hostname>` - Check HTTP Host header hostname
 - `-X, --xff` - Enable X-Forwarded-For parsing
 - `-T, --r2h-token <token>` - HTTP request authentication token (all requests must include r2h-token query parameter)
+- `--auth-mode <none|basic|session>` - Built-in username/password authentication mode (default: none)
+- `--auth-users <file>` - Users file path (one `username:crypt(3) password hash` per line)
+- `--auth-protect <list>` - Comma-separated protected resource categories (default: all)
+- `--auth-session-timeout <seconds>` - Web session lifetime (default: 86400)
+- `--auth-skip-private` - Let private/LAN client IPs skip username/password authentication
 - `-O, --cors-allow-origin <value>` - Set CORS Access-Control-Allow-Origin header (default: disabled)
   - Set to `*` to allow all origins, or specify a domain (e.g., `https://example.com`)
 - `-s, --status-page-path <path>` - Status page and API root path (default: /status)
@@ -153,6 +158,20 @@ xff = no
 # http://server:5140/rtp/239.253.64.120:5140?fcc=10.255.14.152:15970&r2h-token=your-secret-token
 # http://server:5140/player?r2h-token=your-secret-token
 r2h-token = your-secret-token-here
+
+# Built-in username/password authentication (default: none)
+# none: disabled; basic: HTTP Basic authentication; session: web login cookie (+ Basic support)
+auth-mode = none
+# Users file, one "username:crypt(3) password hash" per line (recommended: $6$ SHA-512)
+# Generate hashes with: openssl passwd -6  (or busybox mkpasswd -m sha512)
+# auth-users = /etc/rtp2httpd.users
+# Comma-separated protected resources: all / none / player,status,playlist,epg,static,stream
+# Default: all
+# auth-protect = all
+# Web session lifetime in seconds (default: 86400)
+# auth-session-timeout = 86400
+# Let private/LAN client IPs skip username/password verification (default: no)
+# auth-skip-private = no
 
 # Status page app path (default: /status; mounted under app-path-prefix when configured)
 status-page-path = /status
@@ -283,6 +302,89 @@ rtp://239.253.64.121:5140
 ```
 
 For how to enable access logging, configure placeholders, and use logrotate, see [Access Logging](/en/guide/access-log).
+
+## Built-in Username/Password Authentication
+
+In addition to the global `r2h-token`, rtp2httpd can provide username/password authentication itself, which is useful when exposing the Status or Player pages publicly without adding Nginx Basic Auth. It is disabled by default, so upgrades keep the existing behaviour.
+
+On OpenWrt, the new options are available in LuCI under the **rtp2httpd → Authentication** tab: authentication mode, users file path/content, protected resources, session lifetime and LAN IP bypass. Save & Apply passes them to the daemon as command-line options via the init script. In "Use Config File" mode `/etc/rtp2httpd.conf` is edited directly.
+
+### Users File
+
+`auth-users` points to a plain-text file with one account per line in the form `username:password-hash`. Lines starting with `#` and blank lines are ignored:
+
+```text
+admin:$6$rounds=5000$xxxxxxxx$........................................
+guest:$6$yyyyyyyy$........................................
+```
+
+- Only password hashes are stored, never plaintext. Hashes must use `crypt(3)` modular format (starting with `$`), such as `$6$` SHA-512, `$5$` SHA-256 or `$y$` yescrypt depending on the platform's `crypt(3)` support.
+- Generate a hash with `openssl passwd -6 'your-password'` or `mkpasswd -m sha512 'your-password'` (OpenWrt busybox).
+- Send `SIGHUP` after editing the file. Removing a user or changing their hash immediately invalidates existing sessions for that account.
+- Up to 32 accounts are supported. Usernames are 1-31 characters from letters, digits and `_ - . @`.
+
+### Authentication Modes
+
+- `auth-mode = none`: default; the built-in authentication is disabled.
+- `auth-mode = basic`: HTTP Basic authentication. Browsers show their native login dialog, and third-party players (FFmpeg, Kodi, PotPlayer, etc.) can send `Authorization: Basic ...`. The password hash is verified on every request.
+- `auth-mode = session`: web login. Unauthenticated browsers visiting a protected page are redirected (`302`) to `<app-path-prefix>/login`. The login page is rendered by rtp2httpd and needs no external assets. A successful login sets an HttpOnly, SameSite=Lax `r2h_session` cookie; `GET`/`POST <app-path-prefix>/logout` clears it. Sessions are signed with HMAC-SHA256 using a random key generated at process start, so a restart requires logging in again. Session mode also accepts `Authorization: Basic ...` for third-party players.
+
+### Protected Resources
+
+`auth-protect` is a comma-separated list of resource categories and defaults to `all`:
+
+| Category | Covered paths |
+| --- | --- |
+| `player` | Built-in Player page and `player.webmanifest` |
+| `status` | Built-in Status page, `status.webmanifest`, `<status>/sse`, `<status>/api/*` |
+| `playlist` | `playlist.m3u` |
+| `epg` | `epg.xml`, `epg.xml.gz` |
+| `static` | `/assets/*` static files (icons, JS, CSS, wasm) |
+| `stream` | Everything else: `/rtp/...`, `/rtsp/...`, `/http/...`, UDPxy and snapshot endpoints |
+
+For example, to protect only the management pages while keeping playlists and live streams public:
+
+```ini
+[global]
+auth-mode = session
+auth-users = /etc/rtp2httpd.users
+auth-protect = player,status
+```
+
+### Coexistence with r2h-token
+
+- Without `r2h-token`, only resources selected by `auth-protect` require authentication.
+- With both configured, the existing global token check still applies: requests carrying a valid token (query, cookie or User-Agent) pass directly; requests without one may instead authenticate with a built-in account via Basic or session. Existing token-based clients keep working, while browsers and third-party players can use usernames and passwords.
+- `/assets/*` still does not require `r2h-token`; when `static` is protected it requires built-in authentication (or a valid token).
+- Login and logout endpoints are always reachable without authentication. When built-in auth is enabled, `Authorization` and the `r2h_session` cookie are stripped before requests are forwarded to upstream HTTP servers.
+
+### Brute-Force Protection
+
+After 5 failed attempts from the same client IP within 5 minutes, the client is locked out for 5 minutes and receives `429 Too Many Requests` with `Retry-After`. Basic and web login share the same counter. The table is per worker process: with the default single worker it is global for the daemon; with `workers > 1` each worker counts separately, so pair it with reverse-proxy rate limiting if needed.
+
+### Skipping Authentication for Private/LAN IPs
+
+When `auth-skip-private = yes` (or `--auth-skip-private`) is set, clients from private/LAN addresses may access protected resources without logging in or sending Basic credentials. Public clients still authenticate in the selected mode and remain rate limited. The option is off by default (`no`), so enabling authentication does not automatically trust the LAN.
+
+Address ranges treated as private/LAN:
+
+- IPv4: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16` and `100.64.0.0/10` (CGNAT / commonly used by Tailscale and similar overlays)
+- IPv6: `::1`, `fe80::/10` link-local, `fc00::/7` unique local (including `fd00::/8`) and IPv4-mapped versions of the IPv4 ranges above
+- Other addresses (public, multicast and unknown families) are never skipped
+
+Notes:
+
+- By default the TCP peer address is used. Behind a reverse proxy, enable `xff = yes` as well; when X-Forwarded-For is trusted (or `hostname` carries a scheme), the forwarded client address is evaluated so public users proxied by a local server are not mistaken for LAN clients.
+- `X-Forwarded-For` is client-controlled and should only be trusted behind a trusted reverse proxy; it is ignored while `xff` is off.
+- Requests over Unix domain sockets are not treated as private IPs and still require authentication, so a local reverse proxy forwarding over a Unix socket cannot accidentally bypass auth for public users.
+- The private bypass only skips built-in username/password authentication; it never bypasses an explicitly configured `r2h-token`. When both are enabled, LAN requests still need a valid token (or valid session/Basic credentials), they just skip the password login.
+
+### Notes
+
+- When disabled (default) the users file is never read and no cookie is validated.
+- The session cookie automatically gets the `Secure` attribute when `X-Forwarded-Proto: https` is present. Plain HTTP deployments should sit behind an HTTPS reverse proxy.
+- Logout clears the browser cookie. Because sessions are stateless, an already issued cookie remains valid until it expires unless the password hash is changed or the daemon is restarted.
+- In `session` mode, `login` and `logout` are reserved paths (served under `app-path-prefix`). Do not configure the Status/Player page paths or a custom service name to the same value.
 
 ## Runtime Configuration Management
 

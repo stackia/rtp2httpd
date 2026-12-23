@@ -26,6 +26,7 @@ static const char *response_codes[] = {
     "HTTP/1.1 304 Not Modified\r\n",          /* 7 */
     "HTTP/1.1 204 No Content\r\n",            /* 8 */
     "HTTP/1.1 429 Too Many Requests\r\n",     /* 9 */
+    "HTTP/1.1 302 Found\r\n",                 /* 10 */
 };
 
 void send_http_headers(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers) {
@@ -388,19 +389,39 @@ static void http_request_consume_header(http_request_t *req, const struct phr_he
   if (!http_header_name_is(header, "Host") && !http_header_name_is(header, "Connection") &&
       !http_header_name_is(header, "Content-Length") && !http_header_name_is(header, "Transfer-Encoding") &&
       !http_header_name_is(header, "Accept-Encoding") && !http_header_name_is(header, "X-Forwarded-For") &&
-      !http_header_name_is(header, "X-Forwarded-Host") && !http_header_name_is(header, "X-Forwarded-Proto")) {
-    if (http_header_name_is(header, "Cookie") && config.r2h_token && config.r2h_token[0] != '\0') {
+      !http_header_name_is(header, "X-Forwarded-Host") && !http_header_name_is(header, "X-Forwarded-Proto") &&
+      !(config.auth_mode != AUTH_MODE_NONE && http_header_name_is(header, "Authorization"))) {
+    int has_r2h_token = config.r2h_token && config.r2h_token[0] != '\0';
+    int has_auth = config.auth_mode != AUTH_MODE_NONE;
+    if (http_header_name_is(header, "Cookie") && (has_r2h_token || has_auth)) {
       char value_buf[HTTP_COOKIE_BUFFER_SIZE];
       char filter_buf[HTTP_COOKIE_BUFFER_SIZE];
-      int flen;
+      char session_buf[HTTP_COOKIE_BUFFER_SIZE];
+      const char *forward = value_buf;
+      int drop = 0;
 
       http_headers_copy_token(value_buf, sizeof(value_buf), header->value, header->value_len);
-      flen = http_filter_cookie(value_buf, "r2h-token", filter_buf, sizeof(filter_buf));
-      if (flen > 0)
-        http_request_append_raw_header(req, header, filter_buf, (size_t)flen);
-      else if (flen < 0)
-        logger(LOG_WARN, "Dropping Cookie header after r2h-token filtering failed");
-    } else if (http_header_name_is(header, "User-Agent") && config.r2h_token && config.r2h_token[0] != '\0') {
+      if (has_r2h_token) {
+        int flen = http_filter_cookie(forward, "r2h-token", filter_buf, sizeof(filter_buf));
+        if (flen < 0) {
+          logger(LOG_WARN, "Dropping Cookie header after r2h-token filtering failed");
+          drop = 1;
+        } else {
+          forward = filter_buf;
+        }
+      }
+      if (!drop && has_auth) {
+        int flen = http_filter_cookie(forward, "r2h_session", session_buf, sizeof(session_buf));
+        if (flen < 0) {
+          logger(LOG_WARN, "Dropping Cookie header after session cookie filtering failed");
+          drop = 1;
+        } else {
+          forward = session_buf;
+        }
+      }
+      if (!drop && forward[0] != '\0')
+        http_request_append_raw_header(req, header, forward, strlen(forward));
+    } else if (http_header_name_is(header, "User-Agent") && has_r2h_token) {
       char value_buf[HTTP_COOKIE_BUFFER_SIZE];
       char filter_buf[HTTP_COOKIE_BUFFER_SIZE];
       int flen;
@@ -444,6 +465,8 @@ static void http_request_consume_header(http_request_t *req, const struct phr_he
       req->content_length = (int)cl;
   } else if (http_header_name_is(header, "Cookie")) {
     http_headers_copy_token(req->cookie, sizeof(req->cookie), header->value, header->value_len);
+  } else if (http_header_name_is(header, "Authorization")) {
+    http_headers_copy_token(req->authorization, sizeof(req->authorization), header->value, header->value_len);
   } else if (http_header_name_is(header, "Access-Control-Request-Method")) {
     http_headers_copy_token(req->access_control_request_method, sizeof(req->access_control_request_method),
                             header->value, header->value_len);

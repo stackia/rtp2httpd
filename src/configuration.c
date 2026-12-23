@@ -1,4 +1,5 @@
 #include "configuration.h"
+#include "auth.h"
 #include "embedded_web.h"
 #include "epg.h"
 #include "http.h"
@@ -31,6 +32,11 @@ int cmd_bind_set = 0;
 int cmd_hostname_set = 0;
 int cmd_xff_set = 0;
 int cmd_r2h_token_set = 0;
+int cmd_auth_mode_set = 0;
+int cmd_auth_users_set = 0;
+int cmd_auth_protect_set = 0;
+int cmd_auth_session_timeout_set = 0;
+int cmd_auth_skip_private_set = 0;
 int cmd_buffer_pool_max_size_set = 0;
 int cmd_udp_rcvbuf_size_set = 0;
 int cmd_mcast_rejoin_interval_set = 0;
@@ -65,7 +71,12 @@ enum long_option_e {
   OPT_USE_RELATIVE_PATH_IN_M3U,
   OPT_ACCESS_LOG,
   OPT_LOG_FORMAT,
-  OPT_PID_FILE
+  OPT_PID_FILE,
+  OPT_AUTH_MODE,
+  OPT_AUTH_USERS,
+  OPT_AUTH_PROTECT,
+  OPT_AUTH_SESSION_TIMEOUT,
+  OPT_AUTH_SKIP_PRIVATE
 };
 
 /* M3U parsing state variables */
@@ -96,6 +107,41 @@ static int parse_bool(const char *value) {
          (strcasecmp("1", value) == 0);
 }
 
+/* Parse auth-protect = all | none | comma-separated resource categories. */
+static int parse_auth_protect(const char *value) {
+  char buf[256];
+  char *save = NULL;
+  char *token;
+  int mask = 0;
+
+  if (value[0] == '\0' || strlen(value) >= sizeof(buf)) {
+    return -1;
+  }
+  strcpy(buf, value);
+  for (token = strtok_r(buf, ", \t", &save); token != NULL; token = strtok_r(NULL, ", \t", &save)) {
+    if (strcasecmp(token, "all") == 0) {
+      mask |= AUTH_SCOPE_ALL;
+    } else if (strcasecmp(token, "none") == 0) {
+      /* Explicitly protect nothing. */
+    } else if (strcasecmp(token, "player") == 0) {
+      mask |= AUTH_SCOPE_PLAYER;
+    } else if (strcasecmp(token, "status") == 0) {
+      mask |= AUTH_SCOPE_STATUS;
+    } else if (strcasecmp(token, "playlist") == 0) {
+      mask |= AUTH_SCOPE_PLAYLIST;
+    } else if (strcasecmp(token, "epg") == 0) {
+      mask |= AUTH_SCOPE_EPG;
+    } else if (strcasecmp(token, "static") == 0) {
+      mask |= AUTH_SCOPE_STATIC;
+    } else if (strcasecmp(token, "stream") == 0) {
+      mask |= AUTH_SCOPE_STREAM;
+    } else {
+      return -1;
+    }
+  }
+  return mask;
+}
+
 /* Set config value if not already set by command line */
 static int set_if_not_cmd_override(int cmd_flag, const char *param_name) {
   if (cmd_flag) {
@@ -118,6 +164,8 @@ static void free_config_strings(config_t *target, bool force_free) {
     safe_free_string(&target->hostname);
   if (!cmd_r2h_token_set || force_free)
     safe_free_string(&target->r2h_token);
+  if (!cmd_auth_users_set || force_free)
+    safe_free_string(&target->auth_users_file);
   if (!cmd_ffmpeg_path_set || force_free)
     safe_free_string(&target->ffmpeg_path);
   if (!cmd_ffmpeg_args_set || force_free)
@@ -652,6 +700,62 @@ void parse_global_sec(char *line) {
     return;
   }
 
+  if (strcasecmp("auth-mode", param) == 0) {
+    if (set_if_not_cmd_override(cmd_auth_mode_set, "auth-mode")) {
+      if (value[0] == '\0' || strcasecmp("none", value) == 0) {
+        config.auth_mode = AUTH_MODE_NONE;
+      } else if (strcasecmp("basic", value) == 0) {
+        config.auth_mode = AUTH_MODE_BASIC;
+      } else if (strcasecmp("session", value) == 0) {
+        config.auth_mode = AUTH_MODE_SESSION;
+      } else {
+        /* Fail closed: a typo must not silently expose protected resources. */
+        logger(LOG_ERROR, "Invalid auth-mode value: %s (expected none, basic or session)", value);
+        config.auth_mode = AUTH_MODE_BASIC;
+      }
+    }
+    return;
+  }
+
+  if (strcasecmp("auth-users", param) == 0) {
+    if (set_if_not_cmd_override(cmd_auth_users_set, "auth-users")) {
+      safe_free_string(&config.auth_users_file);
+      config.auth_users_file = strdup(value);
+    }
+    return;
+  }
+
+  if (strcasecmp("auth-protect", param) == 0) {
+    if (set_if_not_cmd_override(cmd_auth_protect_set, "auth-protect")) {
+      int mask = parse_auth_protect(value);
+      if (mask < 0) {
+        logger(LOG_ERROR, "Invalid auth-protect value: %s (keeping all resources protected)", value);
+      } else {
+        config.auth_protect = (unsigned int)mask;
+      }
+    }
+    return;
+  }
+
+  if (strcasecmp("auth-session-timeout", param) == 0) {
+    if (set_if_not_cmd_override(cmd_auth_session_timeout_set, "auth-session-timeout")) {
+      char *end = NULL;
+      long timeout = strtol(value, &end, 10);
+      if (end == value || *end != '\0' || timeout < 1 || timeout > 31536000) {
+        logger(LOG_ERROR, "Invalid auth-session-timeout value: %s (must be 1-%d seconds)", value, 31536000);
+      } else {
+        config.auth_session_timeout = (int)timeout;
+      }
+    }
+    return;
+  }
+
+  if (strcasecmp("auth-skip-private", param) == 0) {
+    if (set_if_not_cmd_override(cmd_auth_skip_private_set, "auth-skip-private"))
+      config.auth_skip_private = parse_bool(value);
+    return;
+  }
+
   if (strcasecmp("ffmpeg-path", param) == 0) {
     if (set_if_not_cmd_override(cmd_ffmpeg_path_set, "ffmpeg-path")) {
       safe_free_string(&config.ffmpeg_path);
@@ -1054,6 +1158,7 @@ int config_snapshot(config_t *snapshot) {
   *snapshot = config;
   snapshot->hostname = NULL;
   snapshot->r2h_token = NULL;
+  snapshot->auth_users_file = NULL;
   snapshot->ffmpeg_path = NULL;
   snapshot->ffmpeg_args = NULL;
   snapshot->status_page_path = NULL;
@@ -1079,6 +1184,7 @@ int config_snapshot(config_t *snapshot) {
 
   SNAPSHOT_STRING(hostname, cmd_hostname_set);
   SNAPSHOT_STRING(r2h_token, cmd_r2h_token_set);
+  SNAPSHOT_STRING(auth_users_file, cmd_auth_users_set);
   SNAPSHOT_STRING(ffmpeg_path, cmd_ffmpeg_path_set);
   SNAPSHOT_STRING(ffmpeg_args, cmd_ffmpeg_args_set);
   SNAPSHOT_STRING(status_page_path, cmd_status_page_path_set);
@@ -1142,6 +1248,14 @@ void config_init(void) {
     config.udp_rcvbuf_size = 512 * 1024; /* 512KB default */
   if (!cmd_xff_set)
     config.xff = 0;
+  if (!cmd_auth_mode_set)
+    config.auth_mode = AUTH_MODE_NONE;
+  if (!cmd_auth_protect_set)
+    config.auth_protect = AUTH_SCOPE_ALL;
+  if (!cmd_auth_session_timeout_set)
+    config.auth_session_timeout = 86400;
+  if (!cmd_auth_skip_private_set)
+    config.auth_skip_private = 0;
   if (!cmd_video_snapshot_set)
     config.video_snapshot = 0;
   if (!cmd_mcast_rejoin_interval_set)
@@ -1231,6 +1345,9 @@ int config_reload(int *out_bind_changed) {
   if (old_bind_addresses)
     free_bindaddr(old_bind_addresses);
 
+  /* Apply auth configuration (users file may have changed). */
+  auth_reload_config();
+
   logger(LOG_INFO, "Configuration reloaded successfully from %s", config_file_path);
 
   return 0;
@@ -1291,6 +1408,16 @@ void usage(FILE *f, char *progname) {
           "(default: off)\n"
           "\t-T --r2h-token <token>   Authentication token for HTTP requests "
           "(default none)\n"
+          "\t   --auth-mode <none|basic|session>  Built-in username/password "
+          "authentication mode (default none)\n"
+          "\t   --auth-users <file>  Users file for built-in authentication "
+          "(username:crypt(3) hash per line)\n"
+          "\t   --auth-protect <list>  Comma-separated protected resources: "
+          "all,none,player,status,playlist,epg,static,stream (default all)\n"
+          "\t   --auth-session-timeout <seconds>  Web session lifetime "
+          "(default 86400)\n"
+          "\t   --auth-skip-private  Let private/LAN client IPs skip "
+          "username/password authentication\n"
           "\t-i --upstream-interface <interface>  Default interface for all "
           "upstream traffic (lowest priority)\n"
           "\t-f --upstream-interface-fcc <interface>  Interface for FCC unicast "
@@ -1412,6 +1539,11 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"access-log", required_argument, 0, OPT_ACCESS_LOG},
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
+                                    {"auth-mode", required_argument, 0, OPT_AUTH_MODE},
+                                    {"auth-users", required_argument, 0, OPT_AUTH_USERS},
+                                    {"auth-protect", required_argument, 0, OPT_AUTH_PROTECT},
+                                    {"auth-session-timeout", required_argument, 0, OPT_AUTH_SESSION_TIMEOUT},
+                                    {"auth-skip-private", no_argument, 0, OPT_AUTH_SKIP_PRIVATE},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";
@@ -1647,6 +1779,52 @@ void parse_cmd_line(int argc, char *argv[]) {
         config.pid_file = strdup(optarg);
       }
       cmd_pid_file_set = 1;
+      break;
+    case OPT_AUTH_MODE:
+      if (optarg[0] == '\0' || strcasecmp("none", optarg) == 0) {
+        config.auth_mode = AUTH_MODE_NONE;
+      } else if (strcasecmp("basic", optarg) == 0) {
+        config.auth_mode = AUTH_MODE_BASIC;
+      } else if (strcasecmp("session", optarg) == 0) {
+        config.auth_mode = AUTH_MODE_SESSION;
+      } else {
+        logger(LOG_ERROR, "Invalid --auth-mode value: %s (expected none, basic or session)", optarg);
+        config.auth_mode = AUTH_MODE_BASIC;
+      }
+      cmd_auth_mode_set = 1;
+      break;
+    case OPT_AUTH_USERS:
+      safe_free_string(&config.auth_users_file);
+      if (optarg[0] != '\0') {
+        config.auth_users_file = strdup(optarg);
+      }
+      cmd_auth_users_set = 1;
+      break;
+    case OPT_AUTH_PROTECT: {
+      int mask = parse_auth_protect(optarg);
+      if (mask < 0) {
+        logger(LOG_ERROR, "Invalid --auth-protect value: %s (keeping all resources protected)", optarg);
+        config.auth_protect = AUTH_SCOPE_ALL;
+      } else {
+        config.auth_protect = (unsigned int)mask;
+      }
+      cmd_auth_protect_set = 1;
+      break;
+    }
+    case OPT_AUTH_SESSION_TIMEOUT: {
+      char *end = NULL;
+      long timeout = strtol(optarg, &end, 10);
+      if (end == optarg || *end != '\0' || timeout < 1 || timeout > 31536000) {
+        logger(LOG_ERROR, "Invalid --auth-session-timeout value: %s (must be 1-%d seconds)", optarg, 31536000);
+      } else {
+        config.auth_session_timeout = (int)timeout;
+        cmd_auth_session_timeout_set = 1;
+      }
+      break;
+    }
+    case OPT_AUTH_SKIP_PRIVATE:
+      config.auth_skip_private = 1;
+      cmd_auth_skip_private_set = 1;
       break;
     default:
       logger(LOG_FATAL, "Unknown option! %d ", opt);

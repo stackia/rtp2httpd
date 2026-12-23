@@ -1,4 +1,5 @@
 #include "connection.h"
+#include "auth.h"
 #include "access_log.h"
 #include "embedded_web.h"
 #include "epg.h"
@@ -968,27 +969,66 @@ int connection_route_and_start(connection_t *c) {
   if (path_len > 0 && service_path[path_len - 1] == '/')
     path_len--;
 
-  /* Handle static assets first (bypass r2h-token validation for /assets/) */
+  /* Built-in session login/logout endpoints (always reachable in session mode) */
+  if (config.auth_mode == AUTH_MODE_SESSION &&
+      ((path_len == 5 && strncmp(service_path, "login", path_len) == 0) ||
+       (path_len == 6 && strncmp(service_path, "logout", path_len) == 0))) {
+    if (path_len == 5)
+      return auth_handle_login(c, query_start ? query_start + 1 : "");
+    return auth_handle_logout(c);
+  }
+
+  /* Static assets bypass r2h-token validation for /assets/ */
   const char *assets_prefix = "assets/";
   size_t assets_prefix_len = strlen(assets_prefix);
-  if (path_len >= assets_prefix_len && strncmp(service_path, assets_prefix, assets_prefix_len) == 0) {
+  int is_asset = (path_len >= assets_prefix_len && strncmp(service_path, assets_prefix, assets_prefix_len) == 0);
+
+  int token_configured = (config.r2h_token != NULL && config.r2h_token[0] != '\0');
+  int asset_requires_auth =
+      is_asset && config.auth_mode != AUTH_MODE_NONE && (config.auth_protect & AUTH_SCOPE_STATIC) != 0;
+  int token_applies = token_configured && (!is_asset || asset_requires_auth);
+  int token_ok = 0;
+  if (token_applies) {
+    const char *raw_query_start = strchr(c->http_req->url, '?');
+    token_source_t source = validate_r2h_token(c, query_start, raw_query_start);
+    if (source != TOKEN_SOURCE_NONE) {
+      token_ok = 1;
+      /* Set cookie only when token was provided via URL query (first visit) */
+      c->should_set_r2h_cookie = (source == TOKEN_SOURCE_QUERY);
+    } else if (config.auth_mode == AUTH_MODE_NONE) {
+      http_send_401(c);
+      return 0;
+    }
+  }
+
+  /*
+   * Built-in authentication gate. A valid r2h-token always wins, preserving
+   * the existing global token behaviour. Without one, protected categories
+   * require a session cookie or HTTP Basic credentials. When r2h-token is
+   * configured, those credentials may also be used in place of the token.
+   */
+  if (config.auth_mode != AUTH_MODE_NONE && !token_ok) {
+    unsigned int scope = auth_scope_for_path(service_path, path_len);
+    int protected = (config.auth_protect & scope) != 0;
+    int token_required_here = token_applies;
+    if (protected || token_required_here) {
+      int auth_result = auth_request_gate(c, url_buf, service_path, path_len);
+      if (auth_result == 0)
+        return 0;
+      /* auth-skip-private bypasses password auth, but never an explicitly configured r2h-token. */
+      if (auth_result == 2 && token_required_here) {
+        http_send_401(c);
+        return 0;
+      }
+    }
+  }
+
+  if (is_asset) {
     /* Reconstruct full path with leading slash */
     char asset_path[HTTP_URL_BUFFER_SIZE];
     snprintf(asset_path, sizeof(asset_path), "/%.*s", (int)path_len, service_path);
     handle_embedded_file(c, asset_path);
     return 0;
-  }
-
-  /* Check r2h-token if configured (supports URL query, Cookie, User-Agent) */
-  if (config.r2h_token != NULL && config.r2h_token[0] != '\0') {
-    const char *raw_query_start = strchr(c->http_req->url, '?');
-    token_source_t source = validate_r2h_token(c, query_start, raw_query_start);
-    if (source == TOKEN_SOURCE_NONE) {
-      http_send_401(c);
-      return 0;
-    }
-    /* Set cookie only when token was provided via URL query (first visit) */
-    c->should_set_r2h_cookie = (source == TOKEN_SOURCE_QUERY);
   }
 
   const char *status_manifest_route = "status.webmanifest";

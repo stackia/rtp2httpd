@@ -66,6 +66,8 @@ set(COMMON_SOURCES
   src/m3u.c
   src/epg.c
   src/embedded_web.c
+  src/auth.c
+  src/sha256.c
   src/utils.c
   src/vendor/hashmap/hashmap.c
   src/vendor/md5/md5.c
@@ -164,6 +166,12 @@ endif()
 find_package(Threads REQUIRED)
 # Math functions require libm on some Unix platforms; macOS maps it to libSystem.
 target_link_libraries(rtp2httpd PRIVATE Threads::Threads m)
+
+# crypt(3) lives in libc on modern glibc/macOS and in libcrypt on older Linux/FreeBSD.
+find_library(CRYPT_LIBRARY crypt)
+if(CRYPT_LIBRARY)
+  target_link_libraries(rtp2httpd PRIVATE ${CRYPT_LIBRARY})
+endif()
 
 if(PLATFORM_LINUX)
   # rt library for clock_gettime (not needed on macOS)

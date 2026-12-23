@@ -429,3 +429,71 @@ msgid ""
 "rtp2httpd converts RTP/UDP/RTSP media into http stream. Here you can "
 "configure the settings."
 msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Authentication"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Built-in username/password protection for web pages, playlists, EPG and streams. Disabled keeps the default open access. HTTP Basic shows the browser login dialog and can be used by players. Web Login provides a built-in login page with a signed session cookie and also accepts Basic credentials for players."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Authentication Mode"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Disabled"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "HTTP Basic"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Web Login (Session Cookie)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Users File"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Path to the accounts file containing one username:crypt(3) password hash per line. Generate hashes with openssl passwd -6 or mkpasswd -m sha512. The editor below manages the default /etc/rtp2httpd.users file."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Users File Content"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Edit /etc/rtp2httpd.users. Each non-comment line is username:password-hash using crypt(3) format such as $6$ (SHA-512). Plaintext passwords are not accepted. Generate hashes with openssl passwd -6 or busybox mkpasswd -m sha512. Maximum 32 accounts."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Protected Resources"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Resources that require authentication. Add one category per entry: player, status, playlist, epg, static, stream, or all. Leave empty to protect all resources. Add none to protect nothing."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Use one of: all, none, player, status, playlist, epg, static, stream."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Session Lifetime (seconds)"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Validity period of the Web Login session cookie in seconds (default: 86400 = 24 hours)."
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Skip Authentication for LAN IPs"
+msgstr ""
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Let private/LAN client IPs skip username/password verification while public clients still have to authenticate. Covers RFC1918, loopback, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. When X-Forwarded-For is trusted (xff enabled), the forwarded client address is evaluated; Unix socket clients are not skipped. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
+msgstr ""

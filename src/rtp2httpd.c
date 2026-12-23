@@ -1,4 +1,5 @@
 #include "rtp2httpd.h"
+#include "auth.h"
 #include "configuration.h"
 #include "status.h"
 #include "supervisor.h"
@@ -10,6 +11,9 @@ int worker_id = SUPERVISOR_WORKER_ID; /* Worker ID for this process (0-based) */
 
 int main(int argc, char *argv[]) {
   parse_cmd_line(argc, argv);
+
+  /* Generate the session signing key before workers fork, and load users. */
+  auth_init();
 
   /* Fatal: workers dereference status_shared without NULL checks; continuing
    * would just SIGSEGV-loop the supervisor. */

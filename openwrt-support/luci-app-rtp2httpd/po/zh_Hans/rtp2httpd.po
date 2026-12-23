@@ -473,3 +473,71 @@ msgid ""
 "rtp2httpd converts RTP/UDP/RTSP media into http stream. Here you can "
 "configure the settings."
 msgstr "rtp2httpd 用于将 RTP/UDP/RTSP 媒体流转换为 HTTP 流。在这里进行配置。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Authentication"
+msgstr "身份认证"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Built-in username/password protection for web pages, playlists, EPG and streams. Disabled keeps the default open access. HTTP Basic shows the browser login dialog and can be used by players. Web Login provides a built-in login page with a signed session cookie and also accepts Basic credentials for players."
+msgstr "为网页、播放列表、EPG 和流媒体提供内置用户名密码保护。选择“禁用”保持默认开放访问；HTTP Basic 使用浏览器原生登录框，第三方播放器也可使用 Basic 凭据；网页登录提供内置登录页面和签名 Session Cookie，同时也接受 Basic 凭据供播放器使用。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Authentication Mode"
+msgstr "认证模式"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Disabled"
+msgstr "已禁用"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "HTTP Basic"
+msgstr "HTTP Basic 认证"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Web Login (Session Cookie)"
+msgstr "网页登录（Session Cookie）"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Users File"
+msgstr "账号文件"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Path to the accounts file containing one username:crypt(3) password hash per line. Generate hashes with openssl passwd -6 or mkpasswd -m sha512. The editor below manages the default /etc/rtp2httpd.users file."
+msgstr "账号文件路径，每行一个“用户名:crypt(3) 密码哈希”。可使用 openssl passwd -6 或 mkpasswd -m sha512 生成哈希。下方编辑器管理默认的 /etc/rtp2httpd.users 文件。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Users File Content"
+msgstr "账号文件内容"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Edit /etc/rtp2httpd.users. Each non-comment line is username:password-hash using crypt(3) format such as $6$ (SHA-512). Plaintext passwords are not accepted. Generate hashes with openssl passwd -6 or busybox mkpasswd -m sha512. Maximum 32 accounts."
+msgstr "编辑 /etc/rtp2httpd.users。每个非注释行格式为“用户名:密码哈希”，使用 crypt(3) 格式（如 $6$ SHA-512），不接受明文密码。可使用 openssl passwd -6 或 busybox mkpasswd -m sha512 生成哈希，最多支持 32 个账号。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Protected Resources"
+msgstr "受保护资源"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Resources that require authentication. Add one category per entry: player, status, playlist, epg, static, stream, or all. Leave empty to protect all resources. Add none to protect nothing."
+msgstr "需要认证的资源类别。每项填写一个类别：player、status、playlist、epg、static、stream 或 all。留空表示保护全部资源；填写 none 表示不保护任何资源。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Use one of: all, none, player, status, playlist, epg, static, stream."
+msgstr "请使用以下类别之一：all、none、player、status、playlist、epg、static、stream。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Session Lifetime (seconds)"
+msgstr "会话有效期（秒）"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Validity period of the Web Login session cookie in seconds (default: 86400 = 24 hours)."
+msgstr "网页登录 Session Cookie 的有效期（秒，默认 86400，即 24 小时）。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Skip Authentication for LAN IPs"
+msgstr "内网 IP 跳过认证"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js
+msgid "Let private/LAN client IPs skip username/password verification while public clients still have to authenticate. Covers RFC1918, loopback, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. When X-Forwarded-For is trusted (xff enabled), the forwarded client address is evaluated; Unix socket clients are not skipped. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
+msgstr "允许私有/内网 IP 客户端跳过用户名密码验证，公网客户端仍需认证。覆盖 RFC1918、回环、链路本地、IPv6 ULA 和 CGNAT（100.64.0.0/10）地址。启用 xff 时按受信任的 X-Forwarded-For 客户端地址判断；Unix socket 客户端不会被跳过。同时配置 r2h-token 时，内网客户端仍需提供有效 Token 或有效的认证凭据，仅跳过用户名密码验证。"

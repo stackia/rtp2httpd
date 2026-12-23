@@ -32,7 +32,8 @@ typedef enum {
   STATUS_401 = 6,
   STATUS_304 = 7,
   STATUS_204 = 8,
-  STATUS_429 = 9
+  STATUS_429 = 9,
+  STATUS_302 = 10
 } http_status_t;
 
 /* HTTP request parsing state */
@@ -51,6 +52,7 @@ typedef struct {
   char x_forwarded_proto[16];
   int x_request_snapshot;
   char cookie[HTTP_COOKIE_BUFFER_SIZE];     /* Cookie header value for r2h-token extraction */
+  char authorization[512];                  /* Authorization header for HTTP Basic auth */
   char access_control_request_method[64];   /* CORS preflight method */
   char access_control_request_headers[512]; /* CORS preflight headers */
   http_parse_state_t parse_state;

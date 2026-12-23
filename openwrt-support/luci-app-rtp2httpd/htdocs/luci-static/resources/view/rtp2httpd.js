@@ -347,6 +347,7 @@ return view.extend({
     s.tab("network", _("Network & Performance"));
     s.tab("player", _("Player & M3U"));
     s.tab("advanced", _("Monitoring & Advanced"));
+    s.tab("auth", _("Authentication"));
 
     // ===== TAB 1: Basic Settings =====
     o = s.taboption("basic", form.Flag, "disabled", _("Enabled"));
@@ -935,6 +936,126 @@ return view.extend({
     );
     o.placeholder = "-hwaccel none";
     o.depends({ use_config_file: "0", video_snapshot: "1" });
+
+    // ===== TAB 5: Authentication =====
+    o = s.taboption(
+      "auth",
+      form.ListValue,
+      "auth_mode",
+      _("Authentication Mode"),
+      _(
+        "Built-in username/password protection for web pages, playlists, EPG and streams. Disabled keeps the default open access. HTTP Basic shows the browser login dialog and can be used by players. Web Login provides a built-in login page with a signed session cookie and also accepts Basic credentials for players."
+      )
+    );
+    o.value("none", _("Disabled"));
+    o.value("basic", _("HTTP Basic"));
+    o.value("session", _("Web Login (Session Cookie)"));
+    o.default = "none";
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "auth",
+      form.Value,
+      "auth_users",
+      _("Users File"),
+      _(
+        "Path to the accounts file containing one username:crypt(3) password hash per line. Generate hashes with openssl passwd -6 or mkpasswd -m sha512. The editor below manages the default /etc/rtp2httpd.users file."
+      )
+    );
+    o.placeholder = "/etc/rtp2httpd.users";
+    o.depends({ use_config_file: "0", auth_mode: ["basic", "session"] });
+
+    o = s.taboption(
+      "auth",
+      form.TextValue,
+      "auth_users_content",
+      _("Users File Content"),
+      _(
+        "Edit /etc/rtp2httpd.users. Each non-comment line is username:password-hash using crypt(3) format such as $6$ (SHA-512). Plaintext passwords are not accepted. Generate hashes with openssl passwd -6 or busybox mkpasswd -m sha512. Maximum 32 accounts."
+      )
+    );
+    o.rows = 8;
+    o.cols = 80;
+    o.monospace = true;
+    o.depends({ use_config_file: "0", auth_mode: ["basic", "session"] });
+    o.load = function () {
+      return fs
+        .read("/etc/rtp2httpd.users")
+        .then(function (content) {
+          return content || "";
+        })
+        .catch(function () {
+          return "";
+        });
+    };
+    o.write = function (section_id, value) {
+      return fs
+        .write("/etc/rtp2httpd.users", value || "")
+        .then(function () {
+          return uci.set(
+            "rtp2httpd",
+            section_id,
+            "config_update_time",
+            Date.now().toString()
+          );
+        });
+    };
+
+    o = s.taboption(
+      "auth",
+      form.DynamicList,
+      "auth_protect",
+      _("Protected Resources"),
+      _(
+        "Resources that require authentication. Add one category per entry: player, status, playlist, epg, static, stream, or all. Leave empty to protect all resources. Add none to protect nothing."
+      )
+    );
+    o.placeholder = "all";
+    o.depends({ use_config_file: "0", auth_mode: ["basic", "session"] });
+    o.validate = function (section_id, value) {
+      var item = String(value || "").trim().toLowerCase();
+      var allowed = [
+        "all",
+        "none",
+        "player",
+        "status",
+        "playlist",
+        "epg",
+        "static",
+        "stream",
+      ];
+      if (!item || allowed.indexOf(item) >= 0) {
+        return true;
+      }
+      return _(
+        "Use one of: all, none, player, status, playlist, epg, static, stream."
+      );
+    };
+
+    o = s.taboption(
+      "auth",
+      form.Value,
+      "auth_session_timeout",
+      _("Session Lifetime (seconds)"),
+      _(
+        "Validity period of the Web Login session cookie in seconds (default: 86400 = 24 hours)."
+      )
+    );
+    o.datatype = "range(1,31536000)";
+    o.placeholder = "86400";
+    o.depends({ use_config_file: "0", auth_mode: "session" });
+
+    o = s.taboption(
+      "auth",
+      form.Flag,
+      "auth_skip_private",
+      _("Skip Authentication for LAN IPs"),
+      _(
+        "Let private/LAN client IPs skip username/password verification while public clients still have to authenticate. Covers RFC1918, loopback, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. When X-Forwarded-For is trusted (xff enabled), the forwarded client address is evaluated; Unix socket clients are not skipped. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
+      )
+    );
+    o.default = "0";
+    o.depends({ use_config_file: "0", auth_mode: ["basic", "session"] });
 
     return m.render();
   },

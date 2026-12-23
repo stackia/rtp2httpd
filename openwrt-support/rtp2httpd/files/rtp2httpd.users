@@ -1,0 +1,7 @@
+# Built-in rtp2httpd authentication accounts
+# One account per line: username:crypt(3) password hash
+# Generate a hash with: openssl passwd -6 'your-password'
+# or on busybox: mkpasswd -m sha512 'your-password'
+#
+# Example:
+# admin:$6$rounds=5000$replace-with-a-salt$replace-with-the-generated-hash

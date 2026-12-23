@@ -76,6 +76,11 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 - `-H, --hostname <主机名>` - 检查 HTTP Host 头的主机名
 - `-X, --xff` - 启用 X-Forwarded-For 解析
 - `-T, --r2h-token <令牌>` - HTTP 请求认证令牌 (所有请求必须携带 r2h-token 查询参数)
+- `--auth-mode <none|basic|session>` - 内置用户名密码认证模式 (默认: none)
+- `--auth-users <文件>` - 认证账号文件路径 (每行 `用户名:crypt(3)密码哈希`)
+- `--auth-protect <列表>` - 需要认证的资源类别，逗号分隔 (默认: all)
+- `--auth-session-timeout <秒>` - 网页登录 Session 有效期 (默认: 86400)
+- `--auth-skip-private` - 允许内网/私有 IP 客户端跳过用户名密码认证
 - `-O, --cors-allow-origin <值>` - 设置 CORS Access-Control-Allow-Origin 头 (默认: 禁用)
   - 设为 `*` 允许所有来源，或指定具体域名（如 `https://example.com`）
 - `-s, --status-page-path <路径>` - 状态页面与 API 根路径 (默认: /status)
@@ -153,6 +158,20 @@ xff = no
 # http://server:5140/rtp/239.253.64.120:5140?fcc=10.255.14.152:15970&r2h-token=your-secret-token
 # http://server:5140/player?r2h-token=your-secret-token
 r2h-token = your-secret-token-here
+
+# 内置用户名密码认证（默认: none，不启用）
+# none: 关闭；basic: HTTP Basic Auth；session: 网页登录 + Session Cookie（同时兼容 Basic Auth）
+auth-mode = none
+# 账号文件，每行一个 "用户名:密码哈希"。哈希必须是 crypt(3) 格式（推荐 $6$ SHA-512）
+# 可用 openssl passwd -6 或 busybox mkpasswd -m sha512 生成
+# auth-users = /etc/rtp2httpd.users
+# 需要认证的资源类别，逗号分隔: all / none / player,status,playlist,epg,static,stream
+# 默认: all（启用认证后保护全部资源）
+# auth-protect = all
+# 网页登录 Session 有效期（秒，默认: 86400）
+# auth-session-timeout = 86400
+# 内网/私有 IP 客户端跳过用户名密码认证（默认: no）
+# auth-skip-private = no
 
 # 状态页应用内路径（默认: /status；配置 app-path-prefix 时会挂载在该前缀下）
 status-page-path = /status
@@ -281,6 +300,96 @@ rtp://239.253.64.121:5140
 ```
 
 访问日志的启用方式、格式占位符和 logrotate 配置见 [访问日志](../guide/access-log.md)。
+
+## 内置用户名密码认证
+
+除全局 `r2h-token` 外，rtp2httpd 还可以直接提供用户名密码认证，适合把 Status、Player 等页面暴露在公网又不想额外部署 Nginx Basic Auth 的场景。默认不启用，升级后行为不变。
+
+OpenWrt 用户可以直接在 LuCI 的 **rtp2httpd → Authentication（身份认证）** 标签页配置认证模式、账号文件/文件内容、受保护资源、Session 有效期和内网 IP 跳过认证，保存并应用后由 init 脚本转换为命令行参数下发给守护进程；在“使用配置文件”模式下则直接编辑 `/etc/rtp2httpd.conf`。
+
+### 账号文件
+
+`auth-users` 指向一个纯文本文件，每行一个账号，格式为 `用户名:密码哈希`，以 `#` 开头的行和空行会被忽略：
+
+```text
+# 用户名:哈希
+admin:$6$rounds=5000$xxxxxxxx$........................................
+guest:$6$yyyyyyyy$........................................
+```
+
+- 密码只保存哈希，不保存明文；只接受 `crypt(3)` 格式的哈希（以 `$` 开头，如 `$6$` SHA-512、`$5$` SHA-256、`$y$` yescrypt，取决于系统的 `crypt(3)` 支持情况）。
+- 生成哈希示例（任选其一）：
+
+  ```bash
+  openssl passwd -6 '你的密码'          # Linux / macOS
+  mkpasswd -m sha512 '你的密码'         # OpenWrt busybox
+  ```
+
+- 修改账号文件后发送 `SIGHUP` 即可重新加载；删除或修改某个账号的密码哈希会让该账号已签发的 Session 立即失效。
+- 最多支持 32 个账号；用户名为 1-31 位字母、数字或 `_ - . @`。
+
+### 认证模式
+
+- `auth-mode = none`：默认，不启用内置认证。
+- `auth-mode = basic`：HTTP Basic Authentication，浏览器会弹出原生登录框，第三方播放器（FFmpeg、Kodi、PotPlayer 等）也可直接携带 `Authorization: Basic ...`。每次请求都会校验密码哈希。
+- `auth-mode = session`：网页登录。未登录的浏览器访问受保护的页面会 `302` 跳转到 `<app-path-prefix>/login`，登录页由 rtp2httpd 内置提供，无需额外静态资源；登录成功后写入 HttpOnly、SameSite=Lax 的 `r2h_session` Cookie，支持 `GET/POST <app-path-prefix>/logout` 退出。Session 使用进程启动时随机生成的密钥做 HMAC-SHA256 签名，服务重启后需要重新登录。`session` 模式同样接受 `Authorization: Basic ...`，方便第三方播放器使用。
+
+### 保护范围
+
+`auth-protect` 用逗号分隔的资源类别控制哪些请求需要认证，默认 `all`：
+
+| 类别 | 覆盖的路径 |
+| --- | --- |
+| `player` | 内置 Player 页面、`player.webmanifest` |
+| `status` | 内置 Status 页面、`status.webmanifest`、`<status>/sse`、`<status>/api/*` |
+| `playlist` | `playlist.m3u` |
+| `epg` | `epg.xml`、`epg.xml.gz` |
+| `static` | `/assets/*` 静态资源（含图标、JS、CSS、wasm） |
+| `stream` | 其余所有路径：`/rtp/...`、`/rtsp/...`、`/http/...`、UDPxy 以及快照等播放接口 |
+
+例如只保护管理页面、允许公开访问播放列表与直播流：
+
+```ini
+[global]
+auth-mode = session
+auth-users = /etc/rtp2httpd.users
+auth-protect = player,status
+```
+
+### 与 r2h-token 共存
+
+- 未配置 `r2h-token` 时，只有 `auth-protect` 选中的资源需要认证。
+- 同时配置了 `r2h-token` 时，原有全局 Token 校验保持不变：携带正确 Token（URL 查询参数、Cookie 或 User-Agent）的请求直接放行；未携带 Token 时也可以用内置认证的用户名密码（Basic 或 Session）代替。这样旧客户端继续用 Token，浏览器和第三方播放器可以用账号密码。
+- `/assets/*` 仍和以前一样不强制 `r2h-token`；如果配置了 `static` 保护，则静态资源需要内置认证。
+- 登录、退出接口本身不要求认证。启用内置认证后，rtp2httpd 转发给上游 HTTP 代理的请求会去掉 `Authorization` 和 `r2h_session` Cookie，避免凭据泄漏给上游。
+
+### 防暴力破解
+
+同一客户端 IP 在 5 分钟内连续认证失败 5 次后会被锁定 5 分钟，锁定期间返回 `429 Too Many Requests`（带 `Retry-After`），Basic 与网页登录共用计数。注意计数表保存在各 worker 进程内：默认单 worker 生效；`workers > 1` 时每个 worker 独立计数，建议配合反向代理限速使用。
+
+### 内网 IP 跳过认证
+
+设置 `auth-skip-private = yes`（或命令行 `--auth-skip-private`）后，来自私有/内网地址的客户端访问受保护资源时无需登录或提供 Basic 凭据，直接放行；公网客户端仍按所选模式认证并受限流保护。该选项默认关闭（`no`），启用认证后不会自动放行内网。
+
+判定为内网/私有的地址范围：
+
+- IPv4：`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`127.0.0.0/8`、`169.254.0.0/16`，以及 `100.64.0.0/10`（CGNAT / Tailscale 等常用共享地址段）
+- IPv6：`::1`、`fe80::/10` 链路本地、`fc00::/7` 唯一本地地址（含 `fd00::/8`），以及 IPv4 映射的上述私有地址
+- 其他地址（包括公网、组播和未知协议族）不会跳过认证
+
+注意事项：
+
+- 默认使用 TCP 连接的对端地址判断。若部署在反向代理之后，建议同时启用 `xff = yes`；启用后（或 `hostname` 带协议前缀时）按 `X-Forwarded-For` 中的客户端地址判断，此时公网用户经本机代理不会被误判为内网。
+- `X-Forwarded-For` 可被客户端伪造，只有在受信任的反向代理环境下才应启用 `xff`；`xff` 关闭时忽略该请求头。
+- 通过 Unix domain socket 访问的请求不视为内网 IP，仍需要认证（本地反向代理经 Unix socket 转发时不会导致公网绕过）。
+- 内网放行只跳过内置用户名密码认证，不会跳过已显式配置的 `r2h-token`：两者同时启用时，内网请求仍需携带有效 Token（或有效的 Session/Basic 凭据），只是免去密码登录。
+
+### 兼容性说明
+
+- 未启用时（默认）不读取账号文件、不校验 Cookie，不产生任何开销和影响。
+- Session Cookie 在检测到 `X-Forwarded-Proto: https` 时会自动附加 `Secure` 属性；纯 HTTP 直连部署建议前置 HTTPS 反向代理。
+- 登出通过清除浏览器 Cookie 实现；已签发的无状态 Cookie 在有效期结束前仍可被重放，修改密码哈希或重启服务可立即吊销所有旧 Session。
+- `session` 模式下 `login` 和 `logout` 是保留路径（实际访问地址带 `app-path-prefix`），请勿将 Status/Player 页面路径或自定义服务名设为相同值。
 
 ## 运行时配置管理
 

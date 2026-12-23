@@ -26,6 +26,22 @@ typedef enum loglevel {
 
 typedef enum { BIND_ADDR_TCP = 0, BIND_ADDR_UNIX } bindaddr_type_t;
 
+/* Built-in HTTP authentication (see auth.h) */
+typedef enum {
+  AUTH_MODE_NONE = 0,
+  AUTH_MODE_BASIC,
+  AUTH_MODE_SESSION
+} auth_mode_t;
+
+#define AUTH_SCOPE_PLAYER (1u << 0)
+#define AUTH_SCOPE_STATUS (1u << 1)
+#define AUTH_SCOPE_PLAYLIST (1u << 2)
+#define AUTH_SCOPE_EPG (1u << 3)
+#define AUTH_SCOPE_STATIC (1u << 4)
+#define AUTH_SCOPE_STREAM (1u << 5)
+#define AUTH_SCOPE_ALL                                                                                                 \
+  (AUTH_SCOPE_PLAYER | AUTH_SCOPE_STATUS | AUTH_SCOPE_PLAYLIST | AUTH_SCOPE_EPG | AUTH_SCOPE_STATIC | AUTH_SCOPE_STREAM)
+
 /*
  * Linked list of addresses to bind
  */
@@ -54,6 +70,13 @@ typedef struct {
   char *hostname;  /* Server hostname for URL generation (NULL=auto) */
   int xff;         /* Enable X-Forwarded-For header recognize (0=no, 1=yes) */
   char *r2h_token; /* Authentication token for HTTP requests (NULL=disabled) */
+
+  /* Built-in HTTP authentication settings */
+  int auth_mode;            /* auth_mode_t: none (default), basic, session */
+  unsigned int auth_protect; /* AUTH_SCOPE_* bitmask of protected resources */
+  char *auth_users_file;    /* Users file (username:password-hash per line, NULL=disabled) */
+  int auth_session_timeout; /* Session lifetime in seconds */
+  int auth_skip_private;    /* 1=private/LAN client IPs skip username/password auth */
 
   /* Worker and performance settings */
   int workers;              /* Number of worker threads (SO_REUSEPORT sharded), default 1 */

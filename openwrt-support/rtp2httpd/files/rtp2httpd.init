@@ -38,6 +38,26 @@ append_listen_args() {
   return 0
 }
 
+_rtp2httpd_auth_protect=""
+
+append_auth_protect_item() {
+  if [ -n "$_rtp2httpd_auth_protect" ]; then
+    _rtp2httpd_auth_protect="$_rtp2httpd_auth_protect,$1"
+  else
+    _rtp2httpd_auth_protect="$1"
+  fi
+}
+
+append_auth_protect_args() {
+  local cfg="$1"
+
+  _rtp2httpd_auth_protect=""
+  config_list_foreach "$cfg" auth_protect append_auth_protect_item
+  [ -n "$_rtp2httpd_auth_protect" ] || config_get _rtp2httpd_auth_protect "$cfg" auth_protect
+  [ -n "$_rtp2httpd_auth_protect" ] && procd_append_param command "--auth-protect" "$_rtp2httpd_auth_protect"
+  return 0
+}
+
 start_instance() {
   local cfg="$1"
   local aux
@@ -82,6 +102,12 @@ start_instance() {
         append_arg "$cfg" status_page_path "--status-page-path"
         append_arg "$cfg" player_page_path "--player-page-path"
         append_arg "$cfg" r2h_token "--r2h-token"
+        append_arg "$cfg" auth_mode "--auth-mode"
+        append_arg "$cfg" auth_users "--auth-users" "/etc/rtp2httpd.users"
+        append_auth_protect_args "$cfg"
+        append_arg "$cfg" auth_session_timeout "--auth-session-timeout" "86400"
+        config_get_bool aux "$cfg" 'auth_skip_private' '0'
+        [ "$aux" = 1 ] && procd_append_param command "--auth-skip-private"
         append_arg "$cfg" access_log "--access-log"
         append_arg "$cfg" log_format "--log-format"
         append_arg "$cfg" external_m3u "--external-m3u"
