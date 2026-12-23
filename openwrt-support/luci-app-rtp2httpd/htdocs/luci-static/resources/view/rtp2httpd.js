@@ -1013,7 +1013,6 @@ return view.extend({
     o.placeholder = "all";
     o.depends({ use_config_file: "0", auth_mode: ["basic", "session"] });
     o.validate = function (section_id, value) {
-      var item = String(value || "").trim().toLowerCase();
       var allowed = [
         "all",
         "none",
@@ -1024,12 +1023,16 @@ return view.extend({
         "static",
         "stream",
       ];
-      if (!item || allowed.indexOf(item) >= 0) {
-        return true;
+      var values = Array.isArray(value) ? value : [value];
+      for (var i = 0; i < values.length; i++) {
+        var item = String(values[i] || "").trim().toLowerCase();
+        if (item && allowed.indexOf(item) < 0) {
+          return _(
+            "Use one of: all, none, player, status, playlist, epg, static, stream."
+          );
+        }
       }
-      return _(
-        "Use one of: all, none, player, status, playlist, epg, static, stream."
-      );
+      return true;
     };
 
     o = s.taboption(
@@ -1051,7 +1054,7 @@ return view.extend({
       "auth_skip_private",
       _("Skip Authentication for LAN IPs"),
       _(
-        "Let private/LAN client IPs skip username/password verification while public clients still have to authenticate. Covers RFC1918, loopback, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. When X-Forwarded-For is trusted (xff enabled), the forwarded client address is evaluated; Unix socket clients are not skipped. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
+        "Let clients connecting directly from private/LAN TCP addresses skip username/password verification while public clients still have to authenticate. Covers RFC1918/LAN, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. Loopback (127.0.0.0/8, ::1), Unix sockets and any request carrying X-Forwarded-For are never skipped. Do not enable behind reverse proxies, NAT hairpin/SNAT or container port mappings unless clients connect directly. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
       )
     );
     o.default = "0";

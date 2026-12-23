@@ -48,6 +48,7 @@ typedef struct {
   char accept[256];
   char if_none_match[256];
   char x_forwarded_for[64];
+  char x_forwarded_for_last[64]; /* Right-most X-Forwarded-For entry (proxy-appended) */
   char x_forwarded_host[256];
   char x_forwarded_proto[16];
   int x_request_snapshot;

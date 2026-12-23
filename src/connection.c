@@ -1012,7 +1012,7 @@ int connection_route_and_start(connection_t *c) {
     int protected = (config.auth_protect & scope) != 0;
     int token_required_here = token_applies;
     if (protected || token_required_here) {
-      int auth_result = auth_request_gate(c, url_buf, service_path, path_len);
+      int auth_result = auth_request_gate(c, url_buf, service_path, path_len, token_required_here);
       if (auth_result == 0)
         return 0;
       /* auth-skip-private bypasses password auth, but never an explicitly configured r2h-token. */

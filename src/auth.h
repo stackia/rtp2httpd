@@ -32,11 +32,13 @@ unsigned int auth_scope_for_path(const char *service_path, size_t path_len);
  * @param public_url Original request URL including the app path prefix
  * @param service_path Internal request path without leading slash or query
  * @param path_len Length of service_path
+ * @param token_required_here Non-zero when r2h-token is also required for this request
  * @return 1 if authorized by credentials, 2 if authorized only by
  *         auth-skip-private (no credentials checked), 0 if a response was
  *         already sent (caller stops)
  */
-int auth_request_gate(connection_t *c, const char *public_url, const char *service_path, size_t path_len);
+int auth_request_gate(connection_t *c, const char *public_url, const char *service_path, size_t path_len,
+                      int token_required_here);
 
 /**
  * Handle GET/POST <app>/login in session mode.

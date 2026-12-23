@@ -243,6 +243,8 @@ void auth_reload_config(void) {
       continue;
     }
     end = colon + 1;
+    while (*end == ' ' || *end == '\t')
+      end++;
     hash_len = strlen(end);
     /* Only crypt(3) modular hashes ($id$...) are accepted, never plaintext. */
     if (hash_len < 4 || hash_len > AUTH_HASH_MAX || end[0] != '$') {
@@ -320,34 +322,51 @@ static int verify_password(const char *username, const char *password) {
 /* Rate limiting (per worker; see ponytail note below)                        */
 /* -------------------------------------------------------------------------- */
 
+typedef enum { AUTH_PEER_OTHER = 0, AUTH_PEER_PRIVATE, AUTH_PEER_LOOPBACK } auth_peer_class_t;
+
+static auth_peer_class_t sockaddr_peer_class(const struct sockaddr_storage *addr, socklen_t addr_len);
+static int normalize_ip_token(const char *text, char *out, size_t out_size);
+
 static void auth_client_ip(connection_t *c, char *out, size_t out_size) {
+  char peer[NI_MAXHOST] = "";
+
   out[0] = '\0';
   if (c && c->client_addr_len > 0 && c->client_addr.ss_family != AF_UNIX) {
-    char host[NI_MAXHOST];
-    if (getnameinfo((struct sockaddr *)&c->client_addr, c->client_addr_len, host, sizeof(host), NULL, 0,
-                    NI_NUMERICHOST) == 0)
-      snprintf(out, out_size, "%s", host);
+    if (getnameinfo((struct sockaddr *)&c->client_addr, c->client_addr_len, peer, sizeof(peer), NULL, 0,
+                    NI_NUMERICHOST) == 0) {
+      /* Only a local/LAN intermediary may supply the forwarded client address
+       * for rate-limit bucketing. Direct public peers must not spoof it. */
+      if (config.xff && sockaddr_peer_class(&c->client_addr, c->client_addr_len) != AUTH_PEER_OTHER &&
+          c->http_req && c->http_req->x_forwarded_for_last[0] != '\0' &&
+          normalize_ip_token(c->http_req->x_forwarded_for_last, out, out_size))
+        return;
+      snprintf(out, out_size, "%s", peer);
+    }
   }
   if (out[0] == '\0')
     snprintf(out, out_size, "%s", "local");
 }
 
 /*
- * Private/LAN address check for auth-skip-private.
- * IPv4: 10/8, 172.16/12, 192.168/16, 127/8, 169.254/16, 100.64/10 (CGNAT).
- * IPv6: ::1, fe80::/10, fc00::/7 and IPv4-mapped private addresses.
- * Other ranges (including multicast and public space) return false.
+ * Peer classification for auth-skip-private and rate limiting.
+ * Private/LAN: 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10 (CGNAT),
+ * IPv6 fe80::/10, fc00::/7 and IPv4-mapped private addresses.
+ * Loopback (127/8, ::1) is deliberately a separate class: it is commonly a
+ * same-host reverse proxy/intermediary and must never be trusted for bypass.
  */
-static int ipv4_is_lan(uint32_t addr_host_order) {
-  return ((addr_host_order & 0xff000000u) == 0x0a000000u) || /* 10.0.0.0/8 */
-         ((addr_host_order & 0xfff00000u) == 0xac100000u) || /* 172.16.0.0/12 */
-         ((addr_host_order & 0xffff0000u) == 0xc0a80000u) || /* 192.168.0.0/16 */
-         ((addr_host_order & 0xff000000u) == 0x7f000000u) || /* 127.0.0.0/8 */
-         ((addr_host_order & 0xffff0000u) == 0xa9fe0000u) || /* 169.254.0.0/16 */
-         ((addr_host_order & 0xffc00000u) == 0x64400000u);   /* 100.64.0.0/10 */
+static auth_peer_class_t ipv4_peer_class(uint32_t addr_host_order) {
+  if ((addr_host_order & 0xff000000u) == 0x7f000000u) /* 127.0.0.0/8 */
+    return AUTH_PEER_LOOPBACK;
+  if (((addr_host_order & 0xff000000u) == 0x0a000000u) || /* 10.0.0.0/8 */
+      ((addr_host_order & 0xfff00000u) == 0xac100000u) || /* 172.16.0.0/12 */
+      ((addr_host_order & 0xffff0000u) == 0xc0a80000u) || /* 192.168.0.0/16 */
+      ((addr_host_order & 0xffff0000u) == 0xa9fe0000u) || /* 169.254.0.0/16 */
+      ((addr_host_order & 0xffc00000u) == 0x64400000u))   /* 100.64.0.0/10 */
+    return AUTH_PEER_PRIVATE;
+  return AUTH_PEER_OTHER;
 }
 
-static int ipv6_is_lan(const struct in6_addr *addr) {
+static auth_peer_class_t ipv6_peer_class(const struct in6_addr *addr) {
   const uint8_t *b = addr->s6_addr;
   int i;
 
@@ -358,7 +377,7 @@ static int ipv6_is_lan(const struct in6_addr *addr) {
   }
   if (i == 10 && b[10] == 0xff && b[11] == 0xff) {
     uint32_t v4 = ((uint32_t)b[12] << 24) | ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) | (uint32_t)b[15];
-    return ipv4_is_lan(v4);
+    return ipv4_peer_class(v4);
   }
   /* ::1 loopback */
   for (i = 0; i < 15; i++) {
@@ -366,32 +385,33 @@ static int ipv6_is_lan(const struct in6_addr *addr) {
       break;
   }
   if (i == 15 && b[15] == 1)
-    return 1;
+    return AUTH_PEER_LOOPBACK;
   /* fe80::/10 link-local */
   if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)
-    return 1;
+    return AUTH_PEER_PRIVATE;
   /* fc00::/7 unique local addresses (fd00::/8 is the commonly used half). */
   if ((b[0] & 0xfe) == 0xfc)
-    return 1;
-  return 0;
+    return AUTH_PEER_PRIVATE;
+  return AUTH_PEER_OTHER;
 }
 
-static int sockaddr_is_lan(const struct sockaddr_storage *addr, socklen_t addr_len) {
+static auth_peer_class_t sockaddr_peer_class(const struct sockaddr_storage *addr, socklen_t addr_len) {
   if (!addr || addr_len == 0)
-    return 0;
+    return AUTH_PEER_OTHER;
   if (addr->ss_family == AF_INET && addr_len >= sizeof(struct sockaddr_in)) {
     const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-    return ipv4_is_lan(ntohl(sin->sin_addr.s_addr));
+    return ipv4_peer_class(ntohl(sin->sin_addr.s_addr));
   }
   if (addr->ss_family == AF_INET6 && addr_len >= sizeof(struct sockaddr_in6)) {
     const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
-    return ipv6_is_lan(&sin6->sin6_addr);
+    return ipv6_peer_class(&sin6->sin6_addr);
   }
   /* AF_UNIX and unknown families must not silently bypass authentication. */
-  return 0;
+  return AUTH_PEER_OTHER;
 }
 
-static int parse_ip_string_is_lan(const char *text) {
+/* Normalize an IP literal (optionally bracketed or with :port) into out. */
+static int normalize_ip_token(const char *text, char *out, size_t out_size) {
   char buf[INET6_ADDRSTRLEN + 1];
   const char *start = text;
   size_t len;
@@ -432,26 +452,25 @@ static int parse_ip_string_is_lan(const char *text) {
   memcpy(buf, start, len);
   buf[len] = '\0';
   if (inet_pton(AF_INET, buf, &v4) == 1)
-    return ipv4_is_lan(ntohl(v4.s_addr));
+    return inet_ntop(AF_INET, &v4, out, (socklen_t)out_size) != NULL;
   if (inet_pton(AF_INET6, buf, &v6) == 1)
-    return ipv6_is_lan(&v6);
+    return inet_ntop(AF_INET6, &v6, out, (socklen_t)out_size) != NULL;
   return 0;
 }
 
 /*
- * X-Forwarded-For is only honoured when the operator explicitly trusts it
- * (xff=yes), or implicitly via a scheme-qualified hostname as in connection.c.
+ * Only a direct, non-loopback private/LAN TCP peer may skip username/password
+ * authentication. Requests carrying X-Forwarded-For come from (or pretend to
+ * come from) an intermediary and fail closed; loopback peers are usually
+ * local reverse proxies, NAT hairpins, or container port mappings and also
+ * fail closed.
  */
-static int xff_is_trusted(void) {
-  return config.xff || (config.hostname && strstr(config.hostname, "://") != NULL);
-}
-
 static int auth_client_is_lan(connection_t *c) {
-  if (!c)
+  if (!c || !c->http_req)
     return 0;
-  if (xff_is_trusted() && c->http_req && c->http_req->x_forwarded_for[0] != '\0')
-    return parse_ip_string_is_lan(c->http_req->x_forwarded_for);
-  return sockaddr_is_lan(&c->client_addr, c->client_addr_len);
+  if (c->http_req->x_forwarded_for_last[0] != '\0')
+    return 0;
+  return sockaddr_peer_class(&c->client_addr, c->client_addr_len) == AUTH_PEER_PRIVATE;
 }
 
 static auth_rate_entry_t *rate_find(const char *ip, int create) {
@@ -650,8 +669,14 @@ static int validate_session_token(const char *token, char *username_out, size_t 
   memcpy(username, user_start, user_len);
   username[user_len] = '\0';
   pwhash = find_user_hash(username);
-  if (!pwhash)
+  if (!pwhash) {
+    /* Burn the same HMAC work as an existing user to avoid timing-based user enumeration. */
+    uint8_t dummy_mac[32];
+    int dummy_len = snprintf(message, sizeof(message), "v1.%lld.%s.$6$r2pDummySalt$", expires, username);
+    if (dummy_len > 0 && (size_t)dummy_len < sizeof(message))
+      hmac_sha256(auth_hmac_key, sizeof(auth_hmac_key), (const uint8_t *)message, (size_t)dummy_len, dummy_mac);
     return 0;
+  }
 
   msg_len = snprintf(message, sizeof(message), "v1.%lld.%s.%s", expires, username, pwhash);
   if (msg_len < 0 || (size_t)msg_len >= sizeof(message))
@@ -914,7 +939,8 @@ static int parse_basic_authorization(const char *header, char *username, size_t 
 /* Request gate                                                               */
 /* -------------------------------------------------------------------------- */
 
-int auth_request_gate(connection_t *c, const char *public_url, const char *service_path, size_t path_len) {
+int auth_request_gate(connection_t *c, const char *public_url, const char *service_path, size_t path_len,
+                      int token_required_here) {
   char cookie[AUTH_COOKIE_VALUE_MAX];
   char username[AUTH_USERNAME_MAX + 1];
   char basic_user[64];
@@ -929,7 +955,25 @@ int auth_request_gate(connection_t *c, const char *public_url, const char *servi
     return 1;
   }
 
-  /* 2. HTTP Basic credentials (always accepted in both modes). */
+  /* 2. Direct private/LAN peers skip username/password verification. */
+  if (config.auth_skip_private && auth_client_is_lan(c)) {
+    char client_ip[AUTH_RATE_IP_MAX];
+    auth_client_ip(c, client_ip, sizeof(client_ip));
+    logger(LOG_DEBUG, "Private/LAN client %s skips username/password authentication", client_ip);
+    /* r2h-token stays mandatory: valid Basic credentials may still substitute
+     * it, otherwise return 2 so the caller answers with the token challenge
+     * instead of prompting for a password. Failures here are not counted. */
+    if (token_required_here && c->http_req->authorization[0] &&
+        parse_basic_authorization(c->http_req->authorization, basic_user, sizeof(basic_user), basic_pass,
+                                  sizeof(basic_pass)) == 0 &&
+        verify_password(basic_user, basic_pass)) {
+      logger(LOG_DEBUG, "Private/LAN client authenticated by HTTP Basic (user: %s)", basic_user);
+      return 1;
+    }
+    return 2;
+  }
+
+  /* 3. HTTP Basic credentials (always accepted in both modes). */
   if (c->http_req->authorization[0] &&
       parse_basic_authorization(c->http_req->authorization, basic_user, sizeof(basic_user), basic_pass,
                                 sizeof(basic_pass)) == 0) {
@@ -944,14 +988,6 @@ int auth_request_gate(connection_t *c, const char *public_url, const char *servi
       return 0;
     }
     logger(LOG_WARN, "HTTP Basic authentication failed for user: %s", basic_user[0] ? basic_user : "(empty)");
-  }
-
-  /* 3. Trusted private/LAN clients may skip username/password verification. */
-  if (config.auth_skip_private && auth_client_is_lan(c)) {
-    char client_ip[AUTH_RATE_IP_MAX];
-    auth_client_ip(c, client_ip, sizeof(client_ip));
-    logger(LOG_DEBUG, "Private/LAN client %s skips username/password authentication", client_ip);
-    return 2;
   }
 
   /* 4. Unauthenticated. */

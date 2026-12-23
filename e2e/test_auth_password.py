@@ -7,6 +7,8 @@ proxying to upstream HTTP servers.
 """
 
 import base64
+import ipaddress
+import socket
 import time
 from urllib.parse import urlencode
 
@@ -33,7 +35,7 @@ def _write_users(path, lines=None):
     return path
 
 
-def _make_config(port, users_path, extra_lines=None):
+def _make_config(port, users_path, extra_lines=None, bind_host="127.0.0.1"):
     lines = [
         "[global]",
         "verbosity = 4",
@@ -41,7 +43,7 @@ def _make_config(port, users_path, extra_lines=None):
     ]
     if extra_lines is not None:
         lines.extend(extra_lines)
-    lines.extend(["", "[bind]", f"127.0.0.1 {port}", "", "[services]", INLINE_M3U.rstrip()])
+    lines.extend(["", "[bind]", f"{bind_host} {port}", "", "[services]", INLINE_M3U.rstrip()])
     return "\n".join(lines) + "\n"
 
 
@@ -69,6 +71,33 @@ def _cookie_pair(headers):
     raw = get_header(headers, "Set-Cookie")
     assert "r2h_session=" in raw, f"missing session cookie in {raw!r}"
     return raw.split(";", 1)[0]
+
+
+def _local_private_ipv4():
+    """Return a non-loopback private IPv4 address of this test host, if any."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("192.0.2.1", 9))
+        address = sock.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    try:
+        addr = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    if addr.is_private and not addr.is_loopback:
+        return address
+    return None
+
+
+@pytest.fixture(scope="module")
+def lan_ip():
+    address = _local_private_ipv4()
+    if not address:
+        pytest.skip("requires a non-loopback private IPv4 interface")
+    return address
 
 
 @pytest.fixture(scope="module")
@@ -423,85 +452,7 @@ def test_login_lockout_after_repeated_failures(r2h_binary, users_file):
 # ---------------------------------------------------------------------------
 
 
-def test_skip_private_allows_lan_peer_without_credentials(r2h_binary, users_file):
-    port = find_free_port()
-    r2h = R2HProcess(
-        r2h_binary,
-        port,
-        config_content=_make_config(port, users_file, ["auth-mode = basic", "auth-skip-private = yes"]),
-    )
-    try:
-        r2h.start()
-        for path in ("/status", "/playlist.m3u", "/assets/icon-192.png"):
-            status, _, _ = http_get("127.0.0.1", port, path)
-            assert status == 200
-        # Even invalid Basic credentials are ignored for a trusted LAN client.
-        status, _, _ = http_get("127.0.0.1", port, "/status", headers=_basic_header("admin", "wrong"))
-        assert status == 200
-        # X-Forwarded-For is ignored unless xff is enabled: loopback peer still wins.
-        status, _, _ = http_get("127.0.0.1", port, "/status", headers={"X-Forwarded-For": "8.8.8.8"})
-        assert status == 200
-    finally:
-        r2h.stop()
-
-
-def test_skip_private_uses_trusted_forwarded_addresses(r2h_binary, users_file):
-    port = find_free_port()
-    r2h = R2HProcess(
-        r2h_binary,
-        port,
-        config_content=_make_config(
-            port, users_file, ["auth-mode = basic", "auth-skip-private = yes", "xff = yes"]
-        ),
-    )
-    lan_clients = (
-        "127.0.0.1",
-        "10.0.0.8",
-        "172.16.5.4",
-        "172.31.255.254",
-        "192.168.1.5",
-        "169.254.1.2",
-        "100.64.1.2",
-        "::1",
-        "fd00::1",
-        "fe80::1",
-        "::ffff:192.168.1.5",
-    )
-    public_clients = (
-        "8.8.8.8",
-        "172.15.0.1",
-        "172.32.0.1",
-        "192.0.2.1",
-        "100.128.0.1",
-        "2001:4860:4860::8888",
-        "not-an-ip",
-    )
-    try:
-        r2h.start()
-        for ip in lan_clients:
-            status, _, _ = http_get("127.0.0.1", port, "/status", headers={"X-Forwarded-For": ip})
-            assert status == 200, f"{ip} should skip authentication"
-        # The first address in a proxy chain is the client; trailing proxy hops are ignored.
-        status, _, _ = http_get(
-            "127.0.0.1", port, "/status", headers={"X-Forwarded-For": "192.168.1.5, 10.0.0.1"}
-        )
-        assert status == 200
-        for ip in public_clients:
-            status, _, _ = http_get("127.0.0.1", port, "/status", headers={"X-Forwarded-For": ip})
-            assert status == 401, f"{ip} must still require authentication"
-        # Public clients can still authenticate normally.
-        status, _, _ = http_get(
-            "127.0.0.1",
-            port,
-            "/status",
-            headers={"X-Forwarded-For": "8.8.8.8", **_basic_header("admin", "secret")},
-        )
-        assert status == 200
-    finally:
-        r2h.stop()
-
-
-def test_skip_private_keeps_configured_token_required(r2h_binary, users_file):
+def test_skip_private_loopback_and_forwarded_requests_fail_closed(r2h_binary, users_file):
     port = find_free_port()
     r2h = R2HProcess(
         r2h_binary,
@@ -509,39 +460,108 @@ def test_skip_private_keeps_configured_token_required(r2h_binary, users_file):
         config_content=_make_config(
             port,
             users_file,
-            ["auth-mode = basic", "auth-skip-private = yes", "xff = yes", "r2h-token = legacy-secret"],
+            ["auth-mode = basic", "auth-skip-private = yes", "xff = yes"],
         ),
     )
-    lan = {"X-Forwarded-For": "192.168.1.5"}
-    public = {"X-Forwarded-For": "8.8.8.8"}
     try:
         r2h.start()
-        # LAN skips password auth, but an explicitly configured token is still enforced.
-        status, hdrs, _ = http_get("127.0.0.1", port, "/status", headers=lan)
-        assert status == 401
-        assert get_header(hdrs, "WWW-Authenticate") == "Bearer"
-        status, _, _ = http_get("127.0.0.1", port, "/status?r2h-token=legacy-secret", headers=lan)
-        assert status == 200
-        # Valid credentials also satisfy the gate for LAN clients without a token.
-        status, _, _ = http_get("127.0.0.1", port, "/status", headers={**lan, **_basic_header("admin", "secret")})
-        assert status == 200
-        # Public clients still need either a token or valid credentials.
-        status, hdrs, _ = http_get("127.0.0.1", port, "/status", headers=public)
-        assert status == 401
-        assert get_header(hdrs, "WWW-Authenticate").startswith("Basic")
-        status, _, _ = http_get("127.0.0.1", port, "/status?r2h-token=legacy-secret", headers=public)
-        assert status == 200
+        # Loopback peers may be a same-host reverse proxy, NAT hairpin or container port mapping.
+        for extra_headers in ({}, {"X-Forwarded-For": "192.168.1.5"}, {"X-Forwarded-For": "8.8.8.8"}):
+            status, _, _ = http_get("127.0.0.1", port, "/status", headers=extra_headers)
+            assert status == 401, f"loopback/forwarded request must not skip: {extra_headers}"
+        # Credentials still work normally, including Basic with a forwarded header present.
         status, _, _ = http_get(
-            "127.0.0.1", port, "/status", headers={**public, **_basic_header("admin", "secret")}
+            "127.0.0.1",
+            port,
+            "/status",
+            headers={"X-Forwarded-For": "192.168.1.5", **_basic_header("admin", "secret")},
         )
         assert status == 200
     finally:
         r2h.stop()
 
 
-def test_auth_cli_options(r2h_binary, users_file):
+def test_skip_private_allows_direct_lan_peer_without_credentials(r2h_binary, users_file, lan_ip):
     port = find_free_port()
-    base_config = f"[global]\nverbosity = 4\n\n[bind]\n127.0.0.1 {port}\n\n[services]\n{INLINE_M3U.rstrip()}\n"
+    r2h = R2HProcess(
+        r2h_binary,
+        port,
+        config_content=_make_config(
+            port, users_file, ["auth-mode = basic", "auth-skip-private = yes"], bind_host="0.0.0.0"
+        ),
+    )
+    try:
+        r2h.start()
+        for path in ("/status", "/playlist.m3u", "/assets/icon-192.png"):
+            status, _, _ = http_get(lan_ip, port, path)
+            assert status == 200
+        # Invalid Basic credentials are ignored for a direct LAN peer and never lock it out.
+        for _ in range(7):
+            status, _, _ = http_get(lan_ip, port, "/status", headers=_basic_header("admin", "wrong"))
+            assert status == 200
+        # Any forwarded header makes the request fail closed even from a LAN peer.
+        status, _, _ = http_get(
+            lan_ip, port, "/status", headers={"X-Forwarded-For": "192.168.1.5"}
+        )
+        assert status == 401
+        status, _, _ = http_get(
+            lan_ip,
+            port,
+            "/status",
+            headers={"X-Forwarded-For": "192.168.1.5", **_basic_header("admin", "secret")},
+        )
+        assert status == 200
+    finally:
+        r2h.stop()
+
+
+def test_skip_private_keeps_configured_token_required(r2h_binary, users_file, lan_ip):
+    port = find_free_port()
+    r2h = R2HProcess(
+        r2h_binary,
+        port,
+        config_content=_make_config(
+            port,
+            users_file,
+            ["auth-mode = basic", "auth-skip-private = yes", "r2h-token = legacy-secret"],
+            bind_host="0.0.0.0",
+        ),
+    )
+    try:
+        r2h.start()
+        # Direct LAN peer skips password auth, but an explicitly configured token is still enforced.
+        status, hdrs, _ = http_get(lan_ip, port, "/status")
+        assert status == 401
+        assert get_header(hdrs, "WWW-Authenticate") == "Bearer"
+        status, _, _ = http_get(lan_ip, port, "/status?r2h-token=legacy-secret")
+        assert status == 200
+        # Valid Basic credentials also satisfy the token gate for LAN clients.
+        status, _, _ = http_get(lan_ip, port, "/status", headers=_basic_header("admin", "secret"))
+        assert status == 200
+        # Invalid Basic from LAN is ignored without counting failures and still returns token challenge.
+        status, hdrs, _ = http_get(lan_ip, port, "/status", headers=_basic_header("admin", "wrong"))
+        assert status == 401
+        assert get_header(hdrs, "WWW-Authenticate") == "Bearer"
+
+        # Loopback acts like a non-LAN client here: token or valid credentials are required.
+        status, hdrs, _ = http_get("127.0.0.1", port, "/status")
+        assert status == 401
+        assert get_header(hdrs, "WWW-Authenticate").startswith("Basic")
+        # Forwarded headers cannot turn a loopback/proxied request into a LAN bypass.
+        spoofed = {"X-Forwarded-For": "192.168.1.5"}
+        status, _, _ = http_get("127.0.0.1", port, "/status", headers=spoofed)
+        assert status == 401
+        status, _, _ = http_get("127.0.0.1", port, "/status?r2h-token=legacy-secret")
+        assert status == 200
+        status, _, _ = http_get("127.0.0.1", port, "/status", headers=_basic_header("admin", "secret"))
+        assert status == 200
+    finally:
+        r2h.stop()
+
+
+def test_auth_cli_options(r2h_binary, users_file, lan_ip):
+    port = find_free_port()
+    base_config = f"[global]\nverbosity = 4\n\n[bind]\n0.0.0.0 {port}\n\n[services]\n{INLINE_M3U.rstrip()}\n"
     r2h = R2HProcess(
         r2h_binary,
         port,
@@ -582,7 +602,7 @@ def test_auth_cli_options(r2h_binary, users_file):
     )
     try:
         r2h.start()
-        status, _, _ = http_get("127.0.0.1", port, "/playlist.m3u")
+        status, _, _ = http_get(lan_ip, port, "/playlist.m3u")
         assert status == 200
     finally:
         r2h.stop()
@@ -649,5 +669,17 @@ def test_plaintext_password_line_is_ignored(r2h_binary, tmp_path):
         r2h.start()
         status, _, _ = http_get("127.0.0.1", port, "/status", headers=_basic_header("admin", "secret"))
         assert status == 401
+    finally:
+        r2h.stop()
+
+
+def test_users_file_allows_whitespace_after_colon(r2h_binary, tmp_path):
+    users = _write_users(tmp_path / "users.conf", [f"admin:  {ADMIN_HASH}"])
+    port = find_free_port()
+    r2h = R2HProcess(r2h_binary, port, config_content=_make_config(port, users, ["auth-mode = basic"]))
+    try:
+        r2h.start()
+        status, _, _ = http_get("127.0.0.1", port, "/status", headers=_basic_header("admin", "secret"))
+        assert status == 200
     finally:
         r2h.stop()

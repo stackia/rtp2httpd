@@ -122,7 +122,7 @@ static int parse_auth_protect(const char *value) {
     if (strcasecmp(token, "all") == 0) {
       mask |= AUTH_SCOPE_ALL;
     } else if (strcasecmp(token, "none") == 0) {
-      /* Explicitly protect nothing. */
+      mask = 0;
     } else if (strcasecmp(token, "player") == 0) {
       mask |= AUTH_SCOPE_PLAYER;
     } else if (strcasecmp(token, "status") == 0) {
@@ -729,7 +729,7 @@ void parse_global_sec(char *line) {
     if (set_if_not_cmd_override(cmd_auth_protect_set, "auth-protect")) {
       int mask = parse_auth_protect(value);
       if (mask < 0) {
-        logger(LOG_ERROR, "Invalid auth-protect value: %s (keeping all resources protected)", value);
+        logger(LOG_ERROR, "Invalid auth-protect value: %s (keeping previous protected resources)", value);
       } else {
         config.auth_protect = (unsigned int)mask;
       }

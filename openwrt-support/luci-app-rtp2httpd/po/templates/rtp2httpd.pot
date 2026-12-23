@@ -495,5 +495,5 @@ msgid "Skip Authentication for LAN IPs"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js
-msgid "Let private/LAN client IPs skip username/password verification while public clients still have to authenticate. Covers RFC1918, loopback, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. When X-Forwarded-For is trusted (xff enabled), the forwarded client address is evaluated; Unix socket clients are not skipped. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
+msgid "Let clients connecting directly from private/LAN TCP addresses skip username/password verification while public clients still have to authenticate. Covers RFC1918/LAN, link-local, IPv6 ULA and CGNAT (100.64.0.0/10) addresses. Loopback (127.0.0.0/8, ::1), Unix sockets and any request carrying X-Forwarded-For are never skipped. Do not enable behind reverse proxies, NAT hairpin/SNAT or container port mappings unless clients connect directly. When r2h-token is also set, LAN clients still need a valid token or verified credentials; only password verification is skipped."
 msgstr ""

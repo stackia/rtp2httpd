@@ -453,6 +453,19 @@ static void http_request_consume_header(http_request_t *req, const struct phr_he
     while (ip_len > 0 && (header->value[ip_len - 1] == ' ' || header->value[ip_len - 1] == '\t'))
       ip_len--;
     http_headers_copy_token(req->x_forwarded_for, sizeof(req->x_forwarded_for), header->value, ip_len);
+
+    /* Keep the right-most entry too: it is appended by the closest proxy and
+     * cannot be forged by prepending a fake left-most value. */
+    const char *end = header->value + header->value_len;
+    while (end > header->value && (end[-1] == ' ' || end[-1] == '\t'))
+      end--;
+    const char *last = end;
+    while (last > header->value && last[-1] != ',')
+      last--;
+    while (last < end && (*last == ' ' || *last == '\t'))
+      last++;
+    http_headers_copy_token(req->x_forwarded_for_last, sizeof(req->x_forwarded_for_last), last,
+                            end > last ? (size_t)(end - last) : 0);
   } else if (http_header_name_is(header, "X-Forwarded-Host")) {
     http_headers_copy_token(req->x_forwarded_host, sizeof(req->x_forwarded_host), header->value, header->value_len);
   } else if (http_header_name_is(header, "X-Forwarded-Proto")) {

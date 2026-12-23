@@ -80,7 +80,7 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 - `--auth-users <file>` - Users file path (one `username:crypt(3) password hash` per line)
 - `--auth-protect <list>` - Comma-separated protected resource categories (default: all)
 - `--auth-session-timeout <seconds>` - Web session lifetime (default: 86400)
-- `--auth-skip-private` - Let private/LAN client IPs skip username/password authentication
+- `--auth-skip-private` - Let directly connected private/LAN client IPs skip username/password authentication (never loopback, Unix sockets or requests with X-Forwarded-For)
 - `-O, --cors-allow-origin <value>` - Set CORS Access-Control-Allow-Origin header (default: disabled)
   - Set to `*` to allow all origins, or specify a domain (e.g., `https://example.com`)
 - `-s, --status-page-path <path>` - Status page and API root path (default: /status)
@@ -364,19 +364,18 @@ After 5 failed attempts from the same client IP within 5 minutes, the client is 
 
 ### Skipping Authentication for Private/LAN IPs
 
-When `auth-skip-private = yes` (or `--auth-skip-private`) is set, clients from private/LAN addresses may access protected resources without logging in or sending Basic credentials. Public clients still authenticate in the selected mode and remain rate limited. The option is off by default (`no`), so enabling authentication does not automatically trust the LAN.
+When `auth-skip-private = yes` (or `--auth-skip-private`) is set, clients **connecting directly** to rtp2httpd whose TCP peer is a private/LAN address and whose request carries no `X-Forwarded-For` header may access protected resources without logging in or sending Basic credentials. Public clients still authenticate in the selected mode and remain rate limited. The option is off by default (`no`), so enabling authentication does not automatically trust the LAN.
 
 Address ranges treated as private/LAN:
 
-- IPv4: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `127.0.0.0/8`, `169.254.0.0/16` and `100.64.0.0/10` (CGNAT / commonly used by Tailscale and similar overlays)
-- IPv6: `::1`, `fe80::/10` link-local, `fc00::/7` unique local (including `fd00::/8`) and IPv4-mapped versions of the IPv4 ranges above
-- Other addresses (public, multicast and unknown families) are never skipped
+- IPv4: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` and `100.64.0.0/10` (CGNAT / commonly used by Tailscale and similar overlays)
+- IPv6: `fe80::/10` link-local, `fc00::/7` unique local (including `fd00::/8`) and IPv4-mapped versions of the IPv4 ranges above
+- Other addresses (including `127.0.0.0/8`, `::1` loopback, public, multicast and unknown families) are never skipped
 
 Notes:
 
-- By default the TCP peer address is used. Behind a reverse proxy, enable `xff = yes` as well; when X-Forwarded-For is trusted (or `hostname` carries a scheme), the forwarded client address is evaluated so public users proxied by a local server are not mistaken for LAN clients.
-- `X-Forwarded-For` is client-controlled and should only be trusted behind a trusted reverse proxy; it is ignored while `xff` is off.
-- Requests over Unix domain sockets are not treated as private IPs and still require authentication, so a local reverse proxy forwarding over a Unix socket cannot accidentally bypass auth for public users.
+- `127.0.0.0/8`, `::1` and Unix domain sockets never skip authentication: they are commonly the source address of same-host reverse proxies, NAT hairpin/port forwarding or container port mappings, and trusting them would silently expose proxied public users.
+- Any request carrying `X-Forwarded-For` does not skip authentication (a client-controlled forwarding header is never used to grant a password bypass), regardless of whether `xff` is enabled. Behind Nginx/Caddy and similar reverse proxies, both public and LAN clients must authenticate normally; `auth-skip-private` is meant for deployments where clients connect directly to rtp2httpd. With SNAT/hairpin routing the source may appear as the router/gateway LAN address, so do not enable this option there unless access is confirmed to originate from controlled direct LAN clients.
 - The private bypass only skips built-in username/password authentication; it never bypasses an explicitly configured `r2h-token`. When both are enabled, LAN requests still need a valid token (or valid session/Basic credentials), they just skip the password login.
 
 ### Notes
