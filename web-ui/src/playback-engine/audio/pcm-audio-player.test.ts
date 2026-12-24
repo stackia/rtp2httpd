@@ -63,7 +63,7 @@ class FakeAudioContext {
   /** Render log: context time -> stream time of the rendered sample (null = silence). */
   rendered: { at: number; stream: number | null }[] = [];
 
-  constructor() {
+  constructor(readonly options?: AudioContextOptions) {
     FakeAudioContext.current = this;
   }
   get outputLatency() {
@@ -231,6 +231,11 @@ describe("PCMAudioPlayer output lag compensation", () => {
     await sim.run(latency + 1);
     expect(maxAbs(await sim.run(5))).toBeLessThan(0.03);
     expect(sim.resyncs).toBeLessThanOrEqual(1);
+  });
+
+  it("requests the playback output class", () => {
+    new Simulation(1);
+    expect(FakeAudioContext.current.options).toEqual({ latencyHint: "playback" });
   });
 
   it("starts in sync without audible catch-up", async () => {

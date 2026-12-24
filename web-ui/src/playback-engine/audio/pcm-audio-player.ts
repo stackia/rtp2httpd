@@ -237,7 +237,10 @@ export class PCMAudioPlayer {
       return;
     }
 
-    this.context = new AudioContext();
+    // Playback, not interaction: Chromium then opens the same output class as for
+    // <video>. On Android the default is a low-latency stream that bypasses the
+    // system's loudness processing. Other engines ignore the hint.
+    this.context = new AudioContext({ latencyHint: "playback" });
     this.gainNode = this.context.createGain();
 
     if (isIOS()) {
