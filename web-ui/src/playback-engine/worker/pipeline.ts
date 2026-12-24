@@ -57,6 +57,12 @@ interface HeldOutput {
   emit: () => void;
 }
 
+interface TranscoderLoad {
+  /** Resolves once the transcoder is usable, has failed to load or is no longer wanted. */
+  settled: Promise<void>;
+  cancel: () => void;
+}
+
 class LoadError extends Error {
   constructor(
     public errorType: LoaderErrorDetail,
@@ -77,6 +83,8 @@ const TS_TIMESTAMP_WRAP_MS = 0x200000000 / 90;
 const HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS = 200;
 /** Audio trailing HLS video by more than a typical segment is missing (see `maxAudioLagMs`). */
 const HLS_MAX_AUDIO_LAG_MS = 10_000;
+/** Output, including video, is held back while the transcoder loads. */
+const TRANSCODER_LOAD_TIMEOUT_MS = 10_000;
 const BITRATE_MEDIA_WINDOW_MS = 5000;
 const BITRATE_STABLE_AFTER_MS = 500;
 const BITRATE_UPDATE_INTERVAL_MS = 1000;
@@ -177,8 +185,8 @@ class Pipeline {
 
   // --- MP2 transcoding ---
   private _transcoder: Mp2Transcoder | null = null;
-  /** Pending load of the transcoder; settles when it is usable or has failed. */
-  private _transcoderLoad: Promise<void> | null = null;
+  /** Pending load of the transcoder for the current stream. */
+  private _transcoderLoad: TranscoderLoad | null = null;
   private _transcoderFailed = false;
   /** Whether the current audio of the current stream is MP2. */
   private _needsTranscoder = false;
@@ -224,7 +232,6 @@ class Pipeline {
     this._teardown();
     this._transcoder?.destroy();
     this._transcoder = null;
-    this._transcoderLoad = null;
   }
 
   // ---- Private methods ----
@@ -526,6 +533,8 @@ class Pipeline {
       this._remuxer.destroy();
       this._remuxer = null;
     }
+    this._transcoderLoad?.cancel();
+    this._transcoderLoad = null;
     this._heldOutput = null;
     this._needsTranscoder = false;
     this._pendingDtsOffsetMs = 0;
@@ -624,7 +633,7 @@ class Pipeline {
         this._currentSegmentBytes = 0;
         await this._loadSegment(meta);
         // Audio of this segment may still be waiting for the transcoder.
-        if (this._transcoderLoad) await this._transcoderLoad;
+        await this._transcoderLoad?.settled;
         if (this._runId !== runId) return;
         if (this._sourceMode === "hls" || this._fmp4Mode) {
           this._publishSegmentBitrate(meta.duration);
@@ -916,38 +925,64 @@ class Pipeline {
     this._heldOutput ??= [];
     if (this._transcoderLoad) return;
 
-    const load = Mp2Transcoder.load(wasmUrl)
-      .then(
-        (transcoder) => {
-          if (this._transcoderLoad !== load) {
-            transcoder.destroy();
-            return;
-          }
-          this._transcoder = transcoder;
-          this._remuxer?.setAudioTranscoder(transcoder);
-        },
-        (error: Error) => {
-          if (this._transcoderLoad !== load) return;
-          Log.e(this.TAG, `Failed to load the MP2 transcoder: ${error.message}`);
-          this._heldOutput = this._heldOutput?.filter((output) => !output.transcoded) ?? null;
-          // Loading is retried if MP2 audio appears later.
-          if (!this._needsTranscoder) return;
-          // Without a transcoder the stream plays as video only.
-          this._transcoderFailed = true;
-          this._callbacks.onDemuxError(PlayerErrors.CODEC_UNSUPPORTED, `MP2 transcoder: ${error.message}`, {
-            track: "audio",
-            codec: "mp2",
-          });
-        },
-      )
-      .finally(() => {
-        if (this._transcoderLoad !== load) return;
-        this._transcoderLoad = null;
+    const abort = new AbortController();
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const settled = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    const timeout = setTimeout(() => {
+      finish(new Error(`No response within ${TRANSCODER_LOAD_TIMEOUT_MS / 1000}s`));
+      abort.abort();
+    }, TRANSCODER_LOAD_TIMEOUT_MS);
+    const load: TranscoderLoad = {
+      settled,
+      cancel: () => {
+        clearTimeout(timeout);
+        abort.abort();
+        resolve();
+      },
+    };
+    const finish = (result: Mp2Transcoder | Error) => {
+      if (this._transcoderLoad !== load) {
+        // Cancelled or timed out before.
+        if (!(result instanceof Error)) result.destroy();
+        return;
+      }
+      clearTimeout(timeout);
+      this._transcoderLoad = null;
+      try {
+        if (result instanceof Error) {
+          this._onTranscoderLoadFailed(result);
+        } else {
+          this._transcoder = result;
+          this._remuxer?.setAudioTranscoder(result);
+        }
+        resolve();
+      } catch (error) {
+        reject(error);
+      } finally {
         const held = this._heldOutput ?? [];
         this._heldOutput = null;
         for (const output of held) output.emit();
-      });
+      }
+    };
     this._transcoderLoad = load;
+    Mp2Transcoder.load(wasmUrl, abort.signal).then(finish, finish);
+  }
+
+  private _onTranscoderLoadFailed(error: Error): void {
+    Log.e(this.TAG, `Failed to load the MP2 transcoder: ${error.message}`);
+    this._heldOutput = this._heldOutput?.filter((output) => !output.transcoded) ?? null;
+    // Loading is retried if MP2 audio appears later.
+    if (!this._needsTranscoder) return;
+    // Without a transcoder the stream plays as video only.
+    this._transcoderFailed = true;
+    this._callbacks.onDemuxError(PlayerErrors.CODEC_UNSUPPORTED, `MP2 transcoder: ${error.message}`, {
+      track: "audio",
+      codec: "mp2",
+    });
   }
 
   private _onDemuxException(type: DemuxErrorDetail, info: string): void {

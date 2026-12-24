@@ -25,7 +25,7 @@ TS demuxer → MP2 payloads → WASM (decode, encode) → FLAC frames → fMP4 a
 
 - WASM does all per-sample work, so PCM never crosses into JavaScript. `transcode/mp2-transcoder.ts` wraps it, and `transcode/transcoded-audio-track.ts` places its output on the timeline.
 - Audio is mapped to the output timeline with the same offset as video. Missing audio becomes silence and repeated audio is trimmed, so the track stays gapless and in sync.
-- Output is held back while the transcoder loads. If it cannot be loaded, the stream plays as video only and reports `CodecUnsupported` for the audio track.
+- Output is held back while the transcoder loads. If it cannot be loaded within 10 seconds, the stream plays as video only and reports `CodecUnsupported` for the audio track.
 - Browsers without FLAC in fMP4 report the same error when the audio `SourceBuffer` is created.
 
 Rebuild `wasm/minimp3/mp2_decoder.wasm` with `make -C wasm` (requires Emscripten), or without installing it:

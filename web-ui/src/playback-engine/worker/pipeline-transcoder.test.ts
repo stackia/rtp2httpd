@@ -53,7 +53,11 @@ let events: string[];
 let settle: { resolve: (transcoder: Mp2Transcoder) => void; reject: (error: Error) => void };
 let load: ReturnType<typeof vi.spyOn>;
 
-const flush = () => new Promise((resolve) => setTimeout(resolve));
+const flush = async () => {
+  if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
+  else await new Promise((resolve) => setTimeout(resolve));
+};
+const signalOfLoad = (index: number) => load.mock.calls[index][1] as AbortSignal;
 
 function createPipeline() {
   const pipeline = new Pipeline(
@@ -103,6 +107,9 @@ beforeEach(() => {
   );
 });
 afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.stubGlobal("self", globalThis);
   vi.restoreAllMocks();
 });
 
@@ -181,19 +188,69 @@ describe("Pipeline MP2 transcoder loading", () => {
     });
   });
 
-  it("discards held output when another stream is loaded", async () => {
+  it("discards held output and the pending load when another stream is loaded", async () => {
     const pipeline = createPipeline();
     await deliverMedia();
     events = [];
     pipeline.loadSegments([{ url: "http://host/b.ts", duration: 10 }]);
+    expect(signalOfLoad(0).aborted).toBe(true);
     settle.resolve(fakeTranscoder);
     await flush();
     expect(events).toEqual([]);
 
-    // The transcoder that finished loading serves the new stream.
     await deliverMedia();
+    expect(load).toHaveBeenCalledTimes(2);
+    settle.resolve(fakeTranscoder);
+    await flush();
     expect(events.slice(0, 2)).toEqual(["init video", "init audio"]);
-    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("plays video only when loading takes too long, and retries for the next stream", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const pipeline = createPipeline();
+    await deliverMedia();
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(events).toEqual(["init video"]);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(events).toEqual(["init video", "error CodecUnsupported audio mp2", "media video"]);
+    expect(signalOfLoad(0).aborted).toBe(true);
+
+    events = [];
+    pipeline.loadSegments([{ url: "http://host/b.ts", duration: 10 }]);
+    await deliverMedia();
+    settle.resolve(fakeTranscoder);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(events).toContain("media audio");
+    expect(events.join()).not.toContain("error");
+  });
+
+  it("does not make the next stream wait for an unfinished load", async () => {
+    const pipeline = createPipeline();
+    await deliverMedia();
+    loaders[loaders.length - 1].onComplete();
+    await flush();
+
+    const segment = (name: string) => ({ url: `http://host/${name}.ts`, duration: 10 });
+    pipeline.loadSegments([segment("b"), segment("c")]);
+    await flush();
+    const requested = loaders.length;
+    loaders[requested - 1].onComplete();
+    await flush();
+    expect(loaders).toHaveLength(requested + 1);
+  });
+
+  it("aborts the request when destroyed", async () => {
+    load.mockRestore();
+    const request = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>(() => {}));
+    vi.stubGlobal("fetch", request);
+    const pipeline = createPipeline();
+    await deliverMedia();
+    const signal = request.mock.calls[0][1].signal as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    pipeline.destroy();
+    expect(signal.aborted).toBe(true);
   });
 
   it("releases a transcoder that finishes loading after destruction", async () => {

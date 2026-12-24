@@ -81,9 +81,9 @@ export interface AudioTranscoder {
 let cachedWasmUrl: string | null = null;
 let cachedExports: TranscoderExports | null = null;
 
-async function loadExports(wasmUrl: string): Promise<TranscoderExports> {
+async function loadExports(wasmUrl: string, signal: AbortSignal): Promise<TranscoderExports> {
   if (!cachedExports || cachedWasmUrl !== wasmUrl) {
-    const response = await fetch(wasmUrl);
+    const response = await fetch(wasmUrl, { signal });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     cachedExports = await instantiateTranscoder(await response.arrayBuffer());
     cachedWasmUrl = wasmUrl;
@@ -113,8 +113,8 @@ export class Mp2Transcoder implements AudioTranscoder {
   private pcmCapacity = 0;
   private decoded: DecodedPayload | null = null;
 
-  static async load(wasmUrl: string): Promise<Mp2Transcoder> {
-    return new Mp2Transcoder(await loadExports(wasmUrl));
+  static async load(wasmUrl: string, signal: AbortSignal): Promise<Mp2Transcoder> {
+    return new Mp2Transcoder(await loadExports(wasmUrl, signal));
   }
 
   constructor(wasm: TranscoderExports) {

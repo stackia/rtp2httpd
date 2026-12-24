@@ -398,9 +398,9 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         sb.addEventListener("updateend", updateEndHandler);
       } catch (error: unknown) {
         Log.e(TAG, (error as Error).message);
-        if ((error as DOMException).name === "NotSupportedError") {
-          disableTrack(track);
-        }
+        // Without a SourceBuffer nothing on this track can ever be appended, and
+        // segments kept for it would hold back the end of the stream.
+        disableTrack(track);
         mse.onError?.({
           code: (error as DOMException).code,
           msg: (error as Error).message,
