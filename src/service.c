@@ -881,8 +881,13 @@ static const char *find_seek_range_separator(const char *value) {
       if (is_valid_seek_time_value(begin_candidate)) {
         const char *end_candidate = separator + 1;
 
-        if (*end_candidate == '\0' || is_valid_seek_time_value(end_candidate))
+        if (*end_candidate == '\0' || is_valid_seek_time_value(end_candidate)) {
+          /* In "<time>-0530" the tail also parses as a Unix timestamp, but the
+           * whole value is a single time with a negative ±HHMM suffix. */
+          if (strlen(end_candidate) == 4 && is_valid_seek_time_value(value))
+            return NULL;
           return separator;
+        }
       }
     }
 
@@ -1106,8 +1111,21 @@ int service_resolve_upstream_url(const char *url, const char *seek_param_name, c
         size_t current_len = strlen(output);
         char *query_marker = strchr(output, '?');
         size_t remain = output_size - current_len;
+        /* The value was URL-decoded on input; a raw space ("... +0800") would
+         * break the upstream request line. */
+        char escaped[sizeof(converted) * 3];
+        size_t escaped_len = 0;
+        for (const char *c = converted; *c; c++) {
+          if (*c == ' ') {
+            memcpy(escaped + escaped_len, "%20", 3);
+            escaped_len += 3;
+          } else {
+            escaped[escaped_len++] = *c;
+          }
+        }
+        escaped[escaped_len] = '\0';
         int written =
-            snprintf(output + current_len, remain, "%c%s=%s", query_marker ? '&' : '?', seek_param_name, converted);
+            snprintf(output + current_len, remain, "%c%s=%s", query_marker ? '&' : '?', seek_param_name, escaped);
         if (written < 0 || (size_t)written >= remain) {
           logger(LOG_ERROR, "URL too long to append seek parameter");
           output[current_len] = '\0';
