@@ -83,7 +83,7 @@ static int copy_selected_seek_param_name(url_template_analysis_t *analysis, cons
 }
 
 static int classify_template_placeholder(const char *inner, int is_short_syntax, int *is_known_template, int *is_begin,
-                                         int *is_end, int *needs_begin, int *needs_end) {
+                                         int *is_end, int *needs_begin, int *needs_end, int *utc_kind) {
   char normalized[128];
   char *colon;
 
@@ -95,9 +95,18 @@ static int classify_template_placeholder(const char *inner, int is_short_syntax,
   *is_end = 0;
   *needs_begin = 0;
   *needs_end = 0;
+  if (utc_kind)
+    *utc_kind = 0;
 
   if (inner[0] == '(' && inner[2] == ')' && (inner[1] == 'b' || inner[1] == 'e')) {
+    size_t len = strlen(inner);
+
     *is_known_template = 1;
+    if (utc_kind)
+      *utc_kind = (len >= 4 && (strcasecmp(inner + len - 4, "|UTC") == 0 ||
+                                strcasecmp(inner + len - 4, ":UTC") == 0))
+                      ? 1
+                      : 2;
     if (inner[1] == 'b') {
       *is_begin = 1;
       *needs_begin = 1;
@@ -120,10 +129,14 @@ static int classify_template_placeholder(const char *inner, int is_short_syntax,
     *is_known_template = 1;
     *is_begin = 1;
     *needs_begin = 1;
+    if (utc_kind)
+      *utc_kind = (strcmp(normalized, "utc") == 0 || strcmp(normalized, "start") == 0) ? 1 : 2;
   } else if (strcmp(normalized, "utcend") == 0 || strcmp(normalized, "end") == 0) {
     *is_known_template = 1;
     *is_end = 1;
     *needs_end = 1;
+    if (utc_kind)
+      *utc_kind = 1;
   } else if (strcmp(normalized, "duration") == 0) {
     *is_known_template = 1;
     *needs_begin = 1;
@@ -134,19 +147,24 @@ static int classify_template_placeholder(const char *inner, int is_short_syntax,
   } else if (strcmp(normalized, "lutc") == 0 || strcmp(normalized, "now") == 0 ||
              strcmp(normalized, "timestamp") == 0) {
     *is_known_template = 1;
+    if (utc_kind)
+      *utc_kind = 1;
   } else if (is_short_syntax &&
              (strcmp(normalized, "Y") == 0 || strcmp(normalized, "m") == 0 || strcmp(normalized, "d") == 0 ||
               strcmp(normalized, "H") == 0 || strcmp(normalized, "M") == 0 || strcmp(normalized, "S") == 0)) {
     *is_known_template = 1;
     *is_begin = 1;
     *needs_begin = 1;
+    if (utc_kind)
+      *utc_kind = 2;
   }
 
   return 0;
 }
 
 static int template_substring_requirements(const char *input, size_t input_len, int *has_template, int *has_begin,
-                                           int *has_end, int *needs_begin, int *needs_end) {
+                                           int *has_end, int *needs_begin, int *needs_end, int *uses_utc,
+                                           int *uses_local) {
   const char *p;
   const char *input_end;
 
@@ -158,6 +176,10 @@ static int template_substring_requirements(const char *input, size_t input_len, 
   *has_end = 0;
   *needs_begin = 0;
   *needs_end = 0;
+  if (uses_utc)
+    *uses_utc = 0;
+  if (uses_local)
+    *uses_local = 0;
   input_end = input + input_len;
   p = input;
 
@@ -172,6 +194,7 @@ static int template_substring_requirements(const char *input, size_t input_len, 
       int is_end = 0;
       int local_needs_begin = 0;
       int local_needs_end = 0;
+      int utc_kind = 0;
 
       if (!closing || closing >= input_end) {
         p++;
@@ -188,8 +211,12 @@ static int template_substring_requirements(const char *input, size_t input_len, 
       inner[inner_len] = '\0';
 
       if (classify_template_placeholder(inner, 0, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
+                                        &local_needs_end, &utc_kind) != 0)
         return -1;
+      if (utc_kind == 1 && uses_utc)
+        *uses_utc = 1;
+      else if (utc_kind == 2 && uses_local)
+        *uses_local = 1;
 
       if (is_known_template)
         *has_template = 1;
@@ -214,6 +241,7 @@ static int template_substring_requirements(const char *input, size_t input_len, 
       int is_end = 0;
       int local_needs_begin = 0;
       int local_needs_end = 0;
+      int utc_kind = 0;
 
       if (!closing || closing >= input_end) {
         p++;
@@ -230,8 +258,12 @@ static int template_substring_requirements(const char *input, size_t input_len, 
       inner[inner_len] = '\0';
 
       if (classify_template_placeholder(inner, 1, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
+                                        &local_needs_end, &utc_kind) != 0)
         return -1;
+      if (utc_kind == 1 && uses_utc)
+        *uses_utc = 1;
+      else if (utc_kind == 2 && uses_local)
+        *uses_local = 1;
 
       if (is_known_template)
         *has_template = 1;
@@ -274,9 +306,10 @@ static const char *find_template_range_separator(const char *value, size_t value
     int right_needs_end = 0;
 
     if (template_substring_requirements(value, (size_t)(separator - value), &left_has_template, &left_has_begin,
-                                        &left_has_end, &left_needs_begin, &left_needs_end) == 0 &&
+                                        &left_has_end, &left_needs_begin, &left_needs_end, NULL, NULL) == 0 &&
         template_substring_requirements(separator + 1, (size_t)(value_end - (separator + 1)), &right_has_template,
-                                        &right_has_begin, &right_has_end, &right_needs_begin, &right_needs_end) == 0) {
+                                        &right_has_begin, &right_has_end, &right_needs_begin, &right_needs_end, NULL,
+                                        NULL) == 0) {
       if (left_has_begin && !left_has_end && right_has_end)
         return separator;
     }
@@ -336,7 +369,7 @@ static int template_path_requirements(const char *url, int *has_template, int *n
       inner[inner_len] = '\0';
 
       if (classify_template_placeholder(inner, 0, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
+                                        &local_needs_end, NULL) != 0)
         return -1;
 
       if (is_known_template)
@@ -383,7 +416,7 @@ static int template_path_requirements(const char *url, int *has_template, int *n
       inner[inner_len] = '\0';
 
       if (classify_template_placeholder(inner, 1, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
+                                        &local_needs_end, NULL) != 0)
         return -1;
 
       if (is_known_template)
@@ -472,7 +505,7 @@ static int template_query_requirements(const char *url, int *has_template, int *
     }
 
     if (template_substring_requirements(value_start, value_len, &local_has_template, &has_begin, &has_end,
-                                        &local_needs_begin, &local_needs_end) != 0)
+                                        &local_needs_begin, &local_needs_end, NULL, NULL) != 0)
       return -1;
 
     if (local_has_template)
@@ -913,6 +946,22 @@ int url_template_has_placeholders(const char *url) {
   }
 
   return 0;
+}
+
+int url_template_placeholders_use_utc(const char *template_value) {
+  int has_template = 0;
+  int has_begin = 0;
+  int has_end = 0;
+  int needs_begin = 0;
+  int needs_end = 0;
+  int uses_utc = 0;
+  int uses_local = 0;
+
+  if (!template_value ||
+      template_substring_requirements(template_value, strlen(template_value), &has_template, &has_begin, &has_end,
+                                      &needs_begin, &needs_end, &uses_utc, &uses_local) != 0)
+    return 0;
+  return uses_utc && !uses_local;
 }
 
 int url_template_resolve(const char *url, const seek_parse_result_t *parse_result, char *output, size_t output_size) {

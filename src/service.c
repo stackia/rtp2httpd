@@ -856,8 +856,15 @@ int service_append_seek_tz_utc(char *url, size_t url_size) {
 
 static int is_valid_seek_time_value(const char *value) {
   time_t parsed_time;
+  size_t len;
 
   if (!value || value[0] == '\0')
+    return 0;
+
+  /* A short digit run such as "0530" (the minute part of a negative ±HHMM
+   * suffix) must not be mistaken for a Unix timestamp when splitting a range. */
+  len = strlen(value);
+  if (len < 9 && strspn(value, "0123456789") == len)
     return 0;
 
   return timezone_parse_to_utc(value, 0, 0, &parsed_time) == 0;
@@ -894,6 +901,7 @@ static const char *find_seek_range_separator(const char *value) {
 
 int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
                              const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
+                             int seek_template_utc,
                              seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
                              int seek_mode_window_seconds, seek_parse_result_t *parse_result) {
   const char *dash_pos;
@@ -906,11 +914,14 @@ int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset
   parse_result->seek_end_offset_seconds = seek_end_offset_seconds;
   parse_result->now_utc = time(NULL);
 
-  /* r2h-seek-tz takes precedence over the User-Agent TZ/ marker. */
-  if (seek_tz_explicit)
+  /* r2h-seek-tz > UTC seek template > User-Agent TZ/ > UTC. */
+  if (seek_tz_explicit) {
     parse_result->tz_offset_seconds = seek_tz_offset_seconds;
-  else if (user_agent)
+  } else if (seek_template_utc) {
+    parse_result->tz_offset_seconds = 0;
+  } else if (user_agent) {
     timezone_parse_from_user_agent(user_agent, &parse_result->tz_offset_seconds);
+  }
 
   if (!seek_param_value || seek_param_value[0] == '\0')
     return 0;
@@ -1260,6 +1271,27 @@ static int merge_query_strings(const char *base_query, const char *override_quer
   return 0;
 }
 
+/* 1 when the seek value template has time placeholders and all render UTC. */
+static int service_url_seek_template_utc(const char *url, const char *seek_param_value) {
+  const char *query;
+  char path[HTTP_URL_BUFFER_SIZE];
+  size_t path_len;
+
+  if (!url)
+    return 0;
+  if (seek_param_value && seek_param_value[0])
+    return url_template_placeholders_use_utc(seek_param_value);
+
+  /* Path-only templates (e.g. /path/{utc:YmdHMS}/1.m3u8) have no seek param. */
+  query = strchr(url, '?');
+  path_len = query ? (size_t)(query - url) : strlen(url);
+  if (path_len >= sizeof(path))
+    return 0;
+  memcpy(path, url, path_len);
+  path[path_len] = '\0';
+  return url_template_placeholders_use_utc(path);
+}
+
 service_t *service_create_from_http_url(const char *http_url) {
   service_t *result = NULL;
   char working_url[HTTP_URL_BUFFER_SIZE];
@@ -1341,6 +1373,7 @@ service_t *service_create_from_http_url(const char *http_url) {
     service_strip_query_param(query_start, "r2h-token");
     service_strip_query_param(query_start, "r2h-filename");
   }
+  result->seek_template_utc = service_url_seek_template_utc(http_url, result->seek_param_value);
 
   logger(LOG_DEBUG, "Created HTTP proxy service: %s -> %s", http_url, result->http_url);
   if (result->seek_param_value) {
@@ -1441,7 +1474,6 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
     service_strip_query_param(query_start, "r2h-token");
     service_strip_query_param(query_start, "r2h-filename");
   }
-
   /* Allocate service structure */
   result = calloc(1, sizeof(service_t));
   if (!result) {
@@ -1481,6 +1513,7 @@ service_t *service_create_from_rtsp_url(const char *http_url) {
   result->seek_mode_window_seconds = seek_mode_window_seconds;
   result->seek_tz_explicit = seek_tz_explicit;
   result->seek_tz_offset_seconds = seek_tz_offset_seconds;
+  result->seek_template_utc = service_url_seek_template_utc(http_url, result->seek_param_value);
 
   result->url = strdup(http_url);
   if (!result->url) {
@@ -1710,14 +1743,18 @@ service_t *service_create_with_query_merge(service_t *configured_service, const 
   /* Create new service from merged URL */
   logger(LOG_DEBUG, "Creating %s service with merged URL: %s", type_name, merged_url);
 
+  service_t *merged_service;
   if (expected_type == SERVICE_RTSP) {
-    return service_create_from_rtsp_url(merged_url);
+    merged_service = service_create_from_rtsp_url(merged_url);
   } else if (expected_type == SERVICE_HTTP) {
-    return service_create_from_http_url(merged_url);
+    merged_service = service_create_from_http_url(merged_url);
   } else /* SERVICE_MRTP */
   {
-    return service_create_from_rtp_url(merged_url);
+    merged_service = service_create_from_rtp_url(merged_url);
   }
+  if (merged_service)
+    merged_service->seek_template_utc = configured_service->seek_template_utc;
+  return merged_service;
 }
 
 service_t *service_create_from_rtp_url(const char *http_url) {
@@ -2120,6 +2157,7 @@ service_t *service_clone(service_t *service) {
   cloned->seek_mode_window_seconds = service->seek_mode_window_seconds;
   cloned->seek_tz_explicit = service->seek_tz_explicit;
   cloned->seek_tz_offset_seconds = service->seek_tz_offset_seconds;
+  cloned->seek_template_utc = service->seek_template_utc;
 
   if (service->user_agent) {
     cloned->user_agent = strdup(service->user_agent);

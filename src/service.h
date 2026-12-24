@@ -77,6 +77,7 @@ typedef struct service_s {
   int seek_mode_window_seconds;    /* Recency window from range(.../seconds) */
   int seek_tz_explicit;            /* 1 if r2h-seek-tz specified the seek time zone */
   int seek_tz_offset_seconds;      /* TZ offset from r2h-seek-tz (overrides User-Agent TZ/) */
+  int seek_template_utc;           /* 1 if the M3U seek template only outputs UTC */
   char *user_agent;                /* User-Agent header for timezone detection */
   char *ifname;                    /* Per-service upstream interface override (from r2h-ifname) */
   char *ifname_fcc;                /* Per-service FCC interface override (from r2h-ifname-fcc) */
@@ -166,6 +167,7 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
  * @param user_agent User-Agent header for timezone detection
  * @param seek_tz_explicit 1 if r2h-seek-tz specified the seek time zone
  * @param seek_tz_offset_seconds TZ offset from r2h-seek-tz (overrides User-Agent TZ/)
+ * @param seek_template_utc 1 if the configured seek template outputs UTC only
  * @param seek_mode Seek mode from r2h-seek-mode parameter
  * @param seek_mode_tz_explicit 1 if range(...) explicitly specified a TZ
  * @param seek_mode_tz_offset_seconds TZ offset when explicit
@@ -175,6 +177,7 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
  */
 int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
                              const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
+                             int seek_template_utc,
                              seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
                              int seek_mode_window_seconds, seek_parse_result_t *parse_result);
 

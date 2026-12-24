@@ -466,6 +466,68 @@ class TestSeekValueFormats:
         finally:
             upstream.stop()
 
+    @pytest.mark.parametrize(
+        "url_suffix, expected_path, expected_fragment",
+        [
+            pytest.param(
+                "/path/${(b)yyyyMMddHHmmss}/${(e)yyyyMMddHHmmss}/file.m3u8?playseek=20240101200000%2B0800-20240101210000%2B0800",
+                "/path/20240101120000/20240101130000/file.m3u8",
+                None,
+                id="compact-tz",
+            ),
+            pytest.param(
+                "/path/${(b)yyyyMMddHHmmss}/${(e)yyyyMMddHHmmss}/file.m3u8?playseek=20240101200000%20%2B0800-20240101210000%20%2B0800",
+                "/path/20240101120000/20240101130000/file.m3u8",
+                None,
+                id="space-separated-tz",
+            ),
+            pytest.param(
+                "/path/${(b)yyyyMMddHHmmss}/file.m3u8?playseek=20240101200000-0530",
+                "/path/20240102013000/file.m3u8",
+                None,
+                id="single-negative-tz",
+            ),
+            pytest.param(
+                "/path/${(b)yyyyMMddHHmmss}/${(e)yyyyMMddHHmmss}/file.m3u8?playseek=20240101200000-0530-20240101210000-0530",
+                "/path/20240102013000/20240102023000/file.m3u8",
+                None,
+                id="range-negative-tz",
+            ),
+            pytest.param(
+                "/path/${(b)yyyyMMddHHmmss}/${(e)yyyyMMddHHmmss}/file.m3u8?playseek=20240101T200000%2B0800-20240101T210000%2B0800",
+                "/path/20240101120000/20240101130000/file.m3u8",
+                None,
+                id="compact-iso-hhmm",
+            ),
+            pytest.param(
+                "/stream/live.m3u8?playseek=20240101200000%2B0800-20240101210000%2B0800&r2h-seek-offset=3600",
+                "/stream/live.m3u8",
+                "playseek=20240101210000+0800-20240101220000+0800",
+                id="preserve-suffix-with-offset",
+            ),
+            pytest.param(
+                "/stream/live.m3u8?playseek=20240101120000%2B0530-20240101130000%2B0530&r2h-seek-offset=3600",
+                "/stream/live.m3u8",
+                "playseek=20240101130000+0530-20240101140000+0530",
+                id="preserve-compact-positive-offset",
+            ),
+        ],
+    )
+    def test_self_zoned_compact_formats(self, shared_r2h, url_suffix, expected_path, expected_fragment):
+        upstream = _make_upstream(expected_path)
+        upstream.start()
+        try:
+            url = f"/http/127.0.0.1:{upstream.port}{url_suffix}"
+            status, _, _ = http_get("127.0.0.1", shared_r2h.port, url, timeout=_TIMEOUT)
+            assert status == 200
+            full_path = _get_upstream_path(upstream)
+            if expected_fragment:
+                assert expected_fragment in full_path, full_path
+            else:
+                assert full_path == expected_path
+        finally:
+            upstream.stop()
+
     def test_basic_iso8601_seek_in_query_append_mode(self, shared_r2h):
         """Basic ISO 8601 seek value in query-append mode should be converted."""
         expected_path = "/stream/live.m3u8"

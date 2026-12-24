@@ -53,6 +53,10 @@ int url_template_analyze(const char *url, url_template_analysis_t *analysis);
 
 int url_template_has_placeholders(const char *url);
 
+/* 1 when a template fragment has time placeholders and every one renders UTC
+ * (utc/start/end keywords or (b)/(e) with |UTC or :utc). */
+int url_template_placeholders_use_utc(const char *template_value);
+
 int url_template_resolve(const char *url, const seek_parse_result_t *parse_result, char *output, size_t output_size);
 
 #endif

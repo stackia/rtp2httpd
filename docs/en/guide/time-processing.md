@@ -124,18 +124,19 @@ Sent to upstream as a `Range: npt=<time>-` header in the RTSP `PLAY` request. If
 
 ## Supported Time Formats
 
-rtp2httpd recognizes the time formats below. **Output format always matches the input** (preserves `Z`, `±HH:MM`, `GMT`, and similar suffixes).
+rtp2httpd recognizes the time formats below. **Output format always matches the input** (preserves `Z`, `±HH:MM`, `±HHMM`, `GMT`, and similar suffixes).
 
 | Format                              | Example                       | Self-contained TZ |
 | ----------------------------------- | ----------------------------- | ----------------- |
 | Unix timestamp (≤10 digits)         | `1704096000`                  | Yes (UTC)         |
 | 14-digit `yyyyMMddHHmmss`           | `20240101120000`              | No                |
 | 14-digit + `GMT` suffix             | `20240101120000GMT`           | Yes (UTC)         |
+| 14-digit + `±HHMM` / `±HH:MM` (optional space) | `20240101200000+0800`, `20240101200000 +0800` | Yes |
 | Compact ISO 8601                    | `20240101T120000`             | No                |
 | Compact ISO 8601 + `Z`              | `20240101T120000Z`            | Yes (UTC)         |
-| Compact ISO 8601 + `±HH:MM`         | `20240101T200000+08:00`       | Yes               |
+| Compact ISO 8601 + `±HH:MM` / `±HHMM` | `20240101T200000+08:00`, `20240101T200000+0800` | Yes |
 | Full ISO 8601                       | `2024-01-01T12:00:00`         | No                |
-| Full ISO 8601 + `Z` / `±HH:MM`      | `2024-01-01T12:00:00Z`        | Yes               |
+| Full ISO 8601 + `Z` / `±HH:MM` / `±HHMM` | `2024-01-01T12:00:00Z`   | Yes               |
 | Full ISO 8601 + milliseconds        | `2024-01-01T12:00:00.123Z`    | Depends on suffix |
 
 For "self-contained TZ" formats rtp2httpd skips timezone derivation — any external timezone configuration (`r2h-seek-tz`, UA `TZ/...`, `r2h-seek-mode=range(<TZ>)`) is ignored, but `r2h-seek-offset` still applies. For "no TZ" formats, see "Timezone Derivation" below.
@@ -152,8 +153,9 @@ Only applies to formats that don't carry their own timezone (14-digit `yyyyMMddH
 The timezone is picked in this priority order:
 
 1. URL parameter `r2h-seek-tz=UTC+N`
-2. The `TZ/` marker in the User-Agent header
-3. UTC (no timezone conversion is applied)
+2. The M3U `catchup-source` template outputs UTC only (such as `{utc:YmdHMS}` or `${(b)yyyyMMdd|UTC}`): treat it as UTC without rewriting the catchup link
+3. The `TZ/` marker in the User-Agent header
+4. UTC (no timezone conversion is applied)
 
 `TZ/` marker syntax in the User-Agent:
 
@@ -169,8 +171,9 @@ When `r2h-seek-mode=range(...)` is enabled, the **Range Seek path only** picks t
 
 1. `range(UTC+N)` explicit declaration
 2. `r2h-seek-tz=UTC+N`
-3. UA `TZ/UTC+N`
-4. UTC
+3. The M3U `catchup-source` template outputs UTC only
+4. UA `TZ/UTC+N`
+5. UTC
 
 When the request falls back to Playseek passthrough, timezone derivation reverts to the rules under "Default" above — the timezone inside `range()` does not participate.
 

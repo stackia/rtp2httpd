@@ -106,6 +106,20 @@ class TestM3UCatchupRewrite:
         assert "playseek={utc:YmdHMS}-{utcend:YmdHMS}" in catchup_source, (
             f"Expected query templates to become playseek carrier, got: {catchup_source}"
         )
+        assert "r2h-seek-tz" not in catchup_source, (
+            f"Transformed catchup link should not inject r2h-seek-tz, got: {catchup_source}"
+        )
+
+    def test_local_templates_are_not_marked_utc(self, catchup_rewrite_playlist):
+        """Local-time placeholders must not get r2h-seek-tz=UTC."""
+        _, catchup_source = extract_catchup_source(catchup_rewrite_playlist, "Template Channel")
+        assert "r2h-seek-tz" not in catchup_source, (
+            f"Local-time catchup template should not be marked UTC, got: {catchup_source}"
+        )
+        _, catchup_source = extract_catchup_source(catchup_rewrite_playlist, "TVDR Template Ch")
+        assert "r2h-seek-tz" not in catchup_source, (
+            f"Local-time query template should not be marked UTC, got: {catchup_source}"
+        )
 
     def test_query_only_tvdr_range_preserves_seek_param_name(self, catchup_rewrite_playlist):
         """A tvdr range template should keep tvdr as the playlist seek carrier."""
@@ -191,6 +205,69 @@ class TestM3UCatchupRewrite:
 @pytest.mark.http_proxy
 class TestM3UCatchupConsumption:
     """Verify playlist-emitted catchup links can be consumed end-to-end."""
+
+    def test_utc_template_and_explicit_seek_tz_precedence(self, r2h_binary):
+        """UTC templates ignore UA TZ/, while explicit r2h-seek-tz in catchup-source wins."""
+        upstream = _make_upstream("/archive/index.m3u8")
+        upstream.start()
+        port = find_free_port()
+        config = f"""\
+[global]
+verbosity = 4
+maxclients = 10
+
+[bind]
+* {port}
+
+[services]
+#EXTM3U
+#EXTINF:-1 catchup="default" catchup-source="http://127.0.0.1:{upstream.port}/archive/index.m3u8?playseek={{utc:YmdHMS}}-{{utcend:YmdHMS}}",UTC Loop Channel
+rtp://239.0.0.1:1234
+#EXTINF:-1 catchup="default" catchup-source="http://127.0.0.1:{upstream.port}/archive/index.m3u8?playseek={{utc:YmdHMS}}-{{utcend:YmdHMS}}&r2h-seek-tz=UTC%2B8",Explicit TZ Channel
+rtp://239.0.0.1:1234
+"""
+        r2h = R2HProcess(r2h_binary, port, config_content=config)
+        try:
+            r2h.start()
+            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            assert status == 200
+            playlist = body.decode()
+
+            _, catchup_source = extract_catchup_source(playlist, "UTC Loop Channel")
+            assert "r2h-seek-tz" not in catchup_source
+            resolved_url = catchup_source.replace("{utc:YmdHMS}", "20261220080000")
+            resolved_url = resolved_url.replace("{utcend:YmdHMS}", "20261220083000")
+            status, _, _ = http_get(
+                "127.0.0.1",
+                port,
+                _absolute_url_to_path(resolved_url),
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "TestPlayer/1.0 TZ/UTC+8"},
+            )
+            assert status == 200
+            full_path = _get_upstream_path(upstream)
+            assert "playseek=20261220080000-20261220083000" in full_path, (
+                f"UTC playseek should not be shifted by the UA TZ/, got: {full_path}"
+            )
+
+            _, catchup_source = extract_catchup_source(playlist, "Explicit TZ Channel")
+            resolved_url = catchup_source.replace("{utc:YmdHMS}", "20261220080000")
+            resolved_url = resolved_url.replace("{utcend:YmdHMS}", "20261220083000")
+            status, _, _ = http_get(
+                "127.0.0.1",
+                port,
+                _absolute_url_to_path(resolved_url),
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "TestPlayer/1.0 TZ/UTC-5"},
+            )
+            assert status == 200
+            full_path = _get_upstream_path(upstream)
+            assert "playseek=20261220000000-20261220003000" in full_path, (
+                f"Explicit r2h-seek-tz=UTC+8 should still win over the UA TZ/, got: {full_path}"
+            )
+        finally:
+            r2h.stop()
+            upstream.stop()
 
     def test_catchup_source_url_label_is_not_stripped(self, r2h_binary):
         """catchup-source should treat a trailing $label literally, not as a supported label suffix."""
