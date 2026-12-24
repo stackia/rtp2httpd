@@ -222,15 +222,6 @@ int mpeg_audio_decode_payload(
 }
 
 /*
- * Get the maximum number of samples per frame
- * This is useful for allocating output buffers
- */
-EXPORT
-int mpeg_audio_max_samples_per_frame(void) {
-    return MINIMP3_MAX_SAMPLES_PER_FRAME;
-}
-
-/*
  * Reset decoder state (incl. carry buffer)
  * Call this when seeking or switching streams
  */
