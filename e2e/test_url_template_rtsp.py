@@ -605,3 +605,34 @@ class TestRTSPQueryAppendOffsetAndFormat:
             )
         finally:
             rtsp.stop()
+
+    @pytest.mark.parametrize(
+        "fmt",
+        [
+            pytest.param("%Y%m%dT%H%M%S%%2B0800", id="basic-iso"),
+            pytest.param("%Y%m%d%H%M%S%%2B0800", id="compact"),
+            pytest.param("%Y%m%d%H%M%S%%20%%2B0800", id="xmltv"),
+            pytest.param("%Y-%m-%dT%H:%M:%S%%2B0800", id="extended-iso"),
+        ],
+    )
+    def test_hhmm_suffix_ignores_range_mode_tz(self, shared_r2h, fmt):
+        """A `±HHMM` suffix wins over both range(<TZ>) and UA TZ on the recent-clock path."""
+        rtsp = MockRTSPServer(num_packets=500)
+        rtsp.start()
+        try:
+            start_ts = int(time.time()) - 1500  # 25 min ago, within 1h window
+            seek = time.strftime(fmt, time.gmtime(start_ts + 8 * 3600))
+            stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}/stream?playseek={seek}&r2h-seek-mode=range(UTC%2B9/3600)",
+                read_bytes=4096,
+                timeout=_STREAM_TIMEOUT,
+                headers={"User-Agent": "TestPlayer/1.0 TZ/UTC-5"},
+            )
+
+            play_reqs = [r for r in rtsp.requests_detailed if r["method"] == "PLAY"]
+            expected_clock = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(start_ts))
+            assert play_reqs[0]["headers"].get("Range") == f"clock={expected_clock}-"
+        finally:
+            rtsp.stop()

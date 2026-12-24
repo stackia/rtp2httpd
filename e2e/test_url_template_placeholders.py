@@ -511,3 +511,89 @@ class TestSeekValueFormats:
             assert "playseek=20240101T210000+08:00-20240101T220000+08:00" in full_path, full_path
         finally:
             upstream.stop()
+
+    @pytest.mark.parametrize(
+        "begin, end",
+        [
+            pytest.param("20240101T200000%2B0800", "20240101T210000%2B0800", id="basic-iso"),
+            pytest.param("20240101200000%2B0800", "20240101210000%2B0800", id="compact"),
+            pytest.param("20240101200000+0800", "20240101210000+0800", id="compact-raw-plus"),
+            pytest.param("20240101200000%20%2B0800", "20240101210000%20%2B0800", id="xmltv"),
+            pytest.param("20240101200000%20+0800", "20240101210000%20+0800", id="xmltv-raw-plus"),
+            pytest.param("2024-01-01T20:00:00%2B0800", "2024-01-01T21:00:00%2B0800", id="extended-iso"),
+            pytest.param("20240101T063000-0530", "20240101T073000-0530", id="basic-iso-negative"),
+            pytest.param("20240101063000-0530", "20240101073000-0530", id="compact-negative"),
+            pytest.param("20240101063000%20-0530", "20240101073000%20-0530", id="xmltv-negative"),
+            pytest.param("2024-01-01T06:30:00-0530", "2024-01-01T07:30:00-0530", id="extended-iso-negative"),
+        ],
+    )
+    def test_hhmm_tz_suffix_converts_to_utc(self, shared_r2h, begin, end):
+        """Every `±HHMM` notation resolves to the same UTC instants, ignoring the UA TZ."""
+        expected_path = "/path/20240101120000/20240101130000/file.m3u8"
+        upstream = _make_upstream(expected_path)
+        upstream.start()
+        try:
+            url = (
+                f"/http/127.0.0.1:{upstream.port}/path/${{(b)yyyyMMddHHmmss|UTC}}/${{(e)yyyyMMddHHmmss|UTC}}/file.m3u8"
+                f"?playseek={begin}-{end}"
+            )
+            status, _, _ = http_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                url,
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "TestPlayer/1.0 TZ/UTC+9"},
+            )
+            assert status == 200
+            assert _get_upstream_path(upstream) == expected_path
+        finally:
+            upstream.stop()
+
+    @pytest.mark.parametrize(
+        "seek, expected",
+        [
+            pytest.param(
+                "20240101T200000%2B0800-20240101T210000%2B0800",
+                "20240101T210000+0800-20240101T220000+0800",
+                id="basic-iso",
+            ),
+            pytest.param(
+                "20240101200000%2B0800-20240101210000%2B0800",
+                "20240101210000+0800-20240101220000+0800",
+                id="compact",
+            ),
+            pytest.param(
+                "20240101200000%20%2B0800-20240101210000%20%2B0800",
+                "20240101210000%20+0800-20240101220000%20+0800",
+                id="xmltv",
+            ),
+            pytest.param(
+                "2024-01-01T20:00:00%2B0530-2024-01-01T21:00:00%2B0530",
+                "2024-01-01T21:00:00+0530-2024-01-01T22:00:00+0530",
+                id="extended-iso",
+            ),
+            # A lone negative suffix must not be split into a begin-end range.
+            pytest.param("20240101T200000-0530", "20240101T210000-0530", id="basic-iso-single-negative"),
+            pytest.param("20240101200000-0530", "20240101210000-0530", id="compact-single-negative"),
+            pytest.param("20240101200000%20-0530", "20240101210000%20-0530", id="xmltv-single-negative"),
+            pytest.param("2024-01-01T20:00:00-0530", "2024-01-01T21:00:00-0530", id="extended-iso-single-negative"),
+            pytest.param("20240101200000-0530-", "20240101210000-0530-", id="compact-open-ended-negative"),
+        ],
+    )
+    def test_hhmm_tz_suffix_is_preserved_with_seek_offset(self, shared_r2h, seek, expected):
+        """`r2h-seek-offset` shifts the clock in the original zone and keeps the suffix notation."""
+        upstream = _make_upstream("/stream/live.m3u8")
+        upstream.start()
+        try:
+            url = f"/http/127.0.0.1:{upstream.port}/stream/live.m3u8?playseek={seek}&r2h-seek-offset=3600"
+            status, _, _ = http_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                url,
+                timeout=_TIMEOUT,
+                headers={"User-Agent": "TestPlayer/1.0 TZ/UTC+9"},
+            )
+            assert status == 200
+            assert _get_upstream_path(upstream) == f"/stream/live.m3u8?playseek={expected}"
+        finally:
+            upstream.stop()

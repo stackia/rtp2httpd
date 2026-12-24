@@ -136,6 +136,58 @@ int timezone_format_time_yyyyMMddHHmmss(const struct tm *utc_time, char *output_
   return 0;
 }
 
+/*
+ * Parse a numeric time zone suffix (±HH:MM or ±HHMM) spanning the rest of str.
+ * suffix_out receives the suffix in the same notation as the input.
+ */
+static int parse_numeric_tz_suffix(const char *str, int *offset_seconds, char *suffix_out, size_t suffix_size) {
+  int hours;
+  int minutes;
+  int is_compact;
+
+  if (*str != '+' && *str != '-')
+    return -1;
+
+  is_compact = strlen(str) == 5 && strspn(str + 1, "0123456789") == 4;
+  if (sscanf(str + 1, is_compact ? "%2d%2d" : "%2d:%2d", &hours, &minutes) != 2)
+    return -1;
+
+  if (hours < 0 || hours > TIMEZONE_MAX_OFFSET_HOURS || minutes < 0 || minutes > 59)
+    return -1;
+
+  *offset_seconds = (*str == '-' ? -1 : 1) * (hours * 3600 + minutes * 60);
+  snprintf(suffix_out, suffix_size, is_compact ? "%c%02d%02d" : "%c%02d:%02d", *str, hours, minutes);
+  return 0;
+}
+
+/*
+ * Match yyyyMMddHHmmss, optionally followed by "GMT" or by ±HHMM with an
+ * optional separating space (the XMLTV notation). Returns 1 on match.
+ */
+static int match_compact_time(const char *input_time, int *has_timezone, int *timezone_offset) {
+  const char *suffix;
+  char normalized[8];
+
+  *has_timezone = 0;
+  *timezone_offset = 0;
+
+  if (strspn(input_time, "0123456789") != 14)
+    return 0;
+
+  suffix = input_time + 14;
+  if (*suffix == '\0')
+    return 1;
+
+  *has_timezone = 1;
+  if (strcmp(suffix, "GMT") == 0)
+    return 1;
+
+  if (*suffix == ' ')
+    suffix++;
+  return strlen(suffix) == 5 && strspn(suffix + 1, "0123456789") == 4 &&
+         parse_numeric_tz_suffix(suffix, timezone_offset, normalized, sizeof(normalized)) == 0;
+}
+
 static int is_basic_iso8601_format(const char *input_time) {
   size_t input_len;
 
@@ -210,23 +262,12 @@ static int timezone_parse_basic_iso8601(const char *iso_str, struct tm *tm_out, 
   }
 
   if (*p == '+' || *p == '-') {
-    int tz_sign = (*p == '+') ? 1 : -1;
-    int tz_hours = 0;
-    int tz_minutes = 0;
-
-    if (sscanf(p + 1, "%2d:%2d", &tz_hours, &tz_minutes) != 2) {
-      logger(LOG_ERROR, "Timezone: Failed to parse basic ISO 8601 timezone offset: %s", p);
-      return -1;
-    }
-
-    if (tz_hours > 14 || tz_minutes < 0 || tz_minutes > 59) {
+    if (parse_numeric_tz_suffix(p, timezone_offset_out, timezone_suffix_out, suffix_size) != 0) {
       logger(LOG_ERROR, "Timezone: Invalid basic ISO 8601 timezone offset: %s", p);
       return -1;
     }
 
     *has_timezone_out = 1;
-    *timezone_offset_out = tz_sign * (tz_hours * 3600 + tz_minutes * 60);
-    snprintf(timezone_suffix_out, suffix_size, "%c%02d:%02d", *p, tz_hours, tz_minutes);
     return 0;
   }
 
@@ -240,8 +281,8 @@ static int timezone_parse_basic_iso8601(const char *iso_str, struct tm *tm_out, 
 
 /*
  * Convert time string with timezone offset to UTC (preserving original format)
- * Supports: Unix timestamp, yyyyMMddHHmmss, yyyyMMddHHmmssGMT, ISO 8601 (all
- * variants)
+ * Supports: Unix timestamp, yyyyMMddHHmmss (optionally with GMT or ±HHMM),
+ * ISO 8601 (all variants)
  */
 int timezone_convert_time_with_offset(const char *input_time, int tz_offset_seconds, int additional_offset_seconds,
                                       char *output_time, size_t output_size) {
@@ -250,6 +291,8 @@ int timezone_convert_time_with_offset(const char *input_time, int tz_offset_seco
   int year, month, day, hour, min, sec;
   size_t input_len;
   size_t digit_count;
+  int has_embedded_tz;
+  int embedded_tz_offset;
   char temp_time[32];
 
   /* Validate inputs */
@@ -283,12 +326,8 @@ int timezone_convert_time_with_offset(const char *input_time, int tz_offset_seco
     return 0;
   }
 
-  /* Format 2: yyyyMMddHHmmss and yyyyMMddHHmmssGMT (14 digits, optionally
-   * followed by "GMT") */
-  if ((input_len == 14 && digit_count == 14) ||
-      (input_len == 17 && digit_count == 14 && strcmp(input_time + 14, "GMT") == 0)) {
-    int has_gmt_suffix = (input_len == 17);
-
+  /* Format 2: yyyyMMddHHmmss, optionally followed by GMT or ±HHMM */
+  if (match_compact_time(input_time, &has_embedded_tz, &embedded_tz_offset)) {
     /* Parse the time string (first 14 digits) */
     if (sscanf(input_time, "%4d%2d%2d%2d%2d%2d", &year, &month, &day, &hour, &min, &sec) != 6) {
       logger(LOG_ERROR, "Timezone: Failed to parse time string: %s", input_time);
@@ -338,11 +377,12 @@ int timezone_convert_time_with_offset(const char *input_time, int tz_offset_seco
       return -1;
     }
 
-    /* The GMT suffix marks the value as already in UTC, so any caller-supplied
-     * tz_offset_seconds (UA TZ or r2h-seek-mode TZ) must be ignored — same
-     * contract as ISO-8601 with a Z / ±HH:MM suffix. r2h-seek-offset still
-     * applies because it is a deliberate per-request shift, not a TZ override. */
-    if (!has_gmt_suffix) {
+    /* A GMT / ±HHMM suffix makes the value self-contained, so any
+     * caller-supplied tz_offset_seconds (UA TZ or r2h-seek-mode TZ) must be
+     * ignored — same contract as ISO-8601 with a Z / ±HH:MM suffix.
+     * r2h-seek-offset still applies because it is a deliberate per-request
+     * shift, not a TZ override. */
+    if (!has_embedded_tz) {
       timestamp -= tz_offset_seconds;
     }
     timestamp += additional_offset_seconds;
@@ -359,24 +399,15 @@ int timezone_convert_time_with_offset(const char *input_time, int tz_offset_seco
       return -1;
     }
 
-    /* Add GMT suffix back if original had it */
-    if (has_gmt_suffix) {
-      snprintf(output_time, output_size, "%sGMT", temp_time);
-      logger(LOG_DEBUG, "Timezone: yyyyMMddHHmmssGMT '%s' (treated as UTC) + seek offset %d = '%s'", input_time,
-             additional_offset_seconds, output_time);
-    } else {
-      strncpy(output_time, temp_time, output_size - 1);
-      output_time[output_size - 1] = '\0';
-      logger(LOG_DEBUG,
-             "Timezone: yyyyMMddHHmmss '%s' (TZ offset %d) + seek offset %d = "
-             "'%s'",
-             input_time, -tz_offset_seconds, additional_offset_seconds, output_time);
-    }
+    /* Keep the original suffix, if any */
+    snprintf(output_time, output_size, "%s%s", temp_time, input_time + 14);
+    logger(LOG_DEBUG, "Timezone: yyyyMMddHHmmss '%s' (TZ offset %d) + seek offset %d = '%s'", input_time,
+           has_embedded_tz ? embedded_tz_offset : -tz_offset_seconds, additional_offset_seconds, output_time);
 
     return 0;
   }
 
-  /* Format 3: basic ISO 8601 (YYYYMMDDTHHMMSS[Z|+HH:MM|-HH:MM]) */
+  /* Format 3: basic ISO 8601 (YYYYMMDDTHHMMSS[Z|±HH:MM|±HHMM]) */
   if (is_basic_iso8601_format(input_time)) {
     struct tm tm;
     int has_timezone;
@@ -579,28 +610,12 @@ int timezone_parse_iso8601(const char *iso_str, struct tm *tm_out, int *millisec
     strncpy(tz_suffix, "Z", sizeof(tz_suffix) - 1);
     tz_suffix[sizeof(tz_suffix) - 1] = '\0';
   } else if (*p == '+' || *p == '-') {
-    /* Timezone offset: ±HH:MM */
-    int tz_sign = (*p == '+') ? 1 : -1;
-    int tz_hours, tz_minutes;
-    char colon;
-
-    if (sscanf(p, "%3d:%2d", &tz_hours, &tz_minutes) == 2 ||
-        sscanf(p, "%3d%c%2d", &tz_hours, &colon, &tz_minutes) == 3) {
-      /* Validate timezone offset */
-      if (abs(tz_hours) > 14 || tz_minutes < 0 || tz_minutes > 59) {
-        logger(LOG_ERROR, "Timezone: Invalid timezone offset in ISO 8601: %s", p);
-        return -1;
-      }
-
-      has_timezone = 1;
-      timezone_offset = tz_sign * (abs(tz_hours) * 3600 + tz_minutes * 60);
-
-      /* Save original timezone suffix */
-      snprintf(tz_suffix, sizeof(tz_suffix), "%c%02d:%02d", *p, abs(tz_hours), tz_minutes);
-    } else {
-      logger(LOG_ERROR, "Timezone: Failed to parse timezone offset: %s", p);
+    /* Timezone offset: ±HH:MM or ±HHMM */
+    if (parse_numeric_tz_suffix(p, &timezone_offset, tz_suffix, sizeof(tz_suffix)) != 0) {
+      logger(LOG_ERROR, "Timezone: Invalid timezone offset in ISO 8601: %s", p);
       return -1;
     }
+    has_timezone = 1;
   } else if (*p == '\0') {
     /* No timezone information */
     has_timezone = 0;
@@ -641,6 +656,8 @@ int timezone_parse_to_utc(const char *input_time, int tz_offset_seconds, int add
   int year, month, day, hour, min, sec;
   size_t input_len;
   size_t digit_count;
+  int has_embedded_tz;
+  int embedded_tz_offset;
 
   if (!input_time || !out_utc) {
     logger(LOG_ERROR, "Timezone: NULL pointer in timezone_parse_to_utc");
@@ -658,11 +675,8 @@ int timezone_parse_to_utc(const char *input_time, int tz_offset_seconds, int add
     return 0;
   }
 
-  /* Format 2: yyyyMMddHHmmss or yyyyMMddHHmmssGMT */
-  if ((input_len == 14 && digit_count == 14) ||
-      (input_len == 17 && digit_count == 14 && strcmp(input_time + 14, "GMT") == 0)) {
-    int has_gmt_suffix = (input_len == 17);
-
+  /* Format 2: yyyyMMddHHmmss, optionally followed by GMT or ±HHMM */
+  if (match_compact_time(input_time, &has_embedded_tz, &embedded_tz_offset)) {
     if (sscanf(input_time, "%4d%2d%2d%2d%2d%2d", &year, &month, &day, &hour, &min, &sec) != 6) {
       return -1;
     }
@@ -681,11 +695,9 @@ int timezone_parse_to_utc(const char *input_time, int tz_offset_seconds, int add
     if (timestamp == -1)
       return -1;
 
-    /* GMT suffix is a self-contained UTC marker — same contract as
-     * ISO-8601 Z / ±HH:MM. Skip the caller-supplied tz_offset_seconds. */
-    if (!has_gmt_suffix) {
-      timestamp -= tz_offset_seconds;
-    }
+    /* An embedded zone wins over the caller-supplied tz_offset_seconds — same
+     * contract as ISO-8601 Z / ±HH:MM. */
+    timestamp -= has_embedded_tz ? embedded_tz_offset : tz_offset_seconds;
     timestamp += additional_offset_seconds;
     *out_utc = timestamp;
     return 0;

@@ -90,6 +90,8 @@ int timezone_format_time_yyyyMMddHHmmss(const struct tm *utc_time, char *output_
  * - Unix timestamp (e.g., "1696089600")
  * - yyyyMMddHHmmss (e.g., "20250930150000")
  * - yyyyMMddHHmmssGMT (e.g., "20250930150000GMT")
+ * - yyyyMMddHHmmss±HHMM, optionally space-separated (e.g.,
+ *   "20250930150000+0800", "20250930150000 +0800")
  * - ISO 8601 (all variants with/without timezone, with/without milliseconds)
  *
  * Format detection is automatic. Output preserves input format.
