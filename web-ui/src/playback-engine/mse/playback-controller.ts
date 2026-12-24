@@ -6,7 +6,7 @@ import type { MSEPlaybackController, PlayerSegment } from "../types";
 import Log from "../utils/logger";
 import type { WorkerCommand, WorkerEvent } from "../worker/messages";
 import TransmuxWorker from "../worker/transmux-worker.ts?worker&inline";
-import { setupLiveSync } from "./live-sync";
+import { extraLatencyForOutputLag, setupLiveSync } from "./live-sync";
 import { createMediaSourceController, type MediaSourceController } from "./media-source";
 
 /** Check if a given time position is within any buffered range of the video element. */
@@ -211,13 +211,31 @@ export function createMSEPlaybackController(
     return { start: buffered.start(lastRange), end: buffered.end(lastRange) };
   }
 
+  function getOutputLagStatus() {
+    return pcmPlayer?.getOutputLagStatus() ?? null;
+  }
+
+  function extraLiveLatency(): number {
+    return extraLatencyForOutputLag(config, getOutputLagStatus()?.lag ?? 0);
+  }
+
+  function startLiveSync(): void {
+    destroyLiveSync = setupLiveSync(
+      video,
+      config,
+      getLiveEdgeLatency,
+      () => !startupRateControlActive,
+      getOutputLagStatus,
+    );
+  }
+
   function getContinuousLiveTsGoLiveTarget(): number | null {
     const range = getLastBufferedRange();
     if (!range) {
       return null;
     }
 
-    const target = range.end - config.liveSyncTargetLatency;
+    const target = range.end - config.liveSyncTargetLatency - extraLiveLatency();
 
     if (target < range.start || target > range.end) {
       return null;
@@ -231,7 +249,7 @@ export function createMSEPlaybackController(
       return true;
     }
 
-    const target = Math.max(range.start, range.end - config.liveSyncTargetLatency);
+    const target = Math.max(range.start, range.end - config.liveSyncTargetLatency - extraLiveLatency());
     return video.currentTime >= target - LIVE_STATE_TOLERANCE && video.currentTime <= range.end + LIVE_STATE_TOLERANCE;
   }
 
@@ -261,7 +279,7 @@ export function createMSEPlaybackController(
       if (!liveSessionAnchor) {
         return true;
       }
-      return lagBehindLiveEdge(liveSessionAnchor, video.currentTime) < LIVE_STATE_TOLERANCE;
+      return lagBehindLiveEdge(liveSessionAnchor, video.currentTime) < LIVE_STATE_TOLERANCE + extraLiveLatency();
     }
     return false;
   }
@@ -458,7 +476,7 @@ export function createMSEPlaybackController(
 
   function initLiveHelpers(): void {
     if (!destroyLiveSync && liveSyncEnabled) {
-      destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency, () => !startupRateControlActive);
+      startLiveSync();
     }
   }
 
@@ -545,7 +563,7 @@ export function createMSEPlaybackController(
     setLiveSync(enabled: boolean) {
       if (enabled && !destroyLiveSync) {
         liveSyncEnabled = true;
-        destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency, () => !startupRateControlActive);
+        startLiveSync();
       } else if (!enabled && destroyLiveSync) {
         liveSyncEnabled = false;
         destroyLiveSync();

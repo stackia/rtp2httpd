@@ -14,3 +14,11 @@ This directory contains the media playback engine used by the web player. Its pu
 - `wasm/`: bundled native sources and WebAssembly artifacts.
 
 Dependencies should flow from `backends/` into the implementation modules. Private implementation modules must not import UI components, and code outside the engine should use `index.ts` unless it needs a documented timeline helper.
+
+## Software-decoded audio sync
+
+`video.currentTime` is the position on screen, while `AudioContext.currentTime` runs ahead of what is heard by the output lag: device buffers, Bluetooth, or about 2 s for AirPlay. `audio/output-lag.ts` measures that lag and `audio/pcm-audio-player.ts` schedules PCM ahead of the video by the same amount.
+
+- The lag can only be compensated with PCM that is already buffered. During startup the player slows the video until enough has arrived; during live playback `mse/live-sync.ts` raises its target latency and slows the video slightly. Until then audio plays continuously, late by the remainder.
+- iOS routes audio through a `MediaStream` and an `<audio>` element, which keeps it playing in Silent Mode and in the background. WebKit suspends a context connected to `destination` in the background, unless the page sets `navigator.audioSession.type`. The detour adds a few tens of milliseconds that `outputLatency` does not include.
+- Safari before 18.4 has no `outputLatency`, and its output timestamp describes the render position, so the device and route latency stays uncompensated there. Newer Safari versions refresh `outputLatency` when the audio session is activated or its sample rate or buffer size changes, not on every route change.

@@ -18,6 +18,14 @@
  *    live-sync playbackRate (pitch preserved) and small drift converges
  *    smoothly. Large discontinuities trigger a hard resync with short fades.
  *
+ *  - Output lag compensation: scheduled audio is heard later than the context
+ *    clock says (Bluetooth, AirPlay, device buffers), while video.currentTime
+ *    is what is on screen. Anchors and drift include that lag, so PCM runs
+ *    ahead of the video in the scheduling chain. Drift is predicted for the end
+ *    of the chain. The audible position would react to a correction only after
+ *    everything scheduled plus the lag, and the loop would oscillate. Lag the
+ *    buffered PCM cannot cover is left uncompensated rather than underrunning.
+ *
  *  - Stream timestamps arrive from the worker already normalized to the MSE
  *    timeline (same space as video.currentTime), using the remuxer dts base.
  */
@@ -25,6 +33,7 @@
 import { isIOS } from "../../lib/platform";
 import type { PlayerConfig } from "../config";
 import Log from "../utils/logger";
+import { anchorPosition, chainEndDrift, lagShortfall, OutputLagTracker } from "./output-lag";
 import { type Stretcher, WasmStretcher } from "./wasm-stretcher";
 
 const TAG = "PCMAudioPlayer";
@@ -91,6 +100,12 @@ const STARTUP_MINIMUM_LEAD_SEC = 0.096;
 const STARTUP_VIDEO_PLAYBACK_RATE = 0.0625;
 /** Do not leave a stream silently waiting forever when startup cannot be aligned. */
 const STARTUP_SYNC_TIMEOUT_MS = 4000;
+/** How long startup may keep video slowed to buffer PCM for the output lag. Covers
+ *  AirPlay (~2 s); afterwards playback starts with the lag partly uncompensated. */
+const STARTUP_LAG_WAIT_MS = 2500;
+/** How fast uncompensated lag is taken back (seconds per second) once PCM allows it.
+ *  Slow enough to ride out segment-sized swings of the buffered duration. */
+const SHORTFALL_RELEASE_RATE = 0.1;
 
 /**
  * Lifecycle-driven sync state. The drift control loop and hard resync only run
@@ -119,10 +134,7 @@ interface AudioChunk {
 
 interface ScheduledSpan {
   source: AudioBufferSourceNode;
-  ctxStart: number;
   ctxEnd: number;
-  streamStart: number;
-  streamEnd: number;
 }
 
 export class PCMAudioPlayer {
@@ -158,6 +170,12 @@ export class PCMAudioPlayer {
   // Output-side scheduling chain
   private nextStartTime = 0;
   private scheduledSpans: ScheduledSpan[] = [];
+
+  // Output lag compensation
+  private lagTracker = new OutputLagTracker();
+  /** Lag currently left uncompensated because the PCM is not buffered yet. */
+  private shortfall = 0;
+  private shortfallUpdatedAt = 0;
 
   // Drift control
   private driftEma = 0;
@@ -291,7 +309,7 @@ export class PCMAudioPlayer {
         if (this.startupSyncState === "waiting" || this.startupSyncState === "slowing") {
           this.tryStartInitialSync();
         } else {
-          this.resyncFromBuffer(this.videoElement?.currentTime ?? 0);
+          this.resyncToVideo();
         }
       }
     };
@@ -467,6 +485,8 @@ export class PCMAudioPlayer {
           return;
         }
         this.stretcher = stretcher;
+        // Video moved on while the module loaded: select the start position again.
+        if (this.inputCursor === null) this.pendingChunks = [];
         this.pump();
       })
       .catch((err) => {
@@ -533,7 +553,7 @@ export class PCMAudioPlayer {
         if (this.syncState === "recovering" && this.inputCursor === null) {
           break;
         }
-        this.refillPendingFromBuffer(this.inputCursor ?? this.videoElement?.currentTime ?? 0);
+        this.refillPendingFromBuffer(this.inputCursor ?? this.syncTarget());
       }
       if (this.pendingChunks.length === 0) {
         break;
@@ -651,9 +671,9 @@ export class PCMAudioPlayer {
     // Chain survived (e.g. Android: AudioContext keeps running in background)
     // and is already close — keep it and let drift control absorb the rest,
     // instead of an audible rebuild on every tab switch.
-    const audioTime = this.audioStreamTimeNow();
-    if (audioTime !== null && Math.abs(audioTime - video.currentTime) < HARD_RESYNC_THRESHOLD) {
-      Log.v(TAG, `Recovery (${reason}): chain intact, drift ${(audioTime - video.currentTime).toFixed(3)}s`);
+    const drift = this.chainDrift();
+    if (drift !== null && Math.abs(drift) < HARD_RESYNC_THRESHOLD) {
+      Log.v(TAG, `Recovery (${reason}): chain intact, drift ${drift.toFixed(3)}s`);
       this.resetDriftState();
       this.softSyncUntil = (this.context?.currentTime ?? 0) + SOFT_SYNC_WINDOW_SEC;
       return;
@@ -663,7 +683,7 @@ export class PCMAudioPlayer {
     // Re-enter soft-sync so residual drift converges fast (±35%) instead of
     // lingering at the steady-state ±10% cap for many seconds.
     this.softSyncUntil = (this.context?.currentTime ?? 0) + SOFT_SYNC_WINDOW_SEC;
-    const anchored = this.resyncFromBuffer(video.currentTime);
+    const anchored = this.resyncToVideo();
     if (!anchored && this.audioBuffer.length > 0) {
       // Buffer exists but no longer covers the video position: the two sides
       // diverged past repair (e.g. long background stay). Rebuild the stream.
@@ -739,9 +759,15 @@ export class PCMAudioPlayer {
     this.startupSyncWaitStartedAt ??= now;
 
     const videoTime = video.currentTime;
-    const audioStartsAfterVideo = audioRange.start > videoTime + GAP_SNAP;
+    // Video runs at its normal rate again once anchored, so aim with that rate.
+    const rate = this.clampedRate(this.startupOriginalPlaybackRate ?? video.playbackRate);
+    const target = anchorPosition(videoTime, rate, CHAIN_RESTART_DELAY, this.outputLag());
+    const waitedMs = now - this.startupSyncWaitStartedAt;
+    const audioStartsAfterVideo = audioRange.start > target + GAP_SNAP;
     const futureAudioHasLead = audioRange.end - audioRange.start >= STARTUP_MINIMUM_LEAD_SEC - GAP_SNAP;
     const targetHasLead =
+      target >= audioRange.start - GAP_SNAP && target + STARTUP_MINIMUM_LEAD_SEC <= audioRange.end + GAP_SNAP;
+    const videoHasLead =
       videoTime >= audioRange.start - GAP_SNAP && videoTime + STARTUP_MINIMUM_LEAD_SEC <= audioRange.end + GAP_SNAP;
 
     if (audioStartsAfterVideo && futureAudioHasLead) {
@@ -757,15 +783,15 @@ export class PCMAudioPlayer {
       return;
     }
 
-    if (targetHasLead) {
+    if (targetHasLead || (videoHasLead && waitedMs >= STARTUP_LAG_WAIT_MS)) {
       this.startupSyncState = "anchoring";
       this.restoreStartupPlaybackRate();
       Log.i(
         TAG,
-        `Startup PCM caught video: target=${videoTime.toFixed(3)}s, ` +
+        `Startup PCM caught video: target=${target.toFixed(3)}s, video=${videoTime.toFixed(3)}s, ` +
           `buffer=${audioRange.start.toFixed(3)}-${audioRange.end.toFixed(3)}s`,
       );
-      if (!this.resyncFromBuffer(videoTime)) {
+      if (!this.resyncToVideo()) {
         this.startupSyncState = this.startupOriginalPlaybackRate === null ? "waiting" : "slowing";
       }
       return;
@@ -795,7 +821,7 @@ export class PCMAudioPlayer {
       video.playbackRate = STARTUP_VIDEO_PLAYBACK_RATE;
     }
 
-    if (now - this.startupSyncWaitStartedAt < STARTUP_SYNC_TIMEOUT_MS) return;
+    if (waitedMs < STARTUP_SYNC_TIMEOUT_MS) return;
 
     this.failStartupSync(
       `Startup sync failed: videoTime=${videoTime.toFixed(3)}s, ` +
@@ -888,7 +914,65 @@ export class PCMAudioPlayer {
       return;
     }
     Log.v(TAG, "Video playback resumed; resyncing PCM audio");
-    this.resyncFromBuffer(video.currentTime);
+    this.resyncToVideo();
+  }
+
+  // ==================== Output lag ====================
+
+  private clampedRate(rate = this.videoElement?.playbackRate): number {
+    return Math.min(2, Math.max(0.5, rate || 1));
+  }
+
+  /** Seconds between the context clock and what the listener hears. */
+  private outputLag(): number {
+    return this.context ? this.lagTracker.read(this.context, performance.now()) : 0;
+  }
+
+  /**
+   * The part of the output lag that can be compensated with the PCM received
+   * so far. `restart` drops the slow release: a new chain can start anywhere.
+   */
+  private compensatedLag(restart = false): number {
+    const lag = this.outputLag();
+    const now = performance.now();
+    const newest = this.audioBuffer[this.audioBuffer.length - 1];
+    const bufferedAhead = newest && this.videoElement ? newest.endTime - this.videoElement.currentTime : 0;
+    const missing = lagShortfall(lag, bufferedAhead, this.clampedRate(), CHAIN_RESTART_DELAY, STARTUP_MINIMUM_LEAD_SEC);
+    const released = this.shortfall - (SHORTFALL_RELEASE_RATE * (now - this.shortfallUpdatedAt)) / 1000;
+    this.shortfall = restart ? missing : Math.min(lag, Math.max(missing, released));
+    this.shortfallUpdatedAt = now;
+    return lag - this.shortfall;
+  }
+
+  /** Output lag, and the part of it that needs more buffered PCM to be compensated. */
+  getOutputLagStatus(): { lag: number; shortfall: number } {
+    // Without a running chain there is no PCM to wait for, only missing audio.
+    const running = this.syncState === "active" && this.nextStartTime > (this.context?.currentTime ?? 0);
+    return { lag: this.outputLag(), shortfall: running ? this.shortfall : 0 };
+  }
+
+  /** Stream position a chain started now has to begin with to be heard in sync. */
+  private syncTarget(): number {
+    const videoTime = this.videoElement?.currentTime ?? 0;
+    if (this.syncState !== "active") return videoTime;
+    const target = anchorPosition(videoTime, this.clampedRate(), CHAIN_RESTART_DELAY, this.compensatedLag(true));
+    // Never aim past PCM that covers the video position itself.
+    const newest = this.audioBuffer[this.audioBuffer.length - 1];
+    return newest ? Math.max(videoTime, Math.min(target, newest.endTime - STARTUP_MINIMUM_LEAD_SEC)) : target;
+  }
+
+  /** Drift at the end of the scheduled audio (positive = audio ahead), or null without a running chain. */
+  private chainDrift(): number | null {
+    const ctx = this.context;
+    const video = this.videoElement;
+    if (!ctx || !video || this.nextStartTime <= ctx.currentTime) return null;
+    return chainEndDrift(
+      { streamTime: this.outputStreamCursor, contextTime: this.nextStartTime },
+      ctx.currentTime,
+      video.currentTime,
+      this.clampedRate(),
+      this.compensatedLag(),
+    );
   }
 
   private anchor(time: number): void {
@@ -896,8 +980,7 @@ export class PCMAudioPlayer {
     // Feedforward the current playback rate immediately: waiting for the next
     // control tick would let drift build up through the scheduling pipeline
     // and re-trigger a hard resync when the video is in catch-up mode.
-    const rate = Math.min(2, Math.max(0.5, this.videoElement?.playbackRate || 1));
-    this.stretcher?.setRatio(rate);
+    this.stretcher?.setRatio(this.clampedRate());
     this.inputCursor = time;
     this.stretcherBase = time;
     this.outputStreamCursor = time;
@@ -927,12 +1010,14 @@ export class PCMAudioPlayer {
     let chainRestart = false;
     if (this.nextStartTime < ctxNow + 0.005) {
       // Chain (re)start: if the audio about to play is ahead of the video
-      // clock, delay the chain start so it lines up instead of drifting.
+      // clock, delay the chain start so it is heard in line instead of drifting.
       // Outside ACTIVE the video clock is not a reference — start immediately
       // and let the recovery anchor fix alignment.
-      const lead =
-        this.syncState === "active" && this.videoElement ? this.outputStreamCursor - this.videoElement.currentTime : 0;
-      this.nextStartTime = ctxNow + Math.max(CHAIN_RESTART_DELAY, Math.min(lead, 2));
+      const delay =
+        this.syncState === "active" && this.videoElement
+          ? (this.outputStreamCursor - this.videoElement.currentTime) / this.clampedRate() - this.compensatedLag()
+          : 0;
+      this.nextStartTime = ctxNow + Math.max(CHAIN_RESTART_DELAY, delay);
       chainRestart = true;
     }
 
@@ -954,10 +1039,7 @@ export class PCMAudioPlayer {
 
     this.scheduledSpans.push({
       source,
-      ctxStart: this.nextStartTime,
       ctxEnd: this.nextStartTime + buffer.duration,
-      streamStart: this.outputStreamCursor,
-      streamEnd,
     });
     this.nextStartTime += buffer.duration;
     this.outputStreamCursor = streamEnd;
@@ -996,22 +1078,6 @@ export class PCMAudioPlayer {
       } catch (_e) {}
       this.scheduledSpans.shift();
     }
-  }
-
-  /** Stream time currently being played, derived from the scheduling chain. */
-  private audioStreamTimeNow(): number | null {
-    const ctx = this.context;
-    if (!ctx || this.scheduledSpans.length === 0) {
-      return null;
-    }
-    const ctxNow = ctx.currentTime;
-    for (const span of this.scheduledSpans) {
-      if (ctxNow >= span.ctxStart && ctxNow < span.ctxEnd) {
-        const f = (ctxNow - span.ctxStart) / (span.ctxEnd - span.ctxStart);
-        return span.streamStart + f * (span.streamEnd - span.streamStart);
-      }
-    }
-    return null; // before the chain starts or after it drained
   }
 
   private cancelChain(smooth = false): void {
@@ -1068,21 +1134,13 @@ export class PCMAudioPlayer {
       return "skipped";
     }
 
-    const audioTime = this.audioStreamTimeNow();
-    if (audioTime === null) {
-      // Chain idle: if nothing is pending but the seek buffer covers the
-      // current position (e.g. after resume), rebuild from it.
-      if (this.pendingChunks.length === 0 && this.scheduledSpans.length === 0 && this.audioBuffer.length > 0) {
-        const target = video.currentTime;
-        const idx = this.findChunkIndexByTime(target);
-        if (idx >= 0 && this.audioBuffer[this.audioBuffer.length - 1].endTime > target + 0.1) {
-          return this.resyncFromBuffer(target) ? "pumped" : "skipped";
-        }
-      }
+    const drift = this.chainDrift();
+    if (drift === null) {
+      // Not started or drained: pump continues at the input cursor, or anchors
+      // at the video position when there is none.
       return "skipped";
     }
 
-    const drift = audioTime - video.currentTime;
     if (this.hasDriftEma) {
       this.driftEma = this.driftEma + DRIFT_EMA_ALPHA * (drift - this.driftEma);
     } else {
@@ -1092,12 +1150,12 @@ export class PCMAudioPlayer {
 
     if (Math.abs(drift) > HARD_RESYNC_THRESHOLD) {
       Log.v(TAG, `Emergency hard resync: drift=${drift.toFixed(3)}s`);
-      return this.resyncFromBuffer(video.currentTime) ? "pumped" : "skipped";
+      return this.resyncToVideo() ? "pumped" : "skipped";
     }
 
     // Rate matching: follow video.playbackRate, correct residual drift.
     // Positive drift = audio ahead → slow down (smaller ratio).
-    const rate = Math.min(2, Math.max(0.5, video.playbackRate || 1));
+    const rate = this.clampedRate();
     const softSyncActive = ctx.currentTime < this.softSyncUntil || Math.abs(this.driftEma) > SOFT_SYNC_EXIT_DRIFT;
     const correctionDrift = softSyncActive ? drift : this.driftEma;
     const correctionMax = softSyncActive ? SOFT_SYNC_RATIO_DRIFT_MAX : RATIO_DRIFT_MAX;
@@ -1116,7 +1174,8 @@ export class PCMAudioPlayer {
       this.driftLogCounter = 0;
       Log.v(
         TAG,
-        `A/V drift=${(this.driftEma * 1000).toFixed(1)}ms, rate=${rate}, stretch ratio=${ratio.toFixed(4)}, mode=${this.wsolaBypassActive ? "bypass" : softSyncActive ? "soft" : "steady"}`,
+        `A/V drift=${(this.driftEma * 1000).toFixed(1)}ms, output lag=${(this.outputLag() * 1000).toFixed(1)}ms` +
+          `${this.shortfall > 0 ? ` (${(this.shortfall * 1000).toFixed(1)}ms uncompensated)` : ""}, rate=${rate}, stretch ratio=${ratio.toFixed(4)}, mode=${this.wsolaBypassActive ? "bypass" : softSyncActive ? "soft" : "steady"}`,
       );
     }
     return "updated";
@@ -1226,7 +1285,7 @@ export class PCMAudioPlayer {
    *  Outside ACTIVE, video.currentTime may be frozen (background free-run —
    *  exactly the case motivating this state), so it must not be the fallback
    *  reference: that would stop advancing and let the buffer grow unbounded.
-   *  Prefer the live audio playhead, then the newest buffered timestamp —
+   *  Prefer the end of the scheduled audio, then the newest buffered timestamp —
    *  both keep advancing as data arrives even if every clock is stalled. */
   private cleanupBuffer(): void {
     if (this.audioBuffer.length === 0 || !this.videoElement) return;
@@ -1234,7 +1293,9 @@ export class PCMAudioPlayer {
     const referenceTime =
       this.syncState === "active"
         ? this.videoElement.currentTime
-        : (this.audioStreamTimeNow() ?? this.audioBuffer[this.audioBuffer.length - 1].endTime);
+        : this.nextStartTime > (this.context?.currentTime ?? 0)
+          ? this.outputStreamCursor
+          : this.audioBuffer[this.audioBuffer.length - 1].endTime;
 
     if (referenceTime - this.audioBuffer[0].time < this.config.bufferCleanupMaxBackward) return;
 
@@ -1308,6 +1369,11 @@ export class PCMAudioPlayer {
     return true;
   }
 
+  /** Rebuild the chain so that it is heard at the current video position. */
+  private resyncToVideo(): boolean {
+    return this.resyncFromBuffer(this.syncTarget());
+  }
+
   private onVideoSeeking(): void {
     this.isBuffering = false;
     this.cancelChain();
@@ -1324,15 +1390,14 @@ export class PCMAudioPlayer {
 
   private onVideoSeeked(): void {
     if (!this.videoElement) return;
-    const targetTime = this.videoElement.currentTime;
 
-    Log.v(TAG, `Video seeked to ${targetTime.toFixed(3)}, resyncing audio`);
+    Log.v(TAG, `Video seeked to ${this.videoElement.currentTime.toFixed(3)}, resyncing audio`);
     this.isSeeking = false;
     // A completed seek makes video.currentTime authoritative in any state.
     if (this.syncState === "recovering") {
       this.setSyncState(document.visibilityState === "hidden" ? "background" : "active");
     }
-    this.resyncFromBuffer(targetTime);
+    this.resyncToVideo();
   }
 
   // ==================== Playback Control ====================
@@ -1352,7 +1417,7 @@ export class PCMAudioPlayer {
         if (this.startupSyncState === "waiting" || this.startupSyncState === "slowing") {
           this.tryStartInitialSync();
         } else {
-          this.resyncFromBuffer(video.currentTime);
+          this.resyncToVideo();
         }
       }
     }
