@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDefaultConfig } from "../config";
 import { setupLiveSync } from "../mse/live-sync";
+import { resetIdleAudioOutputForTesting } from "./audio-output";
 import { resetLastKnownLagForTesting } from "./output-lag";
 import { PCMAudioPlayer } from "./pcm-audio-player";
 
@@ -54,6 +55,12 @@ interface Source {
 class FakeAudioContext {
   static latency = 0.03;
   static current: FakeAudioContext;
+  static created = 0;
+  /** Time a state change takes, during which `state` still shows the old value. */
+  static transitionMs = 0;
+  /** Autoplay policy: resume() stays pending. */
+  static blocked = false;
+  frozen = false;
   state = "running";
   sampleRate = RATE;
   destination = {};
@@ -65,6 +72,11 @@ class FakeAudioContext {
 
   constructor(readonly options?: AudioContextOptions) {
     FakeAudioContext.current = this;
+    FakeAudioContext.created++;
+    if (FakeAudioContext.blocked) this.state = "suspended";
+  }
+  createMediaStreamDestination() {
+    return { stream: {} };
   }
   get outputLatency() {
     return this.state === "running" ? FakeAudioContext.latency : 0;
@@ -94,19 +106,29 @@ class FakeAudioContext {
     };
   }
   async resume() {
+    if (FakeAudioContext.blocked) return new Promise<void>(() => {});
+    await this.transition();
     this.setState("running");
   }
   async suspend() {
+    await this.transition();
     this.setState("suspended");
   }
-  async close() {}
-  private setState(state: string) {
+  async close() {
+    this.state = "closed";
+  }
+  private async transition() {
+    if (FakeAudioContext.transitionMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, FakeAudioContext.transitionMs));
+    }
+  }
+  setState(state: string) {
     if (this.state === state) return;
     this.state = state;
     this.onstatechange?.();
   }
   advance(seconds: number) {
-    if (this.state !== "running") return;
+    if (this.state !== "running" || this.frozen) return;
     const at = this.currentTime;
     const indexIn = (s: Source) => Math.floor((at - s.start) * RATE + 1e-6);
     const playing = this.sources.find((s) => at < s.stop && indexIn(s) >= 0 && indexIn(s) < s.samples.length);
@@ -114,6 +136,7 @@ class FakeAudioContext {
     this.currentTime += seconds;
   }
   heard(): number | null {
+    if (this.state !== "running") return null;
     const at = this.currentTime - FakeAudioContext.latency;
     let last: number | null = null;
     for (let i = this.rendered.length - 1; i >= 0; i--) {
@@ -134,6 +157,8 @@ class FakeVideo extends EventTarget {
   volume = 1;
   muted = false;
   playbackRate = 1;
+  error: object | null = null;
+  webkitPresentationMode = "inline";
   pause() {
     this.paused = true;
     this.dispatchEvent(new Event("pause"));
@@ -141,6 +166,23 @@ class FakeVideo extends EventTarget {
   play() {
     this.paused = false;
     this.dispatchEvent(new Event("play"));
+  }
+}
+
+class FakeAudioElement {
+  static current: FakeAudioElement | null = null;
+  paused = true;
+  volume = 1;
+  srcObject: unknown = null;
+  constructor() {
+    FakeAudioElement.current = this;
+  }
+  setAttribute() {}
+  async play() {
+    this.paused = false;
+  }
+  pause() {
+    this.paused = true;
   }
 }
 
@@ -156,7 +198,11 @@ class Simulation {
   failed = vi.fn();
   private elapsed = 0;
 
-  constructor(readonly buffered: number) {
+  constructor(
+    readonly buffered: number,
+    video: Partial<FakeVideo> = {},
+  ) {
+    Object.assign(this.video, video);
     this.edge = 0;
     players.push(this.player);
     void this.player.init();
@@ -203,28 +249,43 @@ function maxAbs(offsets: (number | null)[]): number {
   return Math.max(...offsets.map((o) => (o === null ? Number.POSITIVE_INFINITY : Math.abs(o))));
 }
 
+const documentStub = Object.assign(new EventTarget(), {
+  visibilityState: "visible",
+  pictureInPictureElement: null as FakeVideo | null,
+  documentElement: { dataset: { playerPlatform: "desktop" } },
+  createElement: () => new FakeAudioElement(),
+});
+
+function setVisibility(state: "visible" | "hidden") {
+  documentStub.visibilityState = state;
+  documentStub.dispatchEvent(new Event("visibilitychange"));
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(100_000);
+  resetLastKnownLagForTesting();
+  FakeAudioContext.latency = 0.03;
+  FakeAudioContext.created = 0;
+  FakeAudioContext.transitionMs = 0;
+  FakeAudioContext.blocked = false;
+  FakeAudioElement.current = null;
+  documentStub.visibilityState = "visible";
+  documentStub.pictureInPictureElement = null;
+  documentStub.documentElement.dataset.playerPlatform = "desktop";
+  vi.stubGlobal("document", documentStub);
+  vi.stubGlobal("AudioContext", FakeAudioContext);
+  vi.stubGlobal("HTMLMediaElement", { HAVE_FUTURE_DATA: 3 });
+});
+
+afterEach(() => {
+  for (const player of players.splice(0)) player.destroy();
+  resetIdleAudioOutputForTesting();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 describe("PCMAudioPlayer output lag compensation", () => {
-  const documentStub = Object.assign(new EventTarget(), {
-    visibilityState: "visible",
-    documentElement: { dataset: { playerPlatform: "desktop" } },
-  });
-
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(100_000);
-    resetLastKnownLagForTesting();
-    documentStub.visibilityState = "visible";
-    vi.stubGlobal("document", documentStub);
-    vi.stubGlobal("AudioContext", FakeAudioContext);
-    vi.stubGlobal("HTMLMediaElement", { HAVE_FUTURE_DATA: 3 });
-  });
-
-  afterEach(() => {
-    for (const player of players.splice(0)) void player.destroy();
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-  });
-
   it.each([0.03, 0.25, 0.8, 2])("is heard in sync with a %f s output lag", async (latency) => {
     FakeAudioContext.latency = latency;
     const sim = new Simulation(3);
@@ -272,11 +333,9 @@ describe("PCMAudioPlayer output lag compensation", () => {
     await sim.run(0.5);
     expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
 
-    documentStub.visibilityState = "hidden";
-    documentStub.dispatchEvent(new Event("visibilitychange"));
+    setVisibility("hidden");
     await sim.run(3);
-    documentStub.visibilityState = "visible";
-    documentStub.dispatchEvent(new Event("visibilitychange"));
+    setVisibility("visible");
     await sim.run(4);
     expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
     expect(sim.failed).not.toHaveBeenCalled();
@@ -331,5 +390,203 @@ describe("PCMAudioPlayer output lag compensation", () => {
     // Within the hysteresis of the slowdown.
     expect(maxAbs(await sim.run(5))).toBeLessThan(0.06);
     stop();
+  });
+});
+
+describe("PCMAudioPlayer play state", () => {
+  const context = () => FakeAudioContext.current;
+  const element = () => FakeAudioElement.current as FakeAudioElement;
+  const audible = (offsets: (number | null)[]) => offsets.some((offset) => offset !== null);
+
+  describe.each(["desktop", "ios"])("on %s", (platform) => {
+    beforeEach(() => {
+      documentStub.documentElement.dataset.playerPlatform = platform;
+    });
+
+    function expectOutput(running: boolean) {
+      expect(context().state).toBe(running ? "running" : "suspended");
+      if (platform === "ios") expect(element().paused).toBe(!running);
+    }
+
+    it("follows pause and play, visible and in background", async () => {
+      const sim = new Simulation(3);
+      await sim.run(1);
+      for (const visibility of ["visible", "hidden"] as const) {
+        setVisibility(visibility);
+        await sim.run(1);
+        expectOutput(true);
+        sim.video.pause();
+        await sim.run(1);
+        expectOutput(false);
+        sim.video.play();
+        await sim.run(1);
+        expectOutput(true);
+        expect(audible(await sim.run(1))).toBe(true);
+      }
+    });
+
+    it("ends in the last requested state when changes overlap", async () => {
+      FakeAudioContext.transitionMs = 100;
+      const sim = new Simulation(3);
+      await sim.run(1);
+
+      sim.video.pause();
+      await sim.run(0.5);
+      sim.video.play();
+      sim.video.pause();
+      await sim.run(1);
+      expectOutput(false);
+
+      sim.video.play();
+      await sim.run(0.05);
+      sim.video.pause();
+      await sim.run(1);
+      expectOutput(false);
+
+      sim.video.play();
+      await sim.run(1);
+      sim.video.pause();
+      await sim.run(0.05);
+      sim.video.play();
+      await sim.run(2);
+      expectOutput(true);
+      expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+    });
+
+    it("stays silent when created for a paused video", async () => {
+      const sim = new Simulation(3, { paused: true });
+      expect(audible(await sim.run(1))).toBe(false);
+      expectOutput(false);
+      sim.video.play();
+      await sim.run(1);
+      expectOutput(true);
+      expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+    });
+
+    it("stops an output that the system restarts while paused", async () => {
+      const sim = new Simulation(3);
+      await sim.run(1);
+      sim.video.pause();
+      await sim.run(0.5);
+      context().setState("interrupted");
+      context().setState("running");
+      if (platform === "ios") await element().play();
+      expect(audible(await sim.run(1))).toBe(false);
+      expectOutput(false);
+    });
+
+    it("restarts an output that the system stopped while playing", async () => {
+      const sim = new Simulation(3);
+      await sim.run(1);
+      context().setState("suspended");
+      if (platform === "ios") element().pause();
+      await sim.run(2);
+      expectOutput(true);
+      expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+    });
+
+    it("stops when the media element fails", async () => {
+      const sim = new Simulation(3);
+      await sim.run(1);
+      sim.video.error = {};
+      await sim.run(0.5);
+      expectOutput(false);
+    });
+  });
+
+  it("recovers from an interruption without a visibility change", async () => {
+    const sim = new Simulation(3);
+    await sim.run(1);
+    sim.video.pause();
+    context().setState("interrupted");
+    await sim.run(2);
+    sim.video.play();
+    await sim.run(3);
+    expect(context().state).toBe("running");
+    expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+    expect(sim.failed).not.toHaveBeenCalled();
+  });
+
+  it("starts on the next user gesture when blocked", async () => {
+    FakeAudioContext.blocked = true;
+    const sim = new Simulation(3);
+    await sim.run(1);
+    FakeAudioContext.blocked = false;
+    documentStub.dispatchEvent(new Event("touchend"));
+    await sim.run(0.02);
+    expect(context().state).toBe("running");
+    await sim.run(1);
+    expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+  });
+
+  it("keeps the unlocked output for the next stream", async () => {
+    documentStub.documentElement.dataset.playerPlatform = "ios";
+    const first = new Simulation(3);
+    await first.run(1);
+    first.player.destroy();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(context().state).toBe("suspended");
+    expect(element().paused).toBe(true);
+
+    FakeAudioContext.current.sources = [];
+    FakeAudioContext.current.rendered = [];
+    const second = new Simulation(3);
+    await second.run(1);
+    expect(FakeAudioContext.created).toBe(1);
+    expect(element().paused).toBe(false);
+    expect(maxAbs(await second.run(1))).toBeLessThan(0.03);
+  });
+
+  it("plays a stream started in background and aligns it on return", async () => {
+    documentStub.visibilityState = "hidden";
+    // PCM trails the video, which cannot be slowed down for it here.
+    const sim = new Simulation(0.2, { currentTime: 0.5 });
+    await sim.run(1);
+    expect(audible(await sim.run(1))).toBe(true);
+    // The picture is behind the live edge again once the page is back.
+    sim.video.currentTime -= 1.5;
+    setVisibility("visible");
+    await sim.run(6);
+    expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
+    expect(sim.failed).not.toHaveBeenCalled();
+  });
+
+  it.each(["standard", "webkit"])("keeps %s picture-in-picture in sync over a hidden page", async (api) => {
+    const sim = new Simulation(6);
+    await sim.run(1);
+    if (api === "standard") documentStub.pictureInPictureElement = sim.video;
+    else sim.video.webkitPresentationMode = "picture-in-picture";
+    setVisibility("hidden");
+    sim.video.playbackRate = 1.2;
+    sim.video.dispatchEvent(new Event("ratechange"));
+    await sim.run(4);
+    expect(maxAbs(await sim.run(2))).toBeLessThan(0.05);
+  });
+
+  it("plays at the video's tempo in background after an unfinished correction", async () => {
+    const sim = new Simulation(6);
+    await sim.run(2);
+    // Put the audio 0.4 s behind and leave while it is catching up.
+    sim.video.currentTime += 0.4;
+    await sim.run(0.3);
+    setVisibility("hidden");
+    await sim.run(1.5);
+    const offsets = (await sim.run(4)).map((offset) => offset ?? Number.POSITIVE_INFINITY);
+    expect(Math.abs(offsets[offsets.length - 1] - offsets[0])).toBeLessThan(0.02);
+  });
+
+  it("restarts, then replaces an output whose clock stands still", async () => {
+    const sim = new Simulation(3);
+    await sim.run(1);
+    const first = context();
+    const suspend = vi.spyOn(first, "suspend");
+    first.frozen = true;
+    await sim.run(4);
+    expect(suspend).toHaveBeenCalledTimes(1);
+    expect(first.state).toBe("running");
+    await sim.run(5);
+    expect(first.state).toBe("closed");
+    expect(context()).not.toBe(first);
+    expect(maxAbs(await sim.run(1))).toBeLessThan(0.03);
   });
 });

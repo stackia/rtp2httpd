@@ -26,13 +26,19 @@
  *    everything scheduled plus the lag, and the loop would oscillate. Lag the
  *    buffered PCM cannot cover is left uncompensated rather than underrunning.
  *
+ *  - The video element decides whether sound plays. System and media-center
+ *    controls, interruptions and background policies act on it, sometimes while
+ *    a resume or suspend of the output is still in flight. reconcileOutput()
+ *    therefore compares the output with the video's state instead of relying on
+ *    each play/pause call taking effect.
+ *
  *  - Stream timestamps arrive from the worker already normalized to the MSE
  *    timeline (same space as video.currentTime), using the remuxer dts base.
  */
 
-import { isIOS } from "../../lib/platform";
 import type { PlayerConfig } from "../config";
 import Log from "../utils/logger";
+import { type AudioOutput, acquireAudioOutput, releaseAudioOutput } from "./audio-output";
 import { anchorPosition, chainEndDrift, lagShortfall, OutputLagTracker } from "./output-lag";
 import { type Stretcher, WasmStretcher } from "./wasm-stretcher";
 
@@ -58,6 +64,9 @@ const SCHEDULE_AHEAD = 0.6;
 /** Schedule-ahead while the page is hidden: background timer throttling (1s on
  *  mobile, up to 1/min on Chrome) would underrun the small foreground window. */
 const BACKGROUND_SCHEDULE_AHEAD = 4.0;
+/** Schedule-ahead while the video is in picture-in-picture over a hidden page:
+ *  timers may be throttled to 1 s, but drift correction must stay responsive. */
+const PIP_SCHEDULE_AHEAD = 1.5;
 /** Delay before the first chunk when (re)starting the scheduling chain. */
 const CHAIN_RESTART_DELAY = 0.04;
 /** Drift beyond this is treated as an emergency discontinuity and rebuilt from buffer. */
@@ -93,6 +102,15 @@ const PENDING_REFILL_WINDOW_SEC = 2.0;
 const DRIFT_LOG_TICKS = 40;
 /** RECOVERING must anchor within this window or escalate via onResyncFailed. */
 const RECOVERY_TIMEOUT_MS = 4000;
+/** Interval between attempts to start an output that should be running. */
+const OUTPUT_RETRY_MS = 1000;
+/** A running context whose clock stands still this long has lost its device
+ *  (seen on iOS after interruptions). */
+const OUTPUT_FROZEN_MS = 3000;
+/** Minimum clock readings within that time, so that a suspended process is not mistaken for it. */
+const OUTPUT_FROZEN_READINGS = 3;
+/** User gestures that may unlock a blocked output. */
+const GESTURE_EVENTS = ["click", "touchend", "keydown"] as const;
 /** Minimum contiguous PCM retained after the startup anchor. */
 const STARTUP_MINIMUM_LEAD_SEC = 0.096;
 /** Keep video nearly stationary while software-decoded PCM catches the initial video clock.
@@ -109,13 +127,14 @@ const SHORTFALL_RELEASE_RATE = 0.1;
 
 /**
  * Lifecycle-driven sync state. The drift control loop and hard resync only run
- * in ACTIVE — while the page is hidden or the media pipeline is being rebuilt,
+ * in ACTIVE — while the video is not visible or the media pipeline is being rebuilt,
  * video.currentTime is not a trustworthy clock and correcting against it would
  * replay/skip audio (e.g. the 1.5s hard-resync loop against a frozen video
  * clock after returning from background on iOS).
  *
- *  - ACTIVE:     foreground, video clock trusted; full drift control.
- *  - BACKGROUND: page hidden; audio free-runs, no drift correction.
+ *  - ACTIVE:     video visible (page or picture-in-picture), its clock trusted;
+ *                full drift control.
+ *  - BACKGROUND: video not visible; audio free-runs, no drift correction.
  *  - RECOVERING: waiting for proof that the video clock is live again (first
  *    timeupdate while visible, or seeked); then one deterministic resync.
  */
@@ -139,6 +158,7 @@ interface ScheduledSpan {
 
 export class PCMAudioPlayer {
   private config: PlayerConfig;
+  private output: AudioOutput | null = null;
   private context: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private volume: number = 1.0;
@@ -146,9 +166,12 @@ export class PCMAudioPlayer {
 
   private videoElement: HTMLVideoElement | null = null;
 
-  // iOS Silent Mode bypass
-  private audioElement: HTMLAudioElement | null = null;
-  private mediaStreamDestination: MediaStreamAudioDestinationNode | null = null;
+  // Output supervision
+  private outputStopRequested = false;
+  private lastResumeAttempt = Number.NEGATIVE_INFINITY;
+  private lastElementPlayAttempt = Number.NEGATIVE_INFINITY;
+  private clockReading: { value: number; since: number; count: number } | null = null;
+  private frozenRecoveries = 0;
 
   // Buffer management for seek support (chunk times are MSE timeline)
   private audioBuffer: AudioChunk[] = [];
@@ -200,6 +223,7 @@ export class PCMAudioPlayer {
   private syncState: SyncState = "active";
   private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
   private boundOnVisibilityChange: (() => void) | null = null;
+  private boundOnGesture: (() => void) | null = null;
 
   // Bound event handlers for cleanup
   private boundOnVideoSeeking: (() => void) | null = null;
@@ -237,31 +261,18 @@ export class PCMAudioPlayer {
       return;
     }
 
-    // Playback, not interaction: Chromium then opens the same output class as for
-    // <video>. On Android the default is a low-latency stream that bypasses the
-    // system's loudness processing. Other engines ignore the hint.
-    this.context = new AudioContext({ latencyHint: "playback" });
+    this.openOutput();
+  }
+
+  private openOutput(): void {
+    this.output = acquireAudioOutput();
+    this.context = this.output.context;
     this.gainNode = this.context.createGain();
-
-    if (isIOS()) {
-      try {
-        this.mediaStreamDestination = this.context.createMediaStreamDestination();
-        this.gainNode.connect(this.mediaStreamDestination);
-
-        this.audioElement = document.createElement("audio");
-        this.audioElement.srcObject = this.mediaStreamDestination.stream;
-        this.audioElement.autoplay = true;
-        this.audioElement.setAttribute("playsinline", "");
-        this.audioElement.setAttribute("webkit-playsinline", "");
-
-        Log.v(TAG, "iOS detected: using MediaStream bypass for Silent Mode");
-      } catch (_e) {
-        Log.w(TAG, "Failed to create MediaStream destination, falling back to default output");
-        this.gainNode.connect(this.context.destination);
-      }
-    } else {
-      this.gainNode.connect(this.context.destination);
-    }
+    this.gainNode.connect(this.output.sink);
+    this.outputStopRequested = false;
+    this.lastResumeAttempt = Number.NEGATIVE_INFINITY;
+    this.lastElementPlayAttempt = Number.NEGATIVE_INFINITY;
+    this.clockReading = null;
 
     this.updateGain();
 
@@ -285,7 +296,7 @@ export class PCMAudioPlayer {
 
       if (state !== "running") {
         // "suspended": either the pre-first-activation autoplay gate or our
-        // own deliberate suspend() in pause() — neither implies backgrounding,
+        // own deliberate suspend() while paused — neither implies backgrounding,
         // so syncState is left untouched. Drop the chain so resume doesn't
         // burst out stale audio.
         this.cancelChain();
@@ -293,17 +304,23 @@ export class PCMAudioPlayer {
         this.inputCursor = null;
         this.resetDriftState();
         this.resetStartupSyncWait();
+        this.reconcileOutput();
         return;
       }
 
       // state === "running"
       playbackUnlocked = true;
+      if (!this.videoWantsOutput()) {
+        // Paused while the resume was in flight, or resumed by the system.
+        this.reconcileOutput();
+        return;
+      }
       if (this.syncState === "background") {
         // Confirmed a real background period happened (via "interrupted"
         // above, and/or visibilitychange->hidden already set this). Only
         // anchor once the page is visible too — video.currentTime is not
         // proven yet while the media pipeline may still be rebuilding.
-        this.setSyncState(document.visibilityState === "hidden" ? "background" : "recovering");
+        this.setSyncState(this.isVideoVisible() ? "recovering" : "background");
         this.pump();
       } else if (this.canScheduleAudio()) {
         // First activation (autoplay gate lifting) or resume from our own
@@ -316,8 +333,14 @@ export class PCMAudioPlayer {
         }
       }
     };
+  }
 
-    Log.v(TAG, `AudioContext initialized, sampleRate: ${this.context.sampleRate}, state: ${this.context.state}`);
+  private closeOutput(reusable = true): void {
+    this.gainNode?.disconnect();
+    this.gainNode = null;
+    this.context = null;
+    if (this.output) releaseAudioOutput(this.output, reusable);
+    this.output = null;
   }
 
   attachVideo(video: HTMLVideoElement): void {
@@ -338,7 +361,7 @@ export class PCMAudioPlayer {
     this.boundOnTimeUpdate = () => {
       // timeupdate only fires when currentTime actually advanced — while
       // visible, it is the proof that the video pipeline is alive again.
-      if (this.syncState === "recovering" && document.visibilityState !== "hidden") {
+      if (this.syncState === "recovering" && this.isVideoVisible()) {
         this.completeRecovery("timeupdate");
         return;
       }
@@ -350,6 +373,7 @@ export class PCMAudioPlayer {
       // mismatch (scheduled-ahead audio at the old rate) is absorbed by the
       // drift correction, so moderate rate changes (live sync 1 ↔ 1.2) cause
       // no audible interruption.
+      if (this.syncState !== "active") this.stretcher?.setRatio(this.clampedRate());
       this.controlAndPump(false);
     };
     this.boundOnVideoWaiting = () => this.enterBuffering("waiting");
@@ -373,15 +397,25 @@ export class PCMAudioPlayer {
     video.addEventListener("playing", this.boundOnVideoPlaying);
     video.addEventListener("canplay", this.boundOnVideoCanPlay);
 
-    this.boundOnVisibilityChange = this.onVisibilityChange.bind(this);
+    this.boundOnVisibilityChange = this.updateVisibility.bind(this);
     document.addEventListener("visibilitychange", this.boundOnVisibilityChange);
-    if (document.visibilityState === "hidden") {
-      this.setSyncState("background");
+    video.addEventListener("enterpictureinpicture", this.boundOnVisibilityChange);
+    video.addEventListener("leavepictureinpicture", this.boundOnVisibilityChange);
+    this.updateVisibility();
+
+    this.boundOnGesture = () => this.reconcileOutput(true);
+    for (const type of GESTURE_EVENTS) {
+      document.addEventListener(type, this.boundOnGesture, { capture: true, passive: true });
     }
 
     this.controlTimer = setInterval(() => {
+      this.updateVisibility();
+      this.reconcileOutput();
+      this.checkOutputClock();
       this.controlAndPump();
     }, CONTROL_INTERVAL_MS);
+
+    this.reconcileOutput(true);
   }
 
   detachVideo(): void {
@@ -395,7 +429,15 @@ export class PCMAudioPlayer {
     }
     if (this.boundOnVisibilityChange) {
       document.removeEventListener("visibilitychange", this.boundOnVisibilityChange);
+      this.videoElement?.removeEventListener("enterpictureinpicture", this.boundOnVisibilityChange);
+      this.videoElement?.removeEventListener("leavepictureinpicture", this.boundOnVisibilityChange);
       this.boundOnVisibilityChange = null;
+    }
+    if (this.boundOnGesture) {
+      for (const type of GESTURE_EVENTS) {
+        document.removeEventListener(type, this.boundOnGesture, { capture: true });
+      }
+      this.boundOnGesture = null;
     }
     if (this.videoElement) {
       if (this.boundOnVideoSeeking) this.videoElement.removeEventListener("seeking", this.boundOnVideoSeeking);
@@ -526,25 +568,8 @@ export class PCMAudioPlayer {
     }
 
     if (ctx.state !== "running") {
-      // "suspended" may just be autoplay policy — try to resume. WebKit's
-      // "interrupted" (iOS background) also lands here: resume() is a no-op
-      // until the system ends the interruption, and nothing must be scheduled
-      // on the frozen clock meanwhile.
-      void ctx
-        .resume()
-        .then(() => {
-          if ((ctx.state as string) === "running") {
-            playbackUnlocked = true;
-            this.pump();
-          } else if (!playbackUnlocked) {
-            this.notifyAutoplayBlocked();
-          }
-        })
-        .catch(() => {
-          if (!playbackUnlocked) {
-            this.notifyAutoplayBlocked();
-          }
-        });
+      // Nothing can be scheduled on a stopped clock; onstatechange continues.
+      this.reconcileOutput();
       return;
     }
 
@@ -564,7 +589,12 @@ export class PCMAudioPlayer {
 
       // Throttle: keep at most the schedule-ahead window scheduled. Hidden
       // pages get a larger window to ride out background timer throttling.
-      const scheduleAhead = this.syncState === "background" ? BACKGROUND_SCHEDULE_AHEAD : SCHEDULE_AHEAD;
+      const scheduleAhead =
+        this.syncState === "background"
+          ? BACKGROUND_SCHEDULE_AHEAD
+          : document.visibilityState === "hidden"
+            ? PIP_SCHEDULE_AHEAD
+            : SCHEDULE_AHEAD;
       if (this.nextStartTime - ctx.currentTime >= scheduleAhead) {
         break;
       }
@@ -623,11 +653,21 @@ export class PCMAudioPlayer {
     Log.v(TAG, `Sync state: ${this.syncState} -> ${next}`);
     this.syncState = next;
 
+    if (next !== "active") {
+      // Drift is not measured from here on: do not keep playing at the tempo of
+      // an unfinished correction.
+      this.stretcher?.setRatio(this.clampedRate());
+      this.resetDriftState();
+    }
+    this.armRecoveryTimer();
+  }
+
+  private armRecoveryTimer(): void {
     if (this.recoveryTimer) {
       clearTimeout(this.recoveryTimer);
       this.recoveryTimer = null;
     }
-    if (next === "recovering") {
+    if (this.syncState === "recovering") {
       // Failure exit: the anchor event never arrives when the media pipeline
       // died in background (decoder rebuild failed, buffer gone). One-shot,
       // bound to this state — cleared on any transition out.
@@ -638,13 +678,25 @@ export class PCMAudioPlayer {
     }
   }
 
-  private onVisibilityChange(): void {
-    if (document.visibilityState === "hidden") {
+  /** Whether the picture can be seen: on the page or in a picture-in-picture window. */
+  private isVideoVisible(): boolean {
+    const video = this.videoElement as
+      | (HTMLVideoElement & { webkitPresentationMode?: "inline" | "picture-in-picture" | "fullscreen" })
+      | null;
+    // The video belongs to another document while it is in a document picture-in-picture window.
+    if ((video?.ownerDocument ?? document).visibilityState !== "hidden") return true;
+    if (!video) return false;
+    return document.pictureInPictureElement === video || video.webkitPresentationMode === "picture-in-picture";
+  }
+
+  private updateVisibility(): void {
+    if (!this.isVideoVisible()) {
+      if (this.syncState === "background") return;
       // Video decode is about to be suspended; its clock is no longer a sync
       // reference. Audio free-runs (Control Center playback keeps it alive).
       this.resetStartupSyncWait();
       this.setSyncState("background");
-    } else {
+    } else if (this.syncState === "background" && (this.context?.state as string) !== "interrupted") {
       // Pipeline rebuild starts now; wait for proof (timeupdate) before anchoring.
       this.setSyncState("recovering");
     }
@@ -702,7 +754,7 @@ export class PCMAudioPlayer {
     // Only escalate when playback is genuinely expected to progress: a paused
     // or seeking video legitimately produces no timeupdate — keep waiting for
     // its play/seeked to anchor instead.
-    if (!video || video.paused || video.seeking || this.isSeeking || document.visibilityState === "hidden") {
+    if (!video || video.paused || video.seeking || this.isSeeking || !this.isVideoVisible()) {
       return;
     }
     Log.w(TAG, `No video progress within ${RECOVERY_TIMEOUT_MS}ms of recovery; escalating`);
@@ -751,12 +803,23 @@ export class PCMAudioPlayer {
     if (this.startupSyncState !== "waiting" && this.startupSyncState !== "slowing") return;
 
     const video = this.videoElement;
-    if (!video || this.syncState !== "active" || document.visibilityState === "hidden" || !this.canScheduleAudio()) {
+    if (!video || this.syncState === "recovering" || !this.canScheduleAudio()) {
       return;
     }
 
     const audioRange = this.getLatestContiguousAudioRange();
     if (!audioRange) return;
+
+    if (this.syncState === "background") {
+      // Channel changed from the media center: there is no picture to align with,
+      // so play what has arrived. Recovery aligns it once the video is visible.
+      if (audioRange.end - audioRange.start < STARTUP_MINIMUM_LEAD_SEC - GAP_SNAP) return;
+      this.startupSyncState = "anchoring";
+      if (!this.resyncFromBuffer(Math.max(audioRange.start, this.syncTarget()))) {
+        this.startupSyncState = "waiting";
+      }
+      return;
+    }
 
     const now = performance.now();
     this.startupSyncWaitStartedAt ??= now;
@@ -957,10 +1020,14 @@ export class PCMAudioPlayer {
   /** Stream position a chain started now has to begin with to be heard in sync. */
   private syncTarget(): number {
     const videoTime = this.videoElement?.currentTime ?? 0;
-    if (this.syncState !== "active") return videoTime;
+    const newest = this.audioBuffer[this.audioBuffer.length - 1];
+    if (this.syncState !== "active") {
+      // No picture to align with: rather play what has arrived than wait for a
+      // position that PCM trailing the video never reaches.
+      return newest ? Math.min(videoTime, newest.endTime - STARTUP_MINIMUM_LEAD_SEC) : videoTime;
+    }
     const target = anchorPosition(videoTime, this.clampedRate(), CHAIN_RESTART_DELAY, this.compensatedLag(true));
     // Never aim past PCM that covers the video position itself.
-    const newest = this.audioBuffer[this.audioBuffer.length - 1];
     return newest ? Math.max(videoTime, Math.min(target, newest.endTime - STARTUP_MINIMUM_LEAD_SEC)) : target;
   }
 
@@ -1398,56 +1465,117 @@ export class PCMAudioPlayer {
     this.isSeeking = false;
     // A completed seek makes video.currentTime authoritative in any state.
     if (this.syncState === "recovering") {
-      this.setSyncState(document.visibilityState === "hidden" ? "background" : "active");
+      this.setSyncState(this.isVideoVisible() ? "active" : "background");
     }
     this.resyncToVideo();
   }
 
   // ==================== Playback Control ====================
 
-  async play(): Promise<void> {
-    if (this.context && this.context.state !== "running") {
-      try {
-        await this.context.resume();
-        playbackUnlocked = true;
-        // onstatechange drives the rest (background free-run or recovery anchor)
-      } catch (_e) {
-        Log.w(TAG, "Failed to resume AudioContext on play()");
+  /** The video is playing as far as the user is concerned; it may still be buffering. */
+  private videoWantsOutput(): boolean {
+    return !!this.videoElement && !this.videoElement.paused && !this.videoElement.error;
+  }
+
+  /**
+   * Make the output follow the video: running while it plays, stopped otherwise.
+   * Safe to call at any time. `immediate` skips the retry interval, for calls
+   * that can change the outcome (play, user gesture).
+   */
+  private reconcileOutput(immediate = false): void {
+    const output = this.output;
+    if (!output || !this.videoElement) return;
+    const { context, element } = output;
+
+    if (!this.videoWantsOutput()) {
+      // Also while suspended or interrupted: a pending resume, or the system
+      // ending an interruption, would otherwise start it later.
+      if (context.state === "running" || !this.outputStopRequested) {
+        this.outputStopRequested = true;
+        this.lastResumeAttempt = Number.NEGATIVE_INFINITY;
+        context.suspend().catch(() => {});
       }
-    } else {
-      const video = this.videoElement;
-      if (video && this.syncState === "active" && this.canScheduleAudio()) {
-        if (this.startupSyncState === "waiting" || this.startupSyncState === "slowing") {
-          this.tryStartInitialSync();
-        } else {
-          this.resyncToVideo();
-        }
-      }
+      if (element && !element.paused) element.pause();
+      return;
     }
 
-    if (this.audioElement) {
-      try {
-        await this.audioElement.play();
-      } catch (_e) {
+    this.outputStopRequested = false;
+    const now = performance.now();
+    // The element first: it must still be within the gesture.
+    if (element?.paused && (immediate || now - this.lastElementPlayAttempt >= OUTPUT_RETRY_MS)) {
+      this.lastElementPlayAttempt = now;
+      element.play().catch(() => {
         Log.w(TAG, "Failed to play audio element");
-      }
+      });
+    }
+    // If a suspend() is still in flight, onstatechange gets here again.
+    if (context.state !== "running" && (immediate || now - this.lastResumeAttempt >= OUTPUT_RETRY_MS)) {
+      this.lastResumeAttempt = now;
+      // onstatechange drives the rest. The promise stays pending while blocked.
+      context.resume().catch(() => {
+        if (this.context === context && (context.state as string) !== "interrupted") this.notifyAutoplayBlocked();
+      });
     }
   }
 
-  pause(): void {
+  /** Restart the output, then replace it, when its clock stops although it claims to run. */
+  private checkOutputClock(): void {
+    const ctx = this.context;
+    if (ctx?.state !== "running" || !this.videoWantsOutput()) {
+      this.clockReading = null;
+      return;
+    }
+
+    const now = performance.now();
+    const reading = this.clockReading;
+    if (!reading || reading.value !== ctx.currentTime) {
+      if (reading) this.frozenRecoveries = 0;
+      this.clockReading = { value: ctx.currentTime, since: now, count: 1 };
+      return;
+    }
+    reading.count++;
+    if (now - reading.since < OUTPUT_FROZEN_MS || reading.count < OUTPUT_FROZEN_READINGS) return;
+
+    this.clockReading = null;
+    this.frozenRecoveries++;
+    if (this.frozenRecoveries === 1) {
+      Log.w(TAG, "Audio output clock stopped; restarting the output");
+      // onstatechange("suspended") resumes it.
+      this.lastResumeAttempt = Number.NEGATIVE_INFINITY;
+      ctx.suspend().catch(() => {});
+    } else if (this.frozenRecoveries === 2) {
+      Log.w(TAG, "Audio output clock still stopped; replacing the output");
+      this.cancelChain();
+      this.pendingChunks = [];
+      this.inputCursor = null;
+      this.resetDriftState();
+      this.closeOutput(false);
+      this.openOutput();
+      this.reconcileOutput(true);
+      this.pump();
+    }
+  }
+
+  private play(): void {
+    this.reconcileOutput(true);
+    // A recovery timeout that expired during the pause did not count.
+    this.armRecoveryTimer();
+    // Otherwise onstatechange anchors once the context runs.
+    if (this.context?.state !== "running" || this.syncState !== "active" || !this.canScheduleAudio()) return;
+    if (this.startupSyncState === "waiting" || this.startupSyncState === "slowing") {
+      this.tryStartInitialSync();
+    } else {
+      this.resyncToVideo();
+    }
+  }
+
+  private pause(): void {
     this.isBuffering = false;
     this.cancelChain();
     this.pendingChunks = [];
     this.inputCursor = null;
     this.resetStartupSyncWait();
-
-    if (this.context?.state === "running") {
-      this.context.suspend();
-    }
-
-    if (this.audioElement) {
-      this.audioElement.pause();
-    }
+    this.reconcileOutput();
   }
 
   stop(): void {
@@ -1467,7 +1595,7 @@ export class PCMAudioPlayer {
     this.stretcherFailed = false;
     this.softSyncUntil = 0;
     this.resetDriftState();
-    this.setSyncState(document.visibilityState === "hidden" ? "background" : "active");
+    this.setSyncState(this.isVideoVisible() ? "active" : "background");
   }
 
   setVolume(volume: number): void {
@@ -1486,12 +1614,12 @@ export class PCMAudioPlayer {
       g.cancelScheduledValues(this.context.currentTime);
       g.value = this.muted ? 0 : this.volume;
     }
-    if (this.audioElement) {
-      this.audioElement.volume = this.muted ? 0 : this.volume;
+    if (this.output?.element) {
+      this.output.element.volume = this.muted ? 0 : this.volume;
     }
   }
 
-  async destroy(): Promise<void> {
+  destroy(): void {
     this.stop();
     this.detachVideo();
 
@@ -1500,26 +1628,7 @@ export class PCMAudioPlayer {
       this.stretcher = null;
     }
 
-    if (this.audioElement) {
-      this.audioElement.pause();
-      this.audioElement.srcObject = null;
-      this.audioElement = null;
-    }
-
-    if (this.mediaStreamDestination) {
-      this.mediaStreamDestination.disconnect();
-      this.mediaStreamDestination = null;
-    }
-
-    if (this.gainNode) {
-      this.gainNode.disconnect();
-      this.gainNode = null;
-    }
-
-    if (this.context) {
-      this.context.onstatechange = null;
-      await this.context.close();
-      this.context = null;
-    }
+    // An output with a stopped clock must not be handed to the next player.
+    this.closeOutput(this.frozenRecoveries === 0);
   }
 }
