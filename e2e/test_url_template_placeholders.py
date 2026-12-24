@@ -517,7 +517,9 @@ class TestSeekValueFormats:
         [
             pytest.param("20240101T200000%2B0800", "20240101T210000%2B0800", id="basic-iso"),
             pytest.param("20240101200000%2B0800", "20240101210000%2B0800", id="compact"),
+            pytest.param("20240101200000+0800", "20240101210000+0800", id="compact-raw-plus"),
             pytest.param("20240101200000%20%2B0800", "20240101210000%20%2B0800", id="xmltv"),
+            pytest.param("20240101200000%20+0800", "20240101210000%20+0800", id="xmltv-raw-plus"),
             pytest.param("2024-01-01T20:00:00%2B0800", "2024-01-01T21:00:00%2B0800", id="extended-iso"),
             pytest.param("20240101T063000-0530", "20240101T073000-0530", id="basic-iso-negative"),
             pytest.param("20240101063000-0530", "20240101073000-0530", id="compact-negative"),

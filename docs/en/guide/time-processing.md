@@ -146,8 +146,6 @@ For "self-contained TZ" formats rtp2httpd skips timezone derivation — any exte
 
 > [!NOTE]
 > The `GMT` suffix in `yyyyMMddHHmmssGMT` is semantically equivalent to ISO 8601's `Z` — both are treated as "self-contained UTC".
->
-> In a URL, the `+` in a timezone suffix should be encoded as `%2B`, and the space must be encoded as `%20`, e.g. `20240101200000%20%2B0800`.
 
 ## Timezone Derivation
 
