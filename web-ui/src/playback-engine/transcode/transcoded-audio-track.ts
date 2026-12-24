@@ -19,8 +19,8 @@ const TAG = "TranscodedAudioTrack";
 const DRIFT_TOLERANCE_MS = 50;
 /** Tighter limit after an interruption, still above millisecond rounding of the video timeline. */
 const RESYNC_TOLERANCE_MS = 10;
-/** Audio further away than this does not share the video clock; it is played back to back instead. */
-const MAX_TIMESTAMP_OFFSET_MS = 5000;
+/** Audio further behind the track than this does not share the video clock; it is played back to back instead. */
+const MAX_TIMESTAMP_LAG_MS = 5000;
 
 export interface TranscodedAudioFormat {
   sampleRate: number;
@@ -48,6 +48,8 @@ export class TranscodedAudioTrack {
     private readonly transcoder: AudioTranscoder,
     readonly format: TranscodedAudioFormat,
     startMs: number,
+    /** Audio further ahead of the track than this does not share the video clock either. */
+    private readonly maxTimestampLeadMs: number,
   ) {
     this.nextSample = this.toSamples(startMs);
     this.framesStart = this.nextSample;
@@ -76,7 +78,7 @@ export class TranscodedAudioTrack {
       const deviation = this.toSamples(startMs) - this.clockOffset - this.nextSample;
       const deviationMs = (deviation * 1000) / this.format.sampleRate;
       const tolerance = !this.started ? 0 : this.resyncing ? RESYNC_TOLERANCE_MS : DRIFT_TOLERANCE_MS;
-      if (Math.abs(deviationMs) > MAX_TIMESTAMP_OFFSET_MS) {
+      if (deviationMs > this.maxTimestampLeadMs || deviationMs < -MAX_TIMESTAMP_LAG_MS) {
         Log.w(TAG, `Audio timestamps are ${Math.round(deviationMs)}ms off the video timeline; ignoring the offset`);
         this.clockOffset += deviation;
       } else if (deviationMs > tolerance) {

@@ -90,10 +90,13 @@ interface Options {
   hasVideo?: boolean;
   offsetMs?: number;
   transcoderReady?: boolean;
+  maxAudioLagMs?: number;
 }
+/** Setting for HLS, whose segments may interleave audio loosely. */
+const HLS_LAG_MS = 10_000;
 
 class Harness {
-  readonly remuxer = new MP4Remuxer();
+  readonly remuxer: MP4Remuxer;
   readonly transcoder = new TimestampTranscoder();
   readonly inits: { track: string; codec: string; data: ArrayBufferLike }[] = [];
   /** Source timestamp of every output audio sample, by output position. */
@@ -112,7 +115,9 @@ class Harness {
     hasVideo = true,
     offsetMs = 0,
     transcoderReady = true,
+    maxAudioLagMs,
   }: Options = {}) {
+    this.remuxer = new MP4Remuxer({ maxAudioLagMs });
     this.sampleRate = sampleRate;
     this.channels = channels;
     const { remuxer } = this;
@@ -144,7 +149,7 @@ class Harness {
     this.metadata("audio", { codec: "mp2", audioSampleRate: sampleRate, channelCount: channels });
   }
 
-  private metadata(type: string, metadata: Record<string, unknown>) {
+  metadata(type: string, metadata: Record<string, unknown>) {
     const producer = {} as { onTrackMetadata: (...args: unknown[]) => void; onDataAvailable: () => void };
     this.remuxer.bindDataSource(producer);
     producer.onTrackMetadata(type, { type, id: type === "video" ? 1 : 2, timescale: 1000, duration: 0, ...metadata });
@@ -358,8 +363,8 @@ describe("transcoded audio timeline", () => {
     for (const at of [3600, 4400, 5200, 9200]) expect(Math.abs(stream.syncError(EPOCH + at))).toBeLessThanOrEqual(10);
   });
 
-  it("plays audio whose timestamps are unrelated to video back to back", () => {
-    const stream = new Harness();
+  it.each([undefined, HLS_LAG_MS])("plays audio on an unrelated clock back to back (lag %s)", (maxAudioLagMs) => {
+    const stream = new Harness({ maxAudioLagMs });
     stream.pushVideo(EPOCH, EPOCH + 2000);
     stream.pushAudio(EPOCH, EPOCH + 2000, { sourceOffsetMs: 7_200_000 });
     stream.remuxer.flushStashedSamples();
@@ -376,6 +381,48 @@ describe("transcoded audio timeline", () => {
     expect(audioEndMs).toBeGreaterThan(12000 - 3000 - 300);
     stream.pushBoth(EPOCH + 12000, EPOCH + 14400);
     expect(stream.syncError(EPOCH + 14000)).toBeCloseTo(0, 1);
+  });
+
+  it.each([4000, 6000, 8000, 12000, 20000])("realigns HLS audio after it was missing for %i ms", (gap) => {
+    const stream = new Harness({ maxAudioLagMs: HLS_LAG_MS });
+    const resumed = EPOCH + 2400 + gap;
+    stream.pushBoth(EPOCH, EPOCH + 2400);
+    stream.pushVideo(EPOCH + 2400, resumed);
+    stream.pushBoth(resumed, resumed + 4800);
+    for (const at of [480, 4400]) expect(stream.syncError(resumed + at)).toBeCloseTo(0, 1);
+  });
+
+  it.each([6000, 8000, 12000])("aligns HLS audio that starts %i ms after video", (delay) => {
+    const stream = new Harness({ maxAudioLagMs: HLS_LAG_MS });
+    stream.pushVideo(EPOCH, EPOCH + delay);
+    stream.pushBoth(EPOCH + delay, EPOCH + delay + 4800);
+    for (const at of [480, 4400]) expect(stream.syncError(EPOCH + delay + at)).toBeCloseTo(0, 1);
+  });
+
+  it.each([0, BLOCK / 2])("continues with another codec after a discontinuity (%i extra samples)", (extra) => {
+    const stream = new Harness();
+    stream.pushBoth(EPOCH, EPOCH + 2400);
+    if (extra) stream.pushPayload(EPOCH + 2480, extra, EPOCH + 2480);
+    stream.remuxer.flushStashedSamples();
+    stream.remuxer.insertDiscontinuity();
+    const { decoderResets } = stream.transcoder;
+    stream.remuxer.onInitSegment = () => {};
+    stream.metadata("audio", { codec: "mp4a.40.2", config: [0x11, 0x90], refSampleDuration: 1024 / 48 });
+    const mp2EndMs = (stream.audioStart + stream.audio.length) / 48;
+    expect(mp2EndMs).toBe(extra ? 2424 : 2400);
+
+    const starts: number[] = [];
+    stream.remuxer.onMediaSegment = (_track, segment) => {
+      starts.push(parseFragment(segment.data).start);
+    };
+    const samples = [0, 1, 2].map((i) => {
+      const dts = EPOCH + 2480 + (i * 1024) / 48;
+      return { unit: new Uint8Array(4), length: 4, dts, pts: dts };
+    });
+    stream.remuxer.remux({ type: "audio", id: 2, sequenceNumber: 0, samples, length: 12 }, null, true);
+    expect(starts).toEqual([mp2EndMs]);
+    // A later return to MP2 starts with a clean decoder.
+    expect(stream.transcoder.decoderResets).toBe(decoderResets + 1);
   });
 
   it("starts the timeline itself in audio-only streams", () => {

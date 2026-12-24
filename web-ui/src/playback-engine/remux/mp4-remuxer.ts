@@ -555,7 +555,10 @@ class MP4Remuxer {
     // A new format continues where the previous one ends.
     this.finishTranscodedAudio();
     const startMs = current?.endMs ?? this._getTranscodedAudioStart();
-    const track = new TranscodedAudioTrack(this._transcoder as AudioTranscoder, format, startMs);
+    // Silence only follows video to within the allowed lag, and resuming audio
+    // may be multiplexed ahead of video by as much again.
+    const maxTimestampLeadMs = 2 * this._maxAudioLagMs;
+    const track = new TranscodedAudioTrack(this._transcoder as AudioTranscoder, format, startMs, maxTimestampLeadMs);
     this._transcodedAudio = track;
     this._emitFlacInitSegment(format);
     return track;
@@ -682,9 +685,13 @@ class MP4Remuxer {
       }
       if (wasMp2) {
         this.finishTranscodedAudio();
+        if (this._transcodedAudio) {
+          // The new codec continues here even if a discontinuity cleared the position.
+          this._audioNextDts = Math.round(this._transcodedAudio.endMs);
+        }
         this._transcodedAudio = null;
         this._flacInitFormat = null;
-        this._mp2Queue = [];
+        this.resetTranscodedAudioInput();
       }
       this._audioMediaSegmentEmitted = false;
       if (metadata.codec === "mp3" && this._mp3UseMpegAudio) {

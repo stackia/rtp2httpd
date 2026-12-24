@@ -52,7 +52,8 @@ export interface PipelineCallbacks {
 }
 
 interface HeldOutput {
-  track: string;
+  /** Belongs to the transcoded audio track, which is dropped if the transcoder cannot be loaded. */
+  transcoded: boolean;
   emit: () => void;
 }
 
@@ -179,6 +180,8 @@ class Pipeline {
   /** Pending load of the transcoder; settles when it is usable or has failed. */
   private _transcoderLoad: Promise<void> | null = null;
   private _transcoderFailed = false;
+  /** Whether the current audio of the current stream is MP2. */
+  private _needsTranscoder = false;
   /**
    * Output held back while the transcoder loads, so that the audio track is
    * only created when there will be audio for it.
@@ -524,6 +527,7 @@ class Pipeline {
       this._remuxer = null;
     }
     this._heldOutput = null;
+    this._needsTranscoder = false;
     this._pendingDtsOffsetMs = 0;
     this._deferredDiscontinuityStart = null;
     this._fmp4Mode = false;
@@ -870,9 +874,12 @@ class Pipeline {
     const remuxTrackMetadata = demuxer.onTrackMetadata;
     demuxer.onTrackMetadata = (type, metadata) => {
       this._handleTsTrackMetadata(type, metadata);
-      if (mp2WasmUrl && type === "audio" && (metadata as { codec?: string }).codec === "mp2") {
-        this._loadTranscoder(mp2WasmUrl);
-        if (this._transcoderFailed) return;
+      if (mp2WasmUrl && type === "audio") {
+        this._needsTranscoder = (metadata as { codec?: string }).codec === "mp2";
+        if (this._needsTranscoder) {
+          this._loadTranscoder(mp2WasmUrl);
+          if (this._transcoderFailed) return;
+        }
       }
       remuxTrackMetadata?.(type, metadata);
     };
@@ -897,7 +904,7 @@ class Pipeline {
 
   private _emitOutput(track: string, emit: () => void): void {
     if (this._heldOutput) {
-      this._heldOutput.push({ track, emit });
+      this._heldOutput.push({ transcoded: track === "audio" && this._needsTranscoder, emit });
     } else {
       emit();
     }
@@ -922,9 +929,11 @@ class Pipeline {
         (error: Error) => {
           if (this._transcoderLoad !== load) return;
           Log.e(this.TAG, `Failed to load the MP2 transcoder: ${error.message}`);
+          this._heldOutput = this._heldOutput?.filter((output) => !output.transcoded) ?? null;
+          // Loading is retried if MP2 audio appears later.
+          if (!this._needsTranscoder) return;
           // Without a transcoder the stream plays as video only.
           this._transcoderFailed = true;
-          this._heldOutput = this._heldOutput?.filter((output) => output.track !== "audio") ?? null;
           this._callbacks.onDemuxError(PlayerErrors.CODEC_UNSUPPORTED, `MP2 transcoder: ${error.message}`, {
             track: "audio",
             codec: "mp2",

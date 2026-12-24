@@ -139,6 +139,48 @@ describe("Pipeline MP2 transcoder loading", () => {
     expect(events).toContain("media audio");
   });
 
+  describe("when loading fails after audio has changed to another codec", () => {
+    const aac = { timescale: 1000, duration: 0, type: "audio", id: 2, codec: "mp4a.40.2", config: [0x11, 0x90] };
+    const deliverAac = () =>
+      demuxers[demuxers.length - 1].onTrackMetadata("audio", {
+        ...aac,
+        audioSampleRate: 48000,
+        channelCount: 2,
+        refSampleDuration: 1024 / 48,
+      });
+    beforeEach(() => {
+      vi.spyOn(console, "error").mockImplementation(() => {});
+    });
+
+    it("does not report an error for the next stream, and loads again when MP2 appears", async () => {
+      const pipeline = createPipeline();
+      await deliverMedia();
+      pipeline.loadSegments([{ url: "http://host/b.ts", duration: 10 }]);
+      await flush();
+      loaders[loaders.length - 1].onDataArrival(new Uint8Array(188), 0);
+      events = [];
+      deliverAac();
+      settle.reject(new Error("HTTP 404"));
+      await flush();
+      expect(events).toEqual(["init audio"]);
+
+      await deliverMedia();
+      settle.resolve(fakeTranscoder);
+      await flush();
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(events).toContain("media audio");
+    });
+
+    it("keeps the new audio of the same stream", async () => {
+      createPipeline();
+      await deliverMedia();
+      deliverAac();
+      settle.reject(new Error("HTTP 404"));
+      await flush();
+      expect(events).toEqual(["init video", "media video", "init audio"]);
+    });
+  });
+
   it("discards held output when another stream is loaded", async () => {
     const pipeline = createPipeline();
     await deliverMedia();
