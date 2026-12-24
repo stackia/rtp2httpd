@@ -106,7 +106,6 @@ export interface PlaybackBackend {
 export interface MSEPlaybackController {
   onError: ((error: PlayerError) => void) | null;
   onLiveStateChange?: ((isLive: boolean) => void) | null;
-  onAudioSuspended?: (() => void) | null;
   onMediaInfo?: ((info: PlayerMediaInfo) => void) | null;
   loadSegments(segments: PlayerSegment[]): void;
   seek(seconds: number): void;

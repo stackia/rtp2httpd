@@ -1,4 +1,3 @@
-import { markPlaybackUnlocked, PCMAudioPlayer } from "../audio/pcm-audio-player";
 import type { PlayerConfig } from "../config";
 import { PlayerErrors } from "../errors";
 import { type LiveSessionAnchor, lagBehindLiveEdge } from "../timeline/wall-clock";
@@ -60,54 +59,9 @@ export function createMSEPlaybackController(
   let watermarkPaused = false;
   let bufferFullPaused = false;
 
-  // PCM audio player for software-decoded audio (MP2)
-  let pcmPlayer: PCMAudioPlayer | null = null;
-  let pcmPlayerInitPromise: Promise<void> | null = null;
-  let startupRateControlActive = false;
-
-  function ensurePCMPlayer(): PCMAudioPlayer {
-    if (!pcmPlayer) {
-      pcmPlayer = new PCMAudioPlayer(config);
-      pcmPlayer.onSuspended = () => impl.onAudioSuspended?.();
-      pcmPlayer.onResyncFailed = () => {
-        // Post-background audio recovery failed (video clock never came back,
-        // or drifted past the audio buffer) — the session must be rebuilt.
-        // Route through the normal error path so the app's retry/reload logic
-        // (live edge for live, current position for catchup) takes over.
-        impl.onError?.({
-          category: "media",
-          detail: PlayerErrors.AUDIO_RESYNC_FAILED,
-          info: "Audio could not re-anchor to the video clock after an interruption",
-        });
-      };
-      pcmPlayer.onStartupSyncFailed = () => {
-        impl.onError?.({
-          category: "media",
-          detail: PlayerErrors.AUDIO_STARTUP_SYNC_FAILED,
-          info: "Software-decoded audio could not establish an initial shared timeline with video",
-        });
-      };
-      pcmPlayer.onStartupRateControlChange = (active) => {
-        startupRateControlActive = active;
-      };
-      pcmPlayerInitPromise = pcmPlayer.init();
-      pcmPlayer.attachVideo(video);
-    }
-    return pcmPlayer;
-  }
-
-  function destroyPCMPlayer(): void {
-    if (pcmPlayer) {
-      pcmPlayer.destroy();
-      pcmPlayer = null;
-      pcmPlayerInitPromise = null;
-    }
-    startupRateControlActive = false;
-  }
-
-  // Init segments are batched and flushed together when the first non-init message
-  // arrives. Each worker message is delivered in its own event-loop task; appending
-  // the video init segment and yielding lets the UA finish parsing it and lock the
+  // Init segments are batched and flushed together when the first media arrives.
+  // Each worker message is delivered in its own event-loop task; appending the
+  // video init segment and yielding lets the UA finish parsing it and lock the
   // SourceBuffer set before the audio init arrives — addSourceBuffer then throws
   // QuotaExceededError ("reached the limit") and the stream plays without sound.
   // Flushing both inits in one task creates all SourceBuffers before any init
@@ -128,9 +82,9 @@ export function createMSEPlaybackController(
     if (msg.type === "destroyed") return;
     // Discard stale messages from a previous load generation
     if (msg.gen !== mseGeneration) return;
-    // media-info can be posted right before an init-segment; flushing on it would
+    // Other messages can arrive between two init segments; flushing on them would
     // split the batched init appends (see comment above pendingInits)
-    if (msg.type !== "init-segment" && msg.type !== "media-info") {
+    if (msg.type === "media-segment" || msg.type === "complete") {
       flushPendingInits();
     }
     switch (msg.type) {
@@ -150,6 +104,8 @@ export function createMSEPlaybackController(
           info: msg.info,
           code: msg.code,
           url: msg.url,
+          track: msg.track,
+          codec: msg.codec,
         });
         break;
       case "complete":
@@ -167,16 +123,6 @@ export function createMSEPlaybackController(
           updateFetchBackpressure();
         }
         break;
-      case "pcm-audio-data": {
-        const player = ensurePCMPlayer();
-        const pcm = new Float32Array(msg.pcm);
-        const gen = mseGeneration;
-        pcmPlayerInitPromise?.then(() => {
-          if (gen !== mseGeneration) return;
-          player.feed(pcm, msg.channels, msg.sampleRate, msg.time);
-        });
-        break;
-      }
     }
   }
 
@@ -458,12 +404,11 @@ export function createMSEPlaybackController(
 
   function initLiveHelpers(): void {
     if (!destroyLiveSync && liveSyncEnabled) {
-      destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency, () => !startupRateControlActive);
+      destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency);
     }
   }
 
   const onVideoPlay = () => {
-    markPlaybackUnlocked();
     updateLiveState();
   };
   const onVideoTimeUpdate = () => {
@@ -537,7 +482,6 @@ export function createMSEPlaybackController(
         mse.destroy();
         mse = null;
       }
-      destroyPCMPlayer();
       initMSE();
       initLiveHelpers();
     },
@@ -545,7 +489,7 @@ export function createMSEPlaybackController(
     setLiveSync(enabled: boolean) {
       if (enabled && !destroyLiveSync) {
         liveSyncEnabled = true;
-        destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency, () => !startupRateControlActive);
+        destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency);
       } else if (!enabled && destroyLiveSync) {
         liveSyncEnabled = false;
         destroyLiveSync();
@@ -583,7 +527,6 @@ export function createMSEPlaybackController(
         mse.destroy();
         mse = null;
       }
-      destroyPCMPlayer();
       destroyLiveSync?.();
       destroyLiveSync = null;
     },

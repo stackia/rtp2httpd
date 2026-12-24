@@ -1,7 +1,7 @@
-// Ad-hoc smoke test for mp2_decoder.wasm (decoder payload loop + WSOLA).
+// Ad-hoc smoke test for mp2_decoder.wasm (MP2 decoder payload loop + FLAC encoder).
 // Usage: ffmpeg -y -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=5" \
-//          -ac 2 -c:a mp2 -b:a 192k /tmp/test.mp2 && node test-wasm.mjs
-import { readFileSync } from "node:fs";
+//          -ac 2 -c:a mp2 -b:a 192k /tmp/test.mp2 && node test-wasm.mjs && ffprobe /tmp/test.flac
+import { readFileSync, writeFileSync } from "node:fs";
 
 const wasmBuf = readFileSync(new URL("./mp2_decoder.wasm", import.meta.url));
 const { instance } = await WebAssembly.instantiate(wasmBuf, {
@@ -16,7 +16,7 @@ const dec = ex.mpeg_audio_decoder_create();
 const infoPtr = ex.malloc(7 * 4);
 const inPtr = ex.malloc(8192);
 const outCap = 200 * 2304;
-const outPtr = ex.malloc(outCap * 4);
+const outPtr = ex.malloc(outCap * 2);
 
 let totalSamples = 0;
 let totalFrames = 0;
@@ -40,7 +40,7 @@ while (pos < mp2.length) {
     totalSamplesBeforeInput += info[6];
     sr = info[1];
     ch = info[2];
-    pcmAll.push(new Float32Array(ex.memory.buffer, outPtr, info[0] * info[2]).slice());
+    pcmAll.push(new Int16Array(ex.memory.buffer, outPtr, info[0] * info[2]).slice());
   }
 }
 const expected = 5 * 48000;
@@ -52,7 +52,7 @@ if (Math.abs(totalSamples - expected) > 1152 * 2) throw new Error("sample count 
 if (sr !== 48000 || ch !== 2) throw new Error("format mismatch");
 
 // Concatenate PCM and measure tone frequency via zero crossings
-const pcm = new Float32Array(totalSamples * ch);
+const pcm = new Int16Array(totalSamples * ch);
 {
   let off = 0;
   for (const p of pcmAll) {
@@ -78,45 +78,21 @@ const f0 = zeroCrossFreq(pcm, ch, sr);
 console.log(`decoded tone frequency ≈ ${f0.toFixed(1)} Hz (expect ~440)`);
 if (Math.abs(f0 - 440) > 5) throw new Error("decoded tone frequency off");
 
-// ---- WSOLA: stretch at 1.2x, verify duration ratio and pitch preservation ----
-for (const ratio of [1.0, 1.2, 2.0]) {
-  const w = ex.wsola_create(sr, ch);
-  ex.wsola_set_ratio(w, ratio);
-  const FEED = 1152; // frames per call, mimicking decoded chunks
-  const wInPtr = ex.malloc(FEED * ch * 4);
-  const wOutCap = FEED * 2 + 8192;
-  const wOutPtr = ex.malloc(wOutCap * ch * 4);
-  let outTotal = 0;
-  const outAll = [];
-  const inFrames = Math.floor(pcm.length / ch);
-  for (let f = 0; f + FEED <= inFrames; f += FEED) {
-    new Float32Array(ex.memory.buffer, wInPtr, FEED * ch).set(pcm.subarray(f * ch, (f + FEED) * ch));
-    const got = ex.wsola_process(w, wInPtr, FEED, wOutPtr, wOutCap);
-    if (got > 0) {
-      outAll.push(new Float32Array(ex.memory.buffer, wOutPtr, got * ch).slice());
-      outTotal += got;
-    }
-  }
-  const out = new Float32Array(outTotal * ch);
-  {
-    let off = 0;
-    for (const p of outAll) {
-      out.set(p, off);
-      off += p.length;
-    }
-  }
-  const durRatio = inFrames / outTotal;
-  const fOut = zeroCrossFreq(out, ch, sr);
-  const posEnd = ex.wsola_position(w);
-  console.log(
-    `wsola ratio=${ratio}: in=${inFrames}f out=${outTotal}f (eff ratio ${durRatio.toFixed(3)}), ` +
-      `tone ≈ ${fOut.toFixed(1)} Hz, position=${posEnd.toFixed(0)}`,
-  );
-  if (Math.abs(durRatio - ratio) > 0.05) throw new Error(`duration ratio off for ${ratio}`);
-  if (Math.abs(fOut - 440) > 10) throw new Error(`pitch not preserved at ratio ${ratio}`);
-  ex.free(wInPtr);
-  ex.free(wOutPtr);
-  ex.wsola_destroy(w);
-}
+// ---- Encoder: write the decoded audio to a playable file ----
+const encoder = ex.flac_encoder_create(sr, ch);
+const pcmPtr = ex.malloc(pcm.length * 2);
+new Int16Array(ex.memory.buffer, pcmPtr, pcm.length).set(pcm);
+const maxFrames = Math.ceil(totalSamples / 1152);
+const flacCap = maxFrames * ex.flac_encoder_max_frame_bytes();
+const flacPtr = ex.malloc(flacCap);
+const sizesPtr = ex.malloc(maxFrames * 4);
+const frames = ex.flac_encoder_write(encoder, pcmPtr, totalSamples, flacPtr, flacCap, sizesPtr);
+const flacBytes = new Int32Array(ex.memory.buffer, sizesPtr, frames).reduce((sum, size) => sum + size, 0);
+// STREAMINFO: 1152-sample blocks, 48 kHz, 2 channels, 16 bits, everything else unknown
+const header = Buffer.from(`664c614380000022${"0480".repeat(2)}${"00".repeat(6)}0bb802f0${"00".repeat(20)}`, "hex");
+writeFileSync("/tmp/test.flac", Buffer.concat([header, new Uint8Array(ex.memory.buffer, flacPtr, flacBytes)]));
+console.log(
+  `encoded: ${frames} frames, ${Math.round((flacBytes * 8) / (totalSamples / sr) / 1000)} kbps -> /tmp/test.flac`,
+);
 
 console.log("ALL OK");

@@ -1,4 +1,4 @@
-# Makefile for minimp3 WASM decoder
+# Makefile for the MP2-to-FLAC WASM transcoder
 
 EMCC = emcc
 OUTPUT = mp2_decoder
@@ -12,7 +12,7 @@ EMFLAGS = -O3 \
 	-s STACK_SIZE=65536 \
 	--no-entry
 
-SOURCES = mp2_decoder.c wsola.c
+SOURCES = mp2_decoder.c flac_encoder.c
 
 .PHONY: all clean
 

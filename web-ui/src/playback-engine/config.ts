@@ -9,7 +9,7 @@ export interface PlayerConfig {
   /** PlaybackRate (clamped to [1, 2]) used for latency chasing. Requires `liveSync: true`. @default 1.2 */
   liveSyncPlaybackRate: number;
 
-  /** URLs to WASM decoder files, keyed by codec. Omit to disable software decoding for that codec.
+  /** URLs to WASM modules for audio that browsers cannot decode, keyed by codec. Omit to disable transcoding.
    *  e.g. `{ mp2: "/assets/mp2_decoder.wasm" }` */
   wasmDecoders: { mp2?: string };
 
