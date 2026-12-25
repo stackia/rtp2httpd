@@ -288,6 +288,83 @@ describe("H264ReferenceGuard: progressive streams", () => {
     expect(h.mmco).toEqual([{ op: 1, diffMinus1: 1 }]);
   });
 
+  it("remaps repeated references in a modified list", () => {
+    const s = stream({ ...SPS, maxNumRefFrames: 4 });
+    const guard = new H264ReferenceGuard();
+    guard.process(
+      s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0 }], { pts: 0, keyframe: true, extra: s.paramUnits }),
+    );
+    guard.process(s.sample([{ sliceType: 5, frameNum: 1, pocLsb: 2 }], { pts: 40 }));
+    guard.process(s.sample([{ sliceType: 5, frameNum: 2, pocLsb: 4 }], { pts: 80 }));
+    // Both modifications resolve to frame 1: the second one repeats the
+    // current prediction (picNumLXPred), which still names a valid picture.
+    const out = guard.process(
+      s.sample(
+        [
+          {
+            sliceType: 5,
+            frameNum: 3,
+            pocLsb: 6,
+            override: [2],
+            rplm0: [
+              { idc: 0, value: 1 },
+              { idc: 0, value: 15 },
+            ],
+          },
+        ],
+        { pts: 120 },
+      ),
+    );
+    expect(s.headers(out)[0].rplm[0]).toEqual([
+      { idc: 0, value: 1 },
+      { idc: 0, value: 15 },
+    ]);
+  });
+
+  it("accepts duplicated references that fill more active slots than unique references", () => {
+    const s = stream({ ...SPS, maxNumRefFrames: 4 });
+    const guard = new H264ReferenceGuard();
+    guard.process(
+      s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0 }], { pts: 0, keyframe: true, extra: s.paramUnits }),
+    );
+    guard.process(s.sample([{ sliceType: 5, frameNum: 1, pocLsb: 2 }], { pts: 40 }));
+    guard.process(s.sample([{ sliceType: 1, frameNum: 2, pocLsb: 4 }], { pts: 80 }));
+    // Three unique references (frames 0..2) but four active list entries.
+    // The modifications move frame 1 twice (the second via a full PicNum
+    // wrap), then frame 2 and frame 0 into the four list positions.
+    const out = guard.process(
+      s.sample(
+        [
+          {
+            sliceType: 0,
+            frameNum: 3,
+            pocLsb: 8,
+            override: [4],
+            rplm0: [
+              { idc: 0, value: 1 },
+              { idc: 0, value: 15 },
+              { idc: 1, value: 0 },
+              { idc: 0, value: 1 },
+            ],
+          },
+        ],
+        { pts: 120 },
+      ),
+    );
+    expect(s.headers(out)[0]).toMatchObject({
+      numRefIdxActive: [4, 0],
+      rplm: [
+        [
+          { idc: 0, value: 1 },
+          { idc: 0, value: 15 },
+          { idc: 1, value: 0 },
+          { idc: 0, value: 1 },
+        ],
+        null,
+      ],
+    });
+  });
+
   it("rejects field pairs that mix reference and non-reference fields", () => {
     const s = stream();
     const guard = new H264ReferenceGuard();
