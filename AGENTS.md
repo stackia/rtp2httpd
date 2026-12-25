@@ -14,6 +14,7 @@ RTP/IPTV multicast-to-HTTP daemon in C11, with an embedded React/TypeScript web 
 
 - C: 2-space indentation, `_s` struct tags, `_t` typedefs, `__MODULE_H__` guards. Log with `logger()` from `utils.h`; use `snprintf`/`strncpy`, not `sprintf`/`strcpy`.
 - TypeScript/JavaScript: follow `biome.json`; prefer Tailwind utilities when they express the styling clearly.
+- Web UI device checks: components do not read the user agent. Use `web-ui/src/lib/platform.ts` (system/device), `lib/player-layout.ts` (window shape/orientation), or `playback-engine/utils/browser.ts` (codec differences, worker-safe), and prefer functions named after the capability.
 - Use Corepack/pnpm and `.nvmrc` through nvm when available, otherwise system Node. Use uv for Python dependencies and `uv run` for scripts.
 - Chinese documentation in `docs/` is authoritative. Use the translation skill below when synchronizing `docs/en/`.
 - Commit messages and PR titles use `type(scope): subject`. Do not add `Co-Authored-By` trailers.

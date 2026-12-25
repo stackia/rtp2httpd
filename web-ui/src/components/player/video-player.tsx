@@ -26,7 +26,7 @@ import {
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
 import { buildCatchupSegments } from "../../lib/m3u-parser";
-import { getDesktopOS, isVolumeControlSupported } from "../../lib/platform";
+import { getDesktopOS, isVolumeControlSupported, usesNativeVideoFullscreen } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
@@ -1638,13 +1638,10 @@ function VideoPlayerComponent({
   });
 
   const handleFullscreen = useEffectEvent(async () => {
-    const isIOS = /iPhone|iPod/.test(navigator.userAgent);
     await exitPictureInPicture();
 
     const video = getActiveVideo();
-    if (isIOS && video) {
-      // iPhone doesn't support the standard Fullscreen API, but has webkitEnterFullscreen for videos
-      // iPad doesn't have such limitations and works with the standard API, so we only apply this workaround for iPhone/iPod
+    if (usesNativeVideoFullscreen() && video) {
       const iosVideo = video as HTMLVideoElement & {
         webkitSupportsFullscreen?: boolean;
         webkitEnterFullscreen?: () => void;

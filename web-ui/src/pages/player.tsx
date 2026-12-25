@@ -28,7 +28,7 @@ import { buildCatchupSegments, clampCatchupStartTime, parseM3U } from "../lib/m3
 import { getChannelLiveMediaUrl, getProgramMediaUrl } from "../lib/media-direct-link";
 import { isLGWebOS } from "../lib/platform";
 import { findDeepLinkChannel, syncChannelDeepLink } from "../lib/player-deep-link";
-import { isSplitLayout } from "../lib/player-layout";
+import { hasMirroredRightInset, isSplitLayout } from "../lib/player-layout";
 import {
   getAutoDeinterlace,
   getLastChannelId,
@@ -77,13 +77,6 @@ function unlockScreenOrientation(): void {
   } catch {
     // The orientation may already have been unlocked when fullscreen ended.
   }
-}
-
-function hasMirroredRightInset(): boolean {
-  // At 90° the cutout is on the left, and iOS reports the same inset on the right although nothing
-  // is there. At 270° and other angles, including naturally landscape devices, the inset is real.
-  const { angle, type } = screen.orientation;
-  return type.startsWith("landscape") && angle === 90;
 }
 
 function PlayerPage() {
