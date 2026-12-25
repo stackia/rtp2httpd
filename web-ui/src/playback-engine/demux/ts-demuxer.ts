@@ -124,6 +124,8 @@ class TSDemuxer {
   public onDataAvailable: OnDataAvailableCallback | null = null;
   public onTrackDiscontinuity: OnTrackDiscontinuityCallback | null = null;
   public onPcr: OnPcrCallback | null = null;
+  /** Reports whether field-coded pictures carry the top field before the bottom field. */
+  public onTopFieldFirst: ((topFieldFirst: boolean) => void) | null = null;
   /** Receives audio that browsers cannot decode (MP2) for transcoding */
   public onRawAudioData: ((frame: { codec: "mp2"; data: Uint8Array; pts: number | undefined }) => void) | null = null;
 
@@ -195,6 +197,7 @@ class TSDemuxer {
     sample: Record<string, unknown> & { units: unknown[]; length: number };
     field: H264PictureId;
   } | null = null;
+  private top_field_first_: boolean | null = null;
 
   private video_track_ = {
     type: "video",
@@ -237,12 +240,14 @@ class TSDemuxer {
     this.video_track_ = null as unknown as typeof this.video_track_;
     this.audio_track_ = null as unknown as typeof this.audio_track_;
     this.pending_video_field_ = null;
+    this.top_field_first_ = null;
 
     this.onError = null;
     this.onTrackMetadata = null;
     this.onDataAvailable = null;
     this.onTrackDiscontinuity = null;
     this.onPcr = null;
+    this.onTopFieldFirst = null;
     this.onRawAudioData = null;
     this.transcoded_audio_codec_ = null;
   }
@@ -1169,8 +1174,16 @@ class TSDemuxer {
         const picture = parseSlicePictureId(nalu_payload.data, this.h264_params_);
         if (picture && picture.firstMb === 0) {
           first_picture ??= picture;
-          unpaired_field =
-            picture.field && !(unpaired_field && isComplementaryField(unpaired_field, picture)) ? picture : null;
+          if (picture.field) {
+            if (unpaired_field && isComplementaryField(unpaired_field, picture)) {
+              this.reportTopFieldFirst(!unpaired_field.bottom);
+              unpaired_field = null;
+            } else {
+              unpaired_field = picture;
+            }
+          } else {
+            unpaired_field = null;
+          }
         }
       }
 
@@ -1195,6 +1208,7 @@ class TSDemuxer {
     if (pending) {
       this.pending_video_field_ = null;
       if (first_picture && units.length && isComplementaryField(pending.field, first_picture)) {
+        this.reportTopFieldFirst(!pending.field.bottom);
         for (const unit of units) {
           if (unit.type !== H264NaluType.kSliceAUD) {
             pending.sample.units.push(unit);
@@ -1237,6 +1251,14 @@ class TSDemuxer {
       }
       this.pushVideoSample(avc_sample);
     }
+  }
+
+  private reportTopFieldFirst(topFieldFirst: boolean): void {
+    if (this.top_field_first_ === topFieldFirst) {
+      return;
+    }
+    this.top_field_first_ = topFieldFirst;
+    this.onTopFieldFirst?.(topFieldFirst);
   }
 
   private pushVideoSample(sample: Record<string, unknown> & { length: number }): void {
@@ -1454,7 +1476,7 @@ class TSDemuxer {
 
     // Interlace from codec metadata: H.264 frame_mbs_only_flag == 0 or
     // H.265 field_seq/interlaced_source. The render pipeline enables bwdif
-    // when this is true (TFF).
+    // when this is true; PAFF field order arrives via onTopFieldFirst.
     meta.mayBeInterlaced =
       (details.frame_mbs_only_flag as unknown) === 0 || (details.interlaced_source as unknown) === true;
 

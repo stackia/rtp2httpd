@@ -34,6 +34,8 @@ export interface PlayerMediaInfo {
     width?: number;
     height?: number;
     scanType?: PlayerVideoScanType;
+    /** Field-coded interlaced pictures: true for TFF, false for BFF. */
+    topFieldFirst?: boolean;
     frameRate?: number;
     dynamicRange?: PlayerDynamicRange;
   };

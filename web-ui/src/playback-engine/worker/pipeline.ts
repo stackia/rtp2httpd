@@ -864,6 +864,9 @@ class Pipeline {
     demuxer.onPcr = (pcrBase, bytePosition, discontinuity) => {
       this._recordTsPcr(pcrBase, bytePosition, discontinuity);
     };
+    demuxer.onTopFieldFirst = (topFieldFirst) => {
+      this._mergeMediaInfo({ video: { topFieldFirst } });
+    };
 
     const mp2WasmUrl = this._config.wasmDecoders.mp2;
     if (mp2WasmUrl) {

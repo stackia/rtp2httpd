@@ -10,6 +10,8 @@ export interface VideoRenderPipeline {
   setPictureEnhancementEnabled(enabled: boolean): void;
   /** Apply codec/container scan-type metadata; call when media-info updates. */
   setScanType(scanType?: PlayerVideoScanType): void;
+  /** Apply field order (BFF when false; unknown defaults to TFF). */
+  setTopFieldFirst(topFieldFirst?: boolean): void;
   /** Forget source-specific state; call on channel/source switch. */
   reset(): void;
   /** True while the WebGL canvas is the visible video output. */
@@ -27,8 +29,8 @@ export function isVideoRenderSupported(): boolean {
  * The renderer runs only while the decoded frame size is inside the SD/HD render
  * gate AND the pipeline would do more than reproduce the raw video: either
  * picture enhancement is on, or auto deinterlacing is on and metadata declared
- * interlaced scan. Eligible interlaced frames then use bwdif (always TFF);
- * otherwise the source frame is presented directly.
+ * interlaced scan. Eligible interlaced frames then use bwdif with the reported
+ * field order (TFF when unknown); otherwise the source frame is presented directly.
  * Larger frames, both features disabled, WebGL failures, or missing rVFC support
  * all fall back to the raw video element by reporting active = false.
  */
@@ -43,6 +45,7 @@ export function createVideoRenderPipeline(
       setAutoDeinterlaceEnabled() {},
       setPictureEnhancementEnabled() {},
       setScanType() {},
+      setTopFieldFirst() {},
       reset() {},
       get active() {
         return false;
@@ -208,8 +211,12 @@ export function createVideoRenderPipeline(
       apply();
       publishState();
     },
+    setTopFieldFirst(next?: boolean) {
+      renderer.setTopFieldFirst(next ?? true);
+    },
     reset() {
       scanType = undefined;
+      renderer.setTopFieldFirst(true);
       setCurrentStage("passthrough");
       renderer.resetStream();
       renderer.clearCanvas();

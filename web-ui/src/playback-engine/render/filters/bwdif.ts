@@ -11,8 +11,8 @@ import { type RenderParams, registerFilter, type VideoFilter } from "./types";
  * Field timing: deinterlacing field F of frame N needs the fields before and
  * after it, i.e. frames N-1 and N+1 as weaved textures. The renderer therefore
  * runs one frame behind the video (u_next is the newest upload) — ~40 ms extra
- * latency, irrelevant for IPTV. Rendered at field rate (first field, then the
- * other half a frame later) for 50p motion. Field order is always TFF.
+ * latency, irrelevant for IPTV. Rendered at field rate in the source field order
+ * (top or bottom field first) for 50p motion.
  *
  * Deviations from the FFmpeg reference, all forced by the input being
  * RGB-decoded frames rather than raw YUV planes:

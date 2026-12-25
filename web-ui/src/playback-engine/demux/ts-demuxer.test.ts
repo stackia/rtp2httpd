@@ -164,6 +164,8 @@ describe("H.264 field-coded video", () => {
     const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
     demux.onError = vi.fn();
     demux.onTrackMetadata = vi.fn();
+    const fieldOrders: boolean[] = [];
+    demux.onTopFieldFirst = (topFieldFirst) => fieldOrders.push(topFieldFirst);
     const samples: {
       units: { type: number; data: Uint8Array }[];
       isKeyframe: boolean;
@@ -197,5 +199,48 @@ describe("H.264 field-coded video", () => {
     for (const sample of samples) {
       expect(sample.length).toBe(sample.units.reduce((n, u) => n + 4 + u.data.byteLength, 0));
     }
+    expect(fieldOrders).toEqual([true]);
+  });
+
+  it("reports bottom field first from the coded field order", async () => {
+    const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
+    const sps = buildSps();
+    const pps = buildPps();
+    const slice = (o: { sliceType: number; frameNum: number; field: "top" | "bottom"; pocLsb: number }) =>
+      buildSlice({ sps: sps.sps, pps: pps.pps, ...o });
+    const aud = new Uint8Array([0x09, 0xf0]);
+    const recovery = new Uint8Array([0x06, 0x06, 0x01, 0xc4, 0x80]);
+    const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
+    const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
+    const t0 = 900000;
+    const packets = [
+      pat,
+      pmt,
+      ...pesPackets(
+        annexB(
+          aud,
+          sps.nal,
+          pps.nal,
+          recovery,
+          // Both fields of this access unit arrive in one PES, as in live PAFF.
+          slice({ sliceType: 7, frameNum: 5, field: "bottom", pocLsb: 0 }),
+          slice({ sliceType: 5, frameNum: 5, field: "top", pocLsb: 1 }),
+        ),
+        t0 + 7200,
+        t0,
+      ),
+    ];
+    const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+    demux.onError = vi.fn();
+    demux.onTrackMetadata = vi.fn();
+    demux.onDataAvailable = vi.fn();
+    const fieldOrders: boolean[] = [];
+    demux.onTopFieldFirst = (topFieldFirst) => fieldOrders.push(topFieldFirst);
+    demux.parseChunks(transport(packets, 188), 0);
+    demux.flushPendingPESPackets();
+    demux.flushSegmentBoundary();
+
+    expect(demux.onError).not.toHaveBeenCalled();
+    expect(fieldOrders).toEqual([false]);
   });
 });

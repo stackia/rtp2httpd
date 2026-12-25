@@ -51,11 +51,12 @@ interface PendingField {
  * plain blit otherwise).
  *
  * Passthrough frames are drawn as they arrive. In the bwdif stage arrival and
- * presentation are decoupled: a frame queues its two fields (top field first) at
- * evenly spaced times on a smoothed timeline, and a requestAnimationFrame clock
- * draws each on the vsync nearest its time. Drawing on arrival instead would pass
- * the browser's uneven frame delivery on to the screen, and a frame that comes
- * early would replace the previous frame's second field before it was shown.
+ * presentation are decoupled: a frame queues its two fields in temporal order
+ * (top first for TFF, bottom first for BFF) at evenly spaced times on a smoothed
+ * timeline, and a requestAnimationFrame clock draws each on the vsync nearest
+ * its time. Drawing on arrival instead would pass the browser's uneven frame
+ * delivery on to the screen, and a frame that comes early would replace the
+ * previous frame's second field before it was shown.
  */
 export class VideoRenderer {
   private readonly video: HTMLVideoElement;
@@ -79,6 +80,8 @@ export class VideoRenderer {
   private frameHeight = 0;
   private contextLost = false;
   private stageName: RenderStageName = "passthrough";
+  /** Field-coded streams default to TFF until metadata reports BFF. */
+  private topFieldFirst = true;
   private readonly onContextLost?: () => void;
   private readonly onContextRestored?: () => void;
 
@@ -203,6 +206,16 @@ export class VideoRenderer {
     this.clearPendingFields();
     this.denoiser?.reset();
     if (!enabled) this.releaseEnhancementTargets();
+    this.primeCanvas();
+  }
+
+  /** Select which parity is the temporally first field of each interlaced frame. */
+  setTopFieldFirst(topFieldFirst: boolean): void {
+    if (this.topFieldFirst === topFieldFirst) return;
+    this.topFieldFirst = topFieldFirst;
+    this.clearPendingFields();
+    this.timeline.reset();
+    this.denoiser?.reset();
     this.primeCanvas();
   }
 
@@ -746,10 +759,13 @@ export class VideoRenderer {
     // A framebuffer-rendered stage output is already in native orientation; the raw
     // video upload sampled directly (no stage filter) needs a Y-flip.
     const sourceFlipY = !stageFilter;
+    // `field` is the temporal order (0 = first field, 1 = second field).
+    // TFF keeps top (even) rows first; BFF keeps bottom (odd) rows first.
+    const keepField: 0 | 1 = this.topFieldFirst ? field : field === 0 ? 1 : 0;
     const params: RenderParams = {
       width,
       height,
-      keepField: field,
+      keepField,
       isSecondField: field === 1,
       spatialOnly,
       flipY: sourceFlipY,

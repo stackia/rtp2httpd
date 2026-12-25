@@ -69,6 +69,7 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
       controller.onLiveStateChange = (isLive) => events.emit("live-state-change", isLive);
       controller.onMediaInfo = (info) => {
         renderPipeline?.setScanType(info.video?.scanType);
+        renderPipeline?.setTopFieldFirst(info.video?.topFieldFirst);
         events.emit("media-info", info);
       };
     }

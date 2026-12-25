@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createVideoRenderPipeline, type VideoRenderPipeline } from ".";
 
-const { present, upload } = vi.hoisted(() => ({ present: vi.fn(), upload: vi.fn() }));
+const { present, upload, filterRender } = vi.hoisted(() => ({
+  present: vi.fn(),
+  upload: vi.fn(),
+  filterRender: vi.fn(),
+}));
 
 // Exercise the real pipeline and frame scheduling; GPU output is checked in a browser.
 vi.mock("./presenters", () => ({
@@ -32,7 +36,7 @@ vi.mock("./denoise", () => ({
 }));
 vi.mock("./filters/bwdif", () => ({}));
 vi.mock("./filters/types", () => ({
-  createFilter: (name: string) => ({ name, historyFrames: 2, init() {}, render() {}, destroy() {} }),
+  createFilter: (name: string) => ({ name, historyFrames: 2, init() {}, render: filterRender, destroy() {} }),
 }));
 
 class TestVideo extends EventTarget {
@@ -253,6 +257,27 @@ describe("field presentation", () => {
     const settled = holds(drawn).slice(20);
     expect(Math.max(...settled)).toBe(2);
     expect(settled.reduce((sum, hold) => sum + hold, 0) / settled.length).toBeCloseTo(1.2, 1);
+  });
+
+  it.each([
+    { topFieldFirst: true, first: 0, second: 1 },
+    { topFieldFirst: false, first: 1, second: 0 },
+  ])("presents fields in source order (topFieldFirst=$topFieldFirst)", ({ topFieldFirst, first, second }) => {
+    pipeline.setTopFieldFirst(topFieldFirst);
+    play(window as unknown as TestWindow, steadyArrivals(12));
+
+    const fields = filterRender.mock.calls.map((call) => {
+      const params = call[2] as { keepField: number; isSecondField: boolean };
+      return [params.keepField, params.isSecondField];
+    });
+    const expected = [
+      [first, false],
+      [second, true],
+    ];
+    // The newest frame stays in the ring as bwdif's temporal next picture;
+    // once warmed up, both fields of each frame alternate in source order.
+    expect(fields.length).toBeGreaterThanOrEqual(8);
+    expect(fields.slice(-6)).toEqual([...expected, ...expected, ...expected]);
   });
 
   it("starts a new timeline after a source change", () => {
