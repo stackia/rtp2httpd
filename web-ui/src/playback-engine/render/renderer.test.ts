@@ -53,10 +53,10 @@ class TestVideo extends EventTarget {
     this.callbacks.delete(handle);
   }
 
-  deliverFrame(mediaTime = 0): void {
+  /** `now` is on the time origin of the window that holds the video. */
+  deliverFrame(mediaTime = 0, now = mediaTime * 1000): void {
     const callbacks = [...this.callbacks.values()];
     this.callbacks.clear();
-    const now = mediaTime * 1000;
     for (const callback of callbacks) {
       callback(now, {
         width: 720,
@@ -68,6 +68,27 @@ class TestVideo extends EventTarget {
         processingDuration: 0,
       });
     }
+  }
+}
+
+class TestWindow {
+  private nextHandle = 0;
+  private callbacks = new Map<number, FrameRequestCallback>();
+
+  requestAnimationFrame = (callback: FrameRequestCallback): number => {
+    const handle = ++this.nextHandle;
+    this.callbacks.set(handle, callback);
+    return handle;
+  };
+
+  cancelAnimationFrame = (handle: number): void => {
+    this.callbacks.delete(handle);
+  };
+
+  tick(now: number): void {
+    const callbacks = [...this.callbacks.values()];
+    this.callbacks.clear();
+    for (const callback of callbacks) callback(now);
   }
 }
 
@@ -94,6 +115,7 @@ function createCanvas(): HTMLCanvasElement {
     width: 300,
     height: 150,
     parentElement: null,
+    ownerDocument: { defaultView: window },
     getContext: () => gl,
   }) as unknown as HTMLCanvasElement;
 }
@@ -105,7 +127,7 @@ describe("first decoded video frame", () => {
     vi.clearAllMocks();
     vi.stubGlobal("HTMLVideoElement", TestVideo);
     vi.stubGlobal("HTMLMediaElement", { HAVE_CURRENT_DATA: 2 });
-    vi.stubGlobal("window", { requestAnimationFrame: vi.fn(() => 1), cancelAnimationFrame: vi.fn() });
+    vi.stubGlobal("window", new TestWindow());
   });
 
   afterEach(() => {
@@ -163,5 +185,55 @@ describe("first decoded video frame", () => {
     expect(pipeline.active).toBe(false);
     expect(upload).not.toHaveBeenCalled();
     expect(present).not.toHaveBeenCalled();
+  });
+});
+
+describe("second field presentation", () => {
+  let pipeline: VideoRenderPipeline;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal("HTMLVideoElement", TestVideo);
+    vi.stubGlobal("HTMLMediaElement", { HAVE_CURRENT_DATA: 2 });
+    vi.stubGlobal("window", new TestWindow());
+  });
+
+  afterEach(() => {
+    pipeline?.destroy();
+    vi.unstubAllGlobals();
+  });
+
+  it("follows the canvas into another window with its own time origin, and back", () => {
+    const mainWindow = window as unknown as TestWindow;
+    const pipWindow = new TestWindow();
+    const video = new TestVideo();
+    video.paused = false;
+    const canvas = createCanvas();
+    const moveTo = (defaultView: TestWindow) => Object.assign(canvas, { ownerDocument: { defaultView } });
+    pipeline = createVideoRenderPipeline(video as unknown as HTMLVideoElement, canvas);
+    pipeline.setPictureEnhancementEnabled(false);
+    pipeline.setScanType("interlaced");
+
+    // The main window opened 10 s before the Picture-in-Picture window.
+    const mainStart = 10_000;
+    const expectSecondFieldOnTime = (clock: TestWindow, frameTime: number) => {
+      const presented = present.mock.calls.length;
+      clock.tick(frameTime);
+      expect(present).toHaveBeenCalledTimes(presented);
+      clock.tick(frameTime + 17);
+      expect(present).toHaveBeenCalledTimes(presented + 1);
+    };
+
+    video.deliverFrame(0, mainStart);
+    expectSecondFieldOnTime(mainWindow, mainStart);
+
+    moveTo(pipWindow);
+    video.deliverFrame(0.04, 40);
+    mainWindow.tick(mainStart + 40);
+    expectSecondFieldOnTime(pipWindow, 40);
+
+    moveTo(mainWindow);
+    video.deliverFrame(0.08, mainStart + 80);
+    expectSecondFieldOnTime(mainWindow, mainStart + 80);
   });
 });

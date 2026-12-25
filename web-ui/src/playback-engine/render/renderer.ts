@@ -101,6 +101,8 @@ export class VideoRenderer {
   /** Second field awaiting presentation, with its target display time. */
   private pendingSecondField: PendingField | null = null;
   private presentClockHandle = 0;
+  /** Window whose requestAnimationFrame drives the presentation clock. */
+  private presentClockWindow: Window | null = null;
   private lastPresentClockTs = -1;
   /** Recent deltas between presentation clock ticks, for refresh estimation. */
   private refreshDeltasMs: number[] = [];
@@ -514,15 +516,27 @@ export class VideoRenderer {
    * playing. In the bwdif stage each tick presents the queued second field once
    * its target display time falls within the upcoming vsync interval, so field
    * flips always land on the vsync grid instead of a timer's completion point.
+   *
+   * The clock runs in the window that currently holds the canvas. Document
+   * Picture-in-Picture moves the player into another window with its own time origin,
+   * and rVFC timestamps follow the video there; ticks from the original window would
+   * make every second field look overdue and collapse 50i to 25p.
    */
   private startPresentClock(): void {
+    const clockWindow = this.canvas.ownerDocument.defaultView ?? window;
+    if (clockWindow !== this.presentClockWindow) {
+      // Timestamps and refresh intervals of the previous window do not carry over.
+      this.stopPresentClock();
+      this.refreshDeltasMs = [];
+      this.presentClockWindow = clockWindow;
+    }
     if (this.presentClockHandle) return;
-    this.presentClockHandle = window.requestAnimationFrame(this.presentClockTick);
+    this.presentClockHandle = clockWindow.requestAnimationFrame(this.presentClockTick);
   }
 
   private stopPresentClock(): void {
     if (!this.presentClockHandle) return;
-    window.cancelAnimationFrame(this.presentClockHandle);
+    this.presentClockWindow?.cancelAnimationFrame(this.presentClockHandle);
     this.presentClockHandle = 0;
     this.lastPresentClockTs = -1;
   }
