@@ -523,3 +523,81 @@ describe("source changes", () => {
     expect(present).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("frame callbacks after a window change", () => {
+  let pipeline: VideoRenderPipeline;
+  let video: TestVideo;
+  let clock: TestWindow;
+  /** Media time of the frame on screen, in seconds. */
+  let shown = 0;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clock = new TestWindow();
+    vi.stubGlobal("HTMLVideoElement", TestVideo);
+    vi.stubGlobal("HTMLMediaElement", { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 });
+    vi.stubGlobal("window", clock);
+    vi.stubGlobal(
+      "VideoFrame",
+      class {
+        timestamp = Math.round(shown * 1e6);
+        visibleRect = { width: 720, height: 576 };
+        close() {}
+      },
+    );
+    video = new TestVideo();
+    video.paused = false;
+    video.readyState = 4;
+    pipeline = createPipeline(video);
+    pipeline.setScanType("progressive");
+    shown = 0;
+    video.deliverFrame(0, 0);
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    pipeline.destroy();
+    vi.unstubAllGlobals();
+  });
+
+  /** Show 25 fps video for `frames` frames, with or without frame callbacks. */
+  function play(frames: number, callbacks: boolean): void {
+    for (let i = 0; i < frames; i++) {
+      shown += 0.04;
+      if (callbacks) video.deliverFrame(shown);
+      clock.tick(shown * 1000);
+      clock.tick(shown * 1000 + 20);
+    }
+  }
+
+  it("draws every frame once when callbacks have stopped", () => {
+    pipeline.handleWindowChange();
+    clock.tick(1);
+    play(5, false);
+    vi.clearAllMocks();
+
+    play(10, false);
+    expect(upload).toHaveBeenCalledTimes(10);
+    expect(present).toHaveBeenCalledTimes(10);
+  });
+
+  it("does not draw frames twice while callbacks arrive", () => {
+    pipeline.handleWindowChange();
+    clock.tick(1);
+    play(10, true);
+    expect(upload).toHaveBeenCalledTimes(10);
+  });
+
+  it("returns to callbacks when new media is loaded", () => {
+    pipeline.handleWindowChange();
+    clock.tick(1);
+    play(5, false);
+    pipeline.setSource(video as unknown as HTMLVideoElement, "progressive");
+    vi.clearAllMocks();
+
+    play(5, false);
+    expect(upload).not.toHaveBeenCalled();
+    play(5, true);
+    expect(upload).toHaveBeenCalledTimes(5);
+  });
+});

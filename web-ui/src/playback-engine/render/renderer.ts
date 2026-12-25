@@ -27,6 +27,9 @@ export function isRenderResolutionEligible(width: number, height: number): boole
 const MAX_UPSCALE_WIDTH = 3840;
 const MAX_UPSCALE_HEIGHT = 2160;
 
+/** A frame that stays unreported for this long means that frame callbacks no longer arrive. */
+const LOST_CALLBACK_MS = 100;
+
 /** What a source's latest frame callback reported. */
 export type SourceFrame = Pick<VideoFrameCallbackMetadata, "width" | "height" | "mediaTime">;
 
@@ -81,6 +84,13 @@ export class VideoRenderer {
   /** Leading ring textures that hold frames of the current picture sequence; the rest is spare storage. */
   private validFrames = 0;
   private rvfcHandle = 0;
+  /** Animation frame that checks for frames without a callback; see `handleWindowChange`. */
+  private pollHandle = 0;
+  private pollWindow: Window | null = null;
+  /** `VideoFrame` timestamp of the last frame seen by the check. */
+  private polledTimestamp: number | null = null;
+  private unreportedSince = -1;
+  private callbacksLost = false;
   private running = false;
   private destroyed = false;
   /**
@@ -203,6 +213,8 @@ export class VideoRenderer {
    */
   setSource(video: HTMLVideoElement, frame?: SourceFrame): void {
     this.cancelFrameCallbacks();
+    // Loading media makes the element's frame callbacks work again.
+    this.stopFramePolling();
     if (video !== this.video) {
       this.detachSource();
       this.video = video;
@@ -220,6 +232,53 @@ export class VideoRenderer {
     // which include sample-aspect-ratio scaling on anamorphic broadcasts.
     this.scheduleFrame();
   }
+
+  /**
+   * Call after the player has moved to another window. Chromium runs frame callbacks in
+   * the animation frame of the document that held the video when the frame came. If that
+   * is a Picture-in-Picture window that closes first, the element never reports a frame
+   * again until it loads new media. So check that callbacks still arrive, and take
+   * frames from the animation clock if they do not.
+   */
+  handleWindowChange(): void {
+    this.stopFramePolling();
+    if (typeof VideoFrame === "undefined" || !this.video) return;
+    this.pollWindow = this.canvas.ownerDocument.defaultView ?? window;
+    this.pollHandle = this.pollWindow.requestAnimationFrame(this.pollFrame);
+  }
+
+  private stopFramePolling(): void {
+    this.pollWindow?.cancelAnimationFrame(this.pollHandle);
+    this.pollWindow = null;
+    this.polledTimestamp = null;
+    this.unreportedSince = -1;
+    this.callbacksLost = false;
+  }
+
+  private readonly pollFrame = (now: DOMHighResTimeStamp) => {
+    const video = this.video;
+    if (!video || !this.pollWindow) return;
+    this.pollHandle = this.pollWindow.requestAnimationFrame(this.pollFrame);
+    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+
+    const frame = new VideoFrame(video);
+    const { timestamp, visibleRect } = frame;
+    frame.close();
+    this.polledTimestamp ??= timestamp;
+    if (timestamp === this.polledTimestamp || !visibleRect) return;
+    if (!this.callbacksLost) {
+      if (this.unreportedSince < 0) this.unreportedSince = now;
+      if (now - this.unreportedSince < LOST_CALLBACK_MS) return;
+      this.callbacksLost = true;
+      Log.w(TAG, "Video frame callbacks stopped after a window change; following the animation clock");
+    }
+    this.polledTimestamp = timestamp;
+    // Chromium slows down an invisible video that nobody has requested frames of for a second.
+    if (this.rvfcHandle) video.cancelVideoFrameCallback(this.rvfcHandle);
+    this.rvfcHandle = 0;
+    this.scheduleFrame();
+    this.handleFrame(now, { width: visibleRect.width, height: visibleRect.height, mediaTime: timestamp / 1e6 });
+  };
 
   private detachSource(): void {
     const video = this.video;
@@ -336,6 +395,7 @@ export class VideoRenderer {
     this.destroyContextResources();
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
+    this.stopFramePolling();
     this.detachSource();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -644,11 +704,16 @@ export class VideoRenderer {
 
   private scheduleFrame(): void {
     if (this.destroyed || this.rvfcHandle || !this.video) return;
-    this.rvfcHandle = this.video.requestVideoFrameCallback(this.handleFrame);
+    this.rvfcHandle = this.video.requestVideoFrameCallback(this.handleFrameCallback);
   }
 
-  private readonly handleFrame = (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata) => {
+  private readonly handleFrameCallback: VideoFrameRequestCallback = (now, metadata) => {
     this.rvfcHandle = 0;
+    this.stopFramePolling();
+    this.handleFrame(now, metadata);
+  };
+
+  private readonly handleFrame = (now: DOMHighResTimeStamp, metadata: SourceFrame) => {
     // A frame presented just before its media was unloaded says nothing about the next stream.
     if (!this.video?.videoWidth) {
       this.scheduleFrame();
@@ -669,7 +734,7 @@ export class VideoRenderer {
     this.scheduleFrame();
   };
 
-  private processFrame(now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata): void {
+  private processFrame(now: DOMHighResTimeStamp, metadata: SourceFrame): void {
     const gl = this.gl;
     if (!gl || !this.video || this.contextLost) return;
 
@@ -713,7 +778,7 @@ export class VideoRenderer {
   private frameDurationEstimateMs = 40;
 
   /** Estimate the source frame duration from consecutive rVFC mediaTime values. */
-  private frameDurationMs(metadata: VideoFrameCallbackMetadata): number {
+  private frameDurationMs(metadata: SourceFrame): number {
     if (this.lastMediaTime >= 0) {
       const delta = (metadata.mediaTime - this.lastMediaTime) * 1000;
       if (delta > 10 && delta < 100) this.frameDurationEstimateMs = delta;

@@ -618,6 +618,7 @@ function VideoPlayerComponent({
     const dock = playerDockRef.current;
     if (dock && playerPortalHost.parentNode !== dock) {
       dock.append(playerPortalHost);
+      renderPipelineRef.current?.handleWindowChange();
     }
     documentPiPWindowRef.current = null;
     setIsDocumentPiP(false);
@@ -1760,6 +1761,7 @@ function VideoPlayerComponent({
         setIsPiP(true);
         showControlsImmediately();
         pipWindow.document.body.append(playerPortalHost);
+        renderPipelineRef.current?.handleWindowChange();
         return;
       }
 

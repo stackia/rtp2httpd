@@ -20,6 +20,8 @@ export interface VideoRenderPipeline {
   setScanType(scanType?: PlayerVideoScanType): void;
   /** Stop showing the previous stream's picture; call when the new stream cannot be played. */
   dropHeldPicture(): void;
+  /** Call after the page has moved the player to another window. */
+  handleWindowChange(): void;
   /** Free the buffer of an inactive canvas; call once the page has hidden it. */
   releaseCanvas(): void;
   /** True while the WebGL canvas is the visible video output. */
@@ -54,6 +56,7 @@ export function createVideoRenderPipeline(
       setSource() {},
       setScanType() {},
       dropHeldPicture() {},
+      handleWindowChange() {},
       releaseCanvas() {},
       get active() {
         return false;
@@ -244,6 +247,7 @@ export function createVideoRenderPipeline(
     dropHeldPicture() {
       if (!renderer.frameSize.width) stopRenderChain();
     },
+    handleWindowChange: () => renderer.handleWindowChange(),
     releaseCanvas: () => renderer.releaseCanvas(),
     get active() {
       return active;
