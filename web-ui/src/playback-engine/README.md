@@ -10,7 +10,7 @@ This directory contains the media playback engine used by the web player. Its pu
 - `worker/`: transmux worker protocol, source scheduling, and pipeline orchestration.
 - `demux/`, `remux/`, `hls/`, and `io/`: transport and container processing used by the MSE backend.
 - `transcode/`: MP2 transcoding to FLAC, for audio that browsers cannot decode.
-- `render/`: WebGL deinterlacing and video enhancement used by the MSE backend.
+- `render/`: WebGL deinterlacing and video enhancement for the MSE backend. The player owns one renderer and points it at the visible slot's video.
 - `wasm/`: bundled native sources and WebAssembly artifacts.
 
 Dependencies should flow from `backends/` into the implementation modules. Private implementation modules must not import UI components, and code outside the engine should use `index.ts` unless it needs a documented timeline helper.

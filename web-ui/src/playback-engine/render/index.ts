@@ -1,17 +1,27 @@
 import "./filters/bwdif";
 import type { PlayerRenderState, PlayerVideoScanType } from "../types";
 import Log from "../utils/logger";
-import { isRenderResolutionEligible, type RenderStageName, VideoRenderer } from "./renderer";
+import { isRenderResolutionEligible, type RenderStageName, type SourceFrame, VideoRenderer } from "./renderer";
+
+export type { SourceFrame } from "./renderer";
 
 const TAG = "VideoRenderPipeline";
 
 export interface VideoRenderPipeline {
   setAutoDeinterlaceEnabled(enabled: boolean): void;
   setPictureEnhancementEnabled(enabled: boolean): void;
-  /** Apply codec/container scan-type metadata; call when media-info updates. */
+  /**
+   * Render a new stream from `video`; call when another element takes over and before the
+   * current one loads something else. The output stays as it is until the stream has a
+   * frame. Pass its latest `frame` if it already has one, to show it immediately.
+   */
+  setSource(video: HTMLVideoElement, scanType?: PlayerVideoScanType, frame?: SourceFrame): void;
+  /** Apply scan-type metadata of the current source; call when media-info updates. */
   setScanType(scanType?: PlayerVideoScanType): void;
-  /** Forget source-specific state; call on channel/source switch. */
-  reset(): void;
+  /** Stop showing the previous stream's picture; call when the new stream cannot be played. */
+  dropHeldPicture(): void;
+  /** Free the buffer of an inactive canvas; call once the page has hidden it. */
+  releaseCanvas(): void;
   /** True while the WebGL canvas is the visible video output. */
   readonly active: boolean;
   destroy(): void;
@@ -22,7 +32,7 @@ export function isVideoRenderSupported(): boolean {
 }
 
 /**
- * Wires the WebGL renderer to one video/canvas pair.
+ * Wires the WebGL renderer to the player's canvas and its current source video.
  *
  * The renderer runs only while the decoded frame size is inside the SD/HD render
  * gate AND the pipeline would do more than reproduce the raw video: either
@@ -33,7 +43,6 @@ export function isVideoRenderSupported(): boolean {
  * all fall back to the raw video element by reporting active = false.
  */
 export function createVideoRenderPipeline(
-  video: HTMLVideoElement,
   canvas: HTMLCanvasElement,
   onStateChange?: (state: PlayerRenderState) => void,
 ): VideoRenderPipeline {
@@ -42,8 +51,10 @@ export function createVideoRenderPipeline(
     return {
       setAutoDeinterlaceEnabled() {},
       setPictureEnhancementEnabled() {},
+      setSource() {},
       setScanType() {},
-      reset() {},
+      dropHeldPicture() {},
+      releaseCanvas() {},
       get active() {
         return false;
       },
@@ -53,6 +64,7 @@ export function createVideoRenderPipeline(
 
   let autoDeinterlaceEnabled = true;
   let pictureEnhancementEnabled = true;
+  let source: HTMLVideoElement | null = null;
   let active = false;
   let destroyed = false;
   let renderRunning = false;
@@ -88,7 +100,6 @@ export function createVideoRenderPipeline(
     autoDeinterlaceEnabled && scanType === "interlaced" ? "bwdif" : "passthrough";
 
   const renderer = new VideoRenderer(
-    video,
     canvas,
     () => {
       if (destroyed) return;
@@ -156,11 +167,14 @@ export function createVideoRenderPipeline(
 
   const apply = () => {
     const { width, height } = renderer.frameSize;
+    // Nothing to decide on yet: keep showing the previous picture.
+    if (!source || !width || !height) return;
+    const video = source;
     const eligible =
       isRenderResolutionEligible(width, height) && isRenderResolutionEligible(video.videoWidth, video.videoHeight);
     if (eligible !== lastEligibility) {
       if (eligible) Log.i(TAG, `Render gate enabled for ${width}x${height}`);
-      else if (width > 0 && height > 0) {
+      else {
         Log.i(
           TAG,
           `Render gate disabled for ${width}x${height} (${video.videoWidth}x${video.videoHeight} display); falling back to raw video`,
@@ -186,9 +200,28 @@ export function createVideoRenderPipeline(
     setActive(true);
   };
 
-  apply();
+  // A stream without video never delivers a frame that would replace the held picture.
+  // At loadedmetadata it is too early to tell: WebKit does not know the size of a video yet.
+  const handleLoadedData = () => {
+    if (source?.videoWidth === 0) stopRenderChain();
+  };
 
   return {
+    setSource(video, nextScanType, frame) {
+      if (video !== source) {
+        source?.removeEventListener("loadeddata", handleLoadedData);
+        video.addEventListener("loadeddata", handleLoadedData);
+        source = video;
+      }
+      scanType = nextScanType;
+      renderer.setSource(video, frame);
+      if (frame) {
+        apply();
+        renderer.showCurrentFrame();
+      } else if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+        handleLoadedData();
+      }
+    },
     setAutoDeinterlaceEnabled(next: boolean) {
       if (autoDeinterlaceEnabled === next) return;
       autoDeinterlaceEnabled = next;
@@ -208,19 +241,16 @@ export function createVideoRenderPipeline(
       apply();
       publishState();
     },
-    reset() {
-      scanType = undefined;
-      setCurrentStage("passthrough");
-      renderer.resetStream();
-      renderer.clearCanvas();
-      apply();
-      publishState();
+    dropHeldPicture() {
+      if (!renderer.frameSize.width) stopRenderChain();
     },
+    releaseCanvas: () => renderer.releaseCanvas(),
     get active() {
       return active;
     },
     destroy() {
       destroyed = true;
+      source?.removeEventListener("loadeddata", handleLoadedData);
       renderer.destroy();
     },
   };

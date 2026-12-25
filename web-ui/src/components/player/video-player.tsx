@@ -31,15 +31,20 @@ import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-sto
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
   createPlaybackBackend,
+  createVideoRenderPipeline,
   defaultConfig,
   getPlaybackBackendKind,
   isMSEPlaybackSupported,
+  isVideoRenderSupported,
   type PlaybackBackend,
   type PlayerError,
   PlayerErrors,
   type PlayerMediaInfo,
   type PlayerRenderState,
   type PlayerSegment,
+  type PlayerVideoScanType,
+  type SourceFrame,
+  type VideoRenderPipeline,
 } from "../../playback-engine";
 import {
   createLiveSessionAnchor,
@@ -110,6 +115,8 @@ const MAX_RETRIES = 3;
  * a stream the browser can never decode must not reload forever.
  */
 const MAX_FREE_DECODE_ERROR_RETRIES = 5;
+/** How long a channel switch waits for the first frame of a slot that is already playing. */
+const FIRST_FRAME_TIMEOUT_MS = 500;
 const INACTIVE_RENDER_STATE: PlayerRenderState = { active: false, deinterlacing: false };
 
 type SlotId = "a" | "b";
@@ -119,6 +126,10 @@ type PendingTransition = {
   slotId: SlotId;
   player: PlaybackBackend;
   startedAt: number;
+  /** Latest frame decoded by the slot. */
+  frame?: SourceFrame;
+  /** The slot is playing; the switch completes with its first frame. */
+  playing?: boolean;
 };
 
 function otherSlot(id: SlotId): SlotId {
@@ -296,8 +307,9 @@ function VideoPlayerComponent({
   });
   const slotAVideoRef = useRef<HTMLVideoElement>(null);
   const slotBVideoRef = useRef<HTMLVideoElement>(null);
-  const slotACanvasRef = useRef<HTMLCanvasElement>(null);
-  const slotBCanvasRef = useRef<HTMLCanvasElement>(null);
+  /** Shows the processed picture of whichever slot is active. */
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const renderPipelineRef = useRef<VideoRenderPipeline | null>(null);
   const slotAPlayerRef = useRef<PlaybackBackend | null>(null);
   const slotBPlayerRef = useRef<PlaybackBackend | null>(null);
   const slotLiveStateRef = useRef<Record<SlotId, boolean>>({ a: true, b: true });
@@ -307,6 +319,8 @@ function VideoPlayerComponent({
     a: null,
     b: null,
   });
+  /** Synchronous copy of each slot's scan type; the renderer needs it when the slot becomes its source. */
+  const slotScanTypeRef = useRef<Partial<Record<SlotId, PlayerVideoScanType>>>({});
   const transitionGenRef = useRef(0);
   const pendingTransitionRef = useRef<PendingTransition | null>(null);
   const hasStartedPlaybackRef = useRef(false);
@@ -315,24 +329,9 @@ function VideoPlayerComponent({
   const skipNextSegmentsLoadRef = useRef(false);
 
   const slotVideoRef = (id: SlotId) => (id === "a" ? slotAVideoRef : slotBVideoRef);
-  const slotCanvasRef = (id: SlotId) => (id === "a" ? slotACanvasRef : slotBCanvasRef);
   const slotPlayerRef = (id: SlotId) => (id === "a" ? slotAPlayerRef : slotBPlayerRef);
 
-  const [slotRenderStates, setSlotRenderStates] = useState<Record<SlotId, PlayerRenderState>>({
-    a: INACTIVE_RENDER_STATE,
-    b: INACTIVE_RENDER_STATE,
-  });
-  const setSlotRenderState = (slotId: SlotId, renderState: PlayerRenderState) =>
-    setSlotRenderStates((previousStates) =>
-      previousStates[slotId].active === renderState.active &&
-      previousStates[slotId].deinterlacing === renderState.deinterlacing
-        ? previousStates
-        : { ...previousStates, [slotId]: renderState },
-    );
-  const renderActiveSlots = {
-    a: slotRenderStates.a.active,
-    b: slotRenderStates.b.active,
-  };
+  const [renderState, setRenderState] = useState(INACTIVE_RENDER_STATE);
 
   const getActiveSlotId = () => activeSlotIdRef.current;
   const getActiveVideo = () => slotVideoRef(getActiveSlotId()).current;
@@ -651,7 +650,6 @@ function VideoPlayerComponent({
   const destroySlot = useEffectEvent((slotId: SlotId) => {
     slotPlayerRef(slotId).current?.destroy();
     slotPlayerRef(slotId).current = null;
-    setSlotRenderState(slotId, INACTIVE_RENDER_STATE);
   });
 
   const stopPendingTransition = useEffectEvent(() => {
@@ -661,12 +659,7 @@ function VideoPlayerComponent({
     cancelPendingTransition();
   });
 
-  const stopSlotIfPlayerStillMatches = useEffectEvent((slotId: SlotId, player: PlaybackBackend) => {
-    if (slotPlayerRef(slotId).current !== player) return;
-    player.stop();
-  });
-
-  const completeTransition = useEffectEvent((newActiveId: SlotId) => {
+  const completeTransition = useEffectEvent((newActiveId: SlotId, frame?: SourceFrame) => {
     const oldActiveId = getActiveSlotId();
     const oldPlayer = slotPlayerRef(oldActiveId).current;
     const oldState = oldPlayer?.getState();
@@ -678,33 +671,80 @@ function VideoPlayerComponent({
       newPlayer.setVolume(savedVolume);
       newPlayer.setMuted(savedMuted);
       applyPlayerSettings(newPlayer);
+      renderPipelineRef.current?.setSource(newPlayer.mediaElement, slotScanTypeRef.current[newActiveId], frame);
     }
 
-    // Hard switch: reveal new stream first, then tear down the old slot
+    // The old slot may still be on screen; it is stopped once the new one has replaced it.
+    if (oldActiveId !== newActiveId) oldPlayer?.setMuted(true);
     activeSlotIdRef.current = newActiveId;
     setVisibleSlotId(newActiveId);
     setIsLive(slotLiveStateRef.current[newActiveId]);
     setIsLoading(false);
-
-    if (oldActiveId !== newActiveId && oldPlayer) {
-      stopSlotIfPlayerStillMatches(oldActiveId, oldPlayer);
-    }
   });
+
+  const stopReplacedSlot = useEffectEvent(() => {
+    const hiddenId = otherSlot(visibleSlotId);
+    if (hiddenId === getActiveSlotId() || pendingTransitionRef.current?.slotId === hiddenId) return;
+    slotPlayerRef(hiddenId).current?.stop();
+  });
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: runs after the DOM shows the other slot
+  useLayoutEffect(() => {
+    stopReplacedSlot();
+  }, [visibleSlotId]);
 
   /** Commit a pending channel switch after the new slot has started successfully. */
   const completePendingSwitchIfNeeded = useEffectEvent(
-    (slotId: SlotId, eventTimeStamp?: number, expected?: Pick<PendingTransition, "gen" | "player">): boolean => {
+    (slotId: SlotId, expected?: Pick<PendingTransition, "gen" | "player">): boolean => {
       const pending = pendingTransitionRef.current;
       if (!pending || pending.slotId !== slotId) return false;
       if (pending.gen !== transitionGenRef.current) return false;
       if (slotPlayerRef(slotId).current !== pending.player) return false;
       if (expected && (pending.gen !== expected.gen || pending.player !== expected.player)) return false;
-      if (eventTimeStamp !== undefined && eventTimeStamp < pending.startedAt) return false;
       cancelPendingTransition();
-      completeTransition(slotId);
+      completeTransition(slotId, pending.frame);
       return true;
     },
   );
+
+  const completeStartedSwitch = useEffectEvent((pending: PendingTransition): boolean => {
+    if (!completePendingSwitchIfNeeded(pending.slotId, pending)) return false;
+    handlePlaybackStarted(pending.slotId);
+    return true;
+  });
+
+  /** Track the frames of the pending slot, so that the switch can show one immediately. */
+  const watchPendingFrames = useEffectEvent((pending: PendingTransition) => {
+    if (!renderPipelineRef.current || !isVideoRenderSupported()) return;
+    const video = pending.player.mediaElement;
+    const handleFrame = (_now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata) => {
+      if (pendingTransitionRef.current !== pending) return;
+      // Skip a frame that was presented just before its media was unloaded.
+      if (video.videoWidth > 0) pending.frame = metadata;
+      if (pending.playing && pending.frame) completeStartedSwitch(pending);
+      else video.requestVideoFrameCallback(handleFrame);
+    };
+    video.requestVideoFrameCallback(handleFrame);
+  });
+
+  /** The pending slot plays: switch now if it has a picture, otherwise with its first frame. */
+  const handlePendingSlotPlaying = useEffectEvent((pending: PendingTransition) => {
+    const awaitsFrame =
+      renderPipelineRef.current &&
+      isVideoRenderSupported() &&
+      !pending.frame &&
+      pending.player.mediaElement.videoWidth > 0;
+    if (!awaitsFrame) {
+      completeStartedSwitch(pending);
+      return;
+    }
+    if (pending.playing) return;
+    pending.playing = true;
+    // Browsers present no frames while the page is hidden.
+    window.setTimeout(() => {
+      if (completeStartedSwitch(pending)) renderPipelineRef.current?.dropHeldPicture();
+    }, FIRST_FRAME_TIMEOUT_MS);
+  });
 
   const isPendingTransitionExpected = useEffectEvent(
     (slotId: SlotId, expected?: Pick<PendingTransition, "gen" | "player">): boolean => {
@@ -857,6 +897,7 @@ function VideoPlayerComponent({
     }
 
     // No more sources to try, show error
+    renderPipelineRef.current?.dropHeldPicture();
     setError(errorDisplay);
     onError?.(errorMessage);
     setIsLoading(false);
@@ -907,6 +948,15 @@ function VideoPlayerComponent({
     setNeedsUserInteraction(true);
   });
 
+  const ensureRenderPipeline = useEffectEvent(() => {
+    const canvas = canvasRef.current;
+    if (renderPipelineRef.current || !canvas || playbackBackendKind !== "mse") return;
+    const pipeline = createVideoRenderPipeline(canvas, setRenderState);
+    pipeline.setAutoDeinterlaceEnabled(autoDeinterlace);
+    pipeline.setPictureEnhancementEnabled(pictureEnhancement);
+    renderPipelineRef.current = pipeline;
+  });
+
   const createPlayerForSlot = useEffectEvent((slotId: SlotId): PlaybackBackend | null => {
     const video = slotVideoRef(slotId).current;
     if (!video || (playbackBackendKind === "mse" && !isMSEPlaybackSupported())) return null;
@@ -914,12 +964,8 @@ function VideoPlayerComponent({
     const existing = slotPlayerRef(slotId).current;
     if (existing) return existing;
 
-    const p = createPlaybackBackend(video, {
-      wasmDecoders: { mp2: mp2WasmUrl },
-      renderCanvas: slotCanvasRef(slotId).current ?? undefined,
-      autoDeinterlace,
-      pictureEnhancement,
-    });
+    ensureRenderPipeline();
+    const p = createPlaybackBackend(video, { wasmDecoders: { mp2: mp2WasmUrl } });
     p.setVolume(volume);
     p.setMuted(isMuted);
     p.on("error", (e) => {
@@ -947,15 +993,12 @@ function VideoPlayerComponent({
         handleAudioSuspended();
       }
     });
-    p.on("render-state-change", (renderState) => {
-      if (slotPlayerRef(slotId).current === p) {
-        setSlotRenderState(slotId, renderState);
-      }
-    });
     p.on("media-info", (mediaInfo) => {
-      if (slotPlayerRef(slotId).current === p) {
-        setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: mediaInfo }));
-      }
+      if (slotPlayerRef(slotId).current !== p) return;
+      const scanType = mediaInfo.video?.scanType;
+      slotScanTypeRef.current[slotId] = scanType;
+      if (slotId === getActiveSlotId()) renderPipelineRef.current?.setScanType(scanType);
+      setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: mediaInfo }));
     });
     p.on("time-update", (time) => {
       if (slotPlayerRef(slotId).current !== p || slotId !== getActiveSlotId()) return;
@@ -1013,9 +1056,15 @@ function VideoPlayerComponent({
     },
   );
 
+  const clearSlotMediaInfo = useEffectEvent((slotId: SlotId) => {
+    slotScanTypeRef.current[slotId] = undefined;
+    setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: null }));
+  });
+
   const loadActiveSlotSegments = useEffectEvent(
     (player: PlaybackBackend, slotId: SlotId, newSegments: PlayerSegment[]) => {
-      setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: null }));
+      clearSlotMediaInfo(slotId);
+      renderPipelineRef.current?.setSource(player.mediaElement);
       player.loadSegments(newSegments);
 
       if (shouldAutoPlayRef.current) {
@@ -1194,12 +1243,16 @@ function VideoPlayerComponent({
       pendingPlayer.setMuted(true);
     }
 
-    const pendingTransition = { gen, slotId: pendingId, player: pendingPlayer, startedAt: performance.now() };
+    const pendingTransition: PendingTransition = {
+      gen,
+      slotId: pendingId,
+      player: pendingPlayer,
+      startedAt: performance.now(),
+    };
     pendingTransitionRef.current = pendingTransition;
-    // The pending slot resets render state on loadSegments; interlaced metadata
-    // from the new source can enable bwdif before the switch completes.
-    setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [pendingId]: null }));
+    clearSlotMediaInfo(pendingId);
     pendingPlayer.loadSegments(newSegments);
+    watchPendingFrames(pendingTransition);
 
     if (shouldAutoPlayRef.current) {
       playVideoWithAutoplayFallback(pendingId, pendingTransition);
@@ -1215,19 +1268,20 @@ function VideoPlayerComponent({
   useEffect(() => {
     return () => {
       cancelPendingTransition();
+      renderPipelineRef.current?.destroy();
+      renderPipelineRef.current = null;
+      setRenderState(INACTIVE_RENDER_STATE);
       destroySlot("a");
       destroySlot("b");
     };
   }, []);
 
   useEffect(() => {
-    slotAPlayerRef.current?.setAutoDeinterlace(autoDeinterlace);
-    slotBPlayerRef.current?.setAutoDeinterlace(autoDeinterlace);
+    renderPipelineRef.current?.setAutoDeinterlaceEnabled(autoDeinterlace);
   }, [autoDeinterlace]);
 
   useEffect(() => {
-    slotAPlayerRef.current?.setPictureEnhancement(pictureEnhancement);
-    slotBPlayerRef.current?.setPictureEnhancement(pictureEnhancement);
+    renderPipelineRef.current?.setPictureEnhancementEnabled(pictureEnhancement);
   }, [pictureEnhancement]);
 
   useEffect(() => {
@@ -1274,11 +1328,14 @@ function VideoPlayerComponent({
   const handleVideoPlaying = useEffectEvent((slotId: SlotId, eventTimeStamp: number) => {
     const pending = currentPendingTransition(slotId);
     if (pending) {
-      completePendingSwitchIfNeeded(slotId, eventTimeStamp, pending);
+      // An event queued before this load belongs to the slot's previous stream.
+      if (eventTimeStamp >= pending.startedAt) handlePendingSlotPlaying(pending);
+      return;
     }
+    if (slotId === getActiveSlotId()) handlePlaybackStarted(slotId);
+  });
 
-    if (slotId !== getActiveSlotId()) return;
-
+  const handlePlaybackStarted = useEffectEvent((slotId: SlotId) => {
     hasStartedPlaybackRef.current = true;
     setIsLoading(false);
     setIsPlaying(true);
@@ -1803,7 +1860,14 @@ function VideoPlayerComponent({
     };
   }, [needsUserInteraction, isDocumentPiP]);
 
+  // Traditional video PiP uses the video element itself, so the page shows it instead of the canvas.
   const isVideoPiP = isPiP && !isDocumentPiP;
+  const isCanvasVisible = renderState.active && !isVideoPiP;
+
+  useLayoutEffect(() => {
+    if (!renderState.active) renderPipelineRef.current?.releaseCanvas();
+  }, [renderState.active]);
+
   const playerSurface = (
     // biome-ignore lint/a11y/useKeyWithClickEvents: surface click only toggles chrome visibility; keyboard users drive the real controls via focusable buttons and global key shortcuts
     <div
@@ -1825,33 +1889,29 @@ function VideoPlayerComponent({
     >
       {/* Player area sizes the 16:9 frame via container queries; sources stretch to 16:9 inside it. */}
       <div className="relative aspect-video h-auto max-h-full w-full max-w-full overflow-hidden [@container_video_(max-aspect-ratio:_16/9)]:h-auto [@container_video_(max-aspect-ratio:_16/9)]:w-full [@container_video_(min-aspect-ratio:_16/9)]:h-full [@container_video_(min-aspect-ratio:_16/9)]:w-auto">
-        {(visibleSlotId === "a" ? (["b", "a"] as const) : (["a", "b"] as const)).map((slotId) => (
-          <div key={slotId} className="contents">
-            {/* biome-ignore lint/a11y/useMediaCaption: live streaming video has no caption tracks */}
-            <video
-              ref={slotId === "a" ? slotAVideoRef : slotBVideoRef}
-              className={clsx(
-                "absolute inset-0 size-full min-h-0 min-w-0 object-fill",
-                // Background slot: opacity keeps requestVideoFrameCallback firing so
-                // WebGL rendering/detection can warm up during seamless switch.
-                visibleSlotId !== slotId && "opacity-0 pointer-events-none",
-                // Active slot: hide raw video behind the WebGL canvas output.
-                // Traditional video PiP uses the video element itself, so keep it visible and hide canvas instead.
-                visibleSlotId === slotId && renderActiveSlots[slotId] && !isVideoPiP && "opacity-0",
-              )}
-              playsInline
-              webkit-playsinline="true"
-              x5-playsinline="true"
-            />
-            <canvas
-              ref={slotId === "a" ? slotACanvasRef : slotBCanvasRef}
-              className={clsx(
-                "pointer-events-none absolute inset-0 size-full min-h-0 min-w-0",
-                (isVideoPiP || visibleSlotId !== slotId || !renderActiveSlots[slotId]) && "hidden",
-              )}
-            />
-          </div>
+        {(["a", "b"] as const).map((slotId) => (
+          // biome-ignore lint/a11y/useMediaCaption: live streaming video has no caption tracks
+          <video
+            key={slotId}
+            ref={slotVideoRef(slotId)}
+            className={clsx(
+              "absolute inset-0 size-full min-h-0 min-w-0 object-fill",
+              // Hide with opacity: a video without a box gets no requestVideoFrameCallback,
+              // which feeds the canvas and tells when the pending slot has a picture.
+              visibleSlotId !== slotId ? "opacity-0 pointer-events-none" : isCanvasVisible && "opacity-0",
+            )}
+            playsInline
+            webkit-playsinline="true"
+            x5-playsinline="true"
+          />
         ))}
+        <canvas
+          ref={canvasRef}
+          className={clsx(
+            "pointer-events-none absolute inset-0 size-full min-h-0 min-w-0",
+            !isCanvasVisible && "hidden",
+          )}
+        />
       </div>
 
       {/*
@@ -2079,7 +2139,7 @@ function VideoPlayerComponent({
             onScrubbingChange={handleScrubbingChange}
             locale={locale}
             mediaInfo={slotMediaInfo[visibleSlotId]}
-            renderState={slotRenderStates[visibleSlotId]}
+            renderState={renderState}
             seekStartTime={streamStartTime}
             liveSessionAnchor={liveSessionAnchor}
             isPlaying={isPlaying}

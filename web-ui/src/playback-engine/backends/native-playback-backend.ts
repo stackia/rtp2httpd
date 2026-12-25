@@ -161,7 +161,6 @@ export function createNativePlaybackBackend(video: HTMLVideoElement, config?: Pa
         return entry;
       });
       segmentIndex = 0;
-      events.emit("render-state-change", { active: false, deinterlacing: false });
       events.emit("live-state-change", isLiveSource());
       loadCurrentEntry(shouldPlay);
     },
@@ -233,8 +232,6 @@ export function createNativePlaybackBackend(video: HTMLVideoElement, config?: Pa
 
     setLiveSessionAnchor(_anchor: LiveSessionAnchor) {},
     setLiveSync(_enabled: boolean) {},
-    setAutoDeinterlace(_enabled: boolean) {},
-    setPictureEnhancement(_enabled: boolean) {},
 
     stop() {
       shouldPlay = false;

@@ -1,7 +1,6 @@
 import { getRuntimeLogLevel } from "../../lib/runtime-config";
 import { defaultConfig, type PlayerConfig } from "../config";
 import { createMSEPlaybackController } from "../mse/playback-controller";
-import { createVideoRenderPipeline, type VideoRenderPipeline } from "../render";
 import type { LiveSessionAnchor, MSEPlaybackController, PlaybackBackend } from "../types";
 import Log from "../utils/logger";
 import { createPlaybackEventEmitter, resolveSegmentUrls } from "./backend-utils";
@@ -28,15 +27,6 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
   let destroyed = false;
   const events = createPlaybackEventEmitter();
 
-  let renderPipeline: VideoRenderPipeline | null = null;
-  if (fullConfig.renderCanvas) {
-    renderPipeline = createVideoRenderPipeline(video, fullConfig.renderCanvas, (state) =>
-      events.emit("render-state-change", state),
-    );
-    renderPipeline.setAutoDeinterlaceEnabled(fullConfig.autoDeinterlace);
-    renderPipeline.setPictureEnhancementEnabled(fullConfig.pictureEnhancement);
-  }
-
   let controller: MSEPlaybackController | null = null;
 
   const onTimeUpdate = () => events.emit("time-update", video.currentTime);
@@ -59,18 +49,10 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
 
   function getController(): MSEPlaybackController {
     if (!controller) {
-      // DOM elements are not structured-cloneable, so keep the canvas out of the worker config.
-      controller = createMSEPlaybackController(
-        video,
-        { ...fullConfig, renderCanvas: undefined },
-        events.getHandlers("seek-needed"),
-      );
+      controller = createMSEPlaybackController(video, fullConfig, events.getHandlers("seek-needed"));
       controller.onError = (error) => events.emit("error", error);
       controller.onLiveStateChange = (isLive) => events.emit("live-state-change", isLive);
-      controller.onMediaInfo = (info) => {
-        renderPipeline?.setScanType(info.video?.scanType);
-        events.emit("media-info", info);
-      };
+      controller.onMediaInfo = (info) => events.emit("media-info", info);
     }
     return controller;
   }
@@ -81,7 +63,6 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
 
     loadSegments(segments) {
       if (destroyed || !segments.length) return;
-      renderPipeline?.reset();
       getController().loadSegments(resolveSegmentUrls(segments));
     },
 
@@ -107,12 +88,9 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
     goLive: (targetMseSeconds) => controller?.goLive(targetMseSeconds),
     setLiveSessionAnchor: (anchor: LiveSessionAnchor) => controller?.setLiveSessionAnchor(anchor),
     setLiveSync: (enabled) => controller?.setLiveSync(enabled),
-    setAutoDeinterlace: (enabled) => renderPipeline?.setAutoDeinterlaceEnabled(enabled),
-    setPictureEnhancement: (enabled) => renderPipeline?.setPictureEnhancementEnabled(enabled),
 
     stop() {
       if (destroyed) return;
-      renderPipeline?.reset();
       controller?.suspend();
     },
 
@@ -127,8 +105,6 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
       video.removeEventListener("error", onError);
       video.removeEventListener("waiting", onWaiting);
       video.removeEventListener("volumechange", onVolumeChange);
-      renderPipeline?.destroy();
-      renderPipeline = null;
       controller?.destroy();
       controller = null;
     },

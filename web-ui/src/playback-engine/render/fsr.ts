@@ -371,6 +371,7 @@ export class FsrPresenter implements Presenter {
 
     const upscaling = dstWidth > srcWidth + 0.5 || dstHeight > srcHeight + 0.5;
     if (!upscaling) {
+      this.deleteIntermediateTarget(gl);
       this.runRcas(gl, texture, dstWidth, dstHeight, outputFbo, flipY, false);
       return;
     }
