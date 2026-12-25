@@ -431,7 +431,8 @@ function PlayerControlsComponent({
       className={clsx(
         "player-performance-controls-background player-performance-effect player-performance-gradient flex w-full flex-col gap-1 bg-[linear-gradient(to_top,rgba(2,8,23,0.98)_0%,rgba(8,22,51,0.9)_46%,rgba(21,27,69,0.48)_72%,transparent_100%)] pt-4 pr-[max(0.375rem,env(safe-area-inset-right))] pb-1 pl-[max(0.375rem,env(safe-area-inset-left))] md:gap-2 md:pt-9 md:pb-3 md:pl-[max(0.75rem,env(safe-area-inset-left))]",
         hasTimeline && "player-performance-controls-with-timeline",
-        showSidebar ? "md:pr-3" : "md:pr-[max(0.75rem,env(safe-area-inset-right))]",
+        "md:pr-[max(0.75rem,env(safe-area-inset-right))]",
+        showSidebar && "split:pr-1.5 md:split:pr-3",
         "[@container_video_(max-height:_320px)]:gap-0.5 [@container_video_(max-height:_320px)]:pt-2 [@container_video_(max-height:_320px)]:pb-0.5 md:[@container_video_(max-height:_320px)]:gap-0.5 md:[@container_video_(max-height:_320px)]:pt-2 md:[@container_video_(max-height:_320px)]:pb-0.5 [@container_video_(max-height:_220px)]:pt-1 md:[@container_video_(max-height:_220px)]:pt-1",
       )}
     >
@@ -630,14 +631,14 @@ function PlayerControlsComponent({
             </button>
           )}
 
-          {/* Toggle Sidebar - Hidden on mobile */}
+          {/* Toggle Sidebar - Only in the split layout; stacked, the sidebar is always visible */}
           {onToggleSidebar && (
             <button
               type="button"
               onClick={onToggleSidebar}
               className={clsx(
                 PLAYER_CONTROL_BUTTON_CLASS,
-                "hidden cursor-pointer p-1.5 md:flex md:p-2",
+                "hidden cursor-pointer p-1.5 md:p-2 split:flex",
                 COMPACT_BUTTON_CLASS,
               )}
               title={showSidebar ? t("hideSidebar") : t("showSidebar")}
