@@ -1,8 +1,9 @@
 import { H264ReferenceGuard } from "../h264/ref-guard";
+import { type AudioTranscoder, FLAC_BLOCK_SIZE } from "../transcode/mp2-transcoder";
+import { type TranscodedAudioFormat, TranscodedAudioTrack } from "../transcode/transcoded-audio-track";
 import { isFirefox } from "../utils/browser";
 import { IllegalStateException } from "../utils/exception";
 import Log from "../utils/logger";
-import AAC from "./aac-silent";
 import {
   DEFAULT_MEDIA_SEGMENT_BATCH_DURATION_MS,
   DEFAULT_MEDIA_SEGMENT_BATCH_MAX_BYTES,
@@ -98,7 +99,19 @@ interface TrackTimingState {
   durationResidual: number;
 }
 
-type PcmTimestampMapping = { action: "drop" } | { action: "emit"; time: number; trimStartMs: number };
+interface Mp2Payload {
+  data: Uint8Array;
+  /** Source timestamp (ms) of the first frame that begins in this payload. */
+  ptsMs: number | undefined;
+}
+
+/**
+ * Upper bound for payloads waiting for the transcoder or the video timeline:
+ * over a minute of audio, as catchup input can arrive much faster than realtime.
+ */
+const MAX_QUEUED_MP2_PAYLOADS = 4096;
+/** Default for `maxAudioLagMs`: well above the multiplexing delay of a continuous stream. */
+const DEFAULT_MAX_AUDIO_LAG_MS = 3000;
 
 type InitSegmentCallback = (type: string, segment: InitSegment) => void;
 type MediaSegmentCallback = (type: string, segment: MediaSegment) => void;
@@ -111,6 +124,12 @@ interface DataProducer {
 export interface MP4RemuxerOptions {
   mediaSegmentBatchDurationMs?: number;
   mediaSegmentBatchMaxBytes?: number;
+  /**
+   * Playback cannot continue past the end of the audio track. Transcoded audio
+   * that trails the video by more than this is considered missing and replaced
+   * with silence.
+   */
+  maxAudioLagMs?: number;
 }
 
 function writeUint32(data: Uint8Array, offset: number, value: number): void {
@@ -135,11 +154,9 @@ class MP4Remuxer {
   private _videoStashedLastSample: VideoSample | null;
   private _audioTiming: TrackTimingState;
   private _videoTiming: TrackTimingState;
-  private _pcmTiming: TrackTimingState;
   private _videoPresentationOffset: number | undefined;
   /** Presentation offset in effect before the last discontinuity, reused when timestamps turn out continuous. */
   private _videoPresentationOffsetBeforeDiscontinuity: number | undefined;
-  private _videoInitialPresentationOffset: number | undefined;
   private _videoInitialOutputTime: number | undefined;
   /** Keeps open-GOP / spliced H.264 decodable by strict decoders (null for other codecs). */
   private _h264Guard: H264ReferenceGuard | null;
@@ -155,12 +172,23 @@ class MP4Remuxer {
 
   private _mp3UseMpegAudio: boolean;
 
-  private _silentAudioMode: boolean;
-  private _silentAudioLastDts: number | undefined;
-  private _silentAudioDurationResidual: number;
+  /** Null until the transcoder has loaded; MP2 payloads are queued meanwhile. */
+  private _transcoder: AudioTranscoder | null;
+  private _transcodedAudio: TranscodedAudioTrack | null;
+  /** Format announced by the last FLAC initialization segment. */
+  private _flacInitFormat: TranscodedAudioFormat | null;
+  private _flacSequenceNumber: number;
+  private _mp2Queue: Array<Mp2Payload | "discontinuity">;
+  /** Source minus output presentation time (ms) of current video; undefined until video sets it. */
+  private _videoTimelineShift: number | undefined;
+  /** Source timestamp (ms) up to which MP2 audio has been output. */
+  private _mp2SourceEndMs = Number.NEGATIVE_INFINITY;
+  /** At the start of a spliced input, audio up to this source timestamp has been output before. */
+  private _mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
   private _tsSegmentContinuityNormalization: boolean;
   private _mediaSegmentBatchDurationMs: number;
   private _mediaSegmentBatchMaxBytes: number;
+  private _maxAudioLagMs: number;
   private _audioMediaSegmentEmitted: boolean;
   private _videoMediaSegmentEmitted: boolean;
 
@@ -178,10 +206,8 @@ class MP4Remuxer {
     this._videoStashedLastSample = null;
     this._audioTiming = this._createTrackTimingState();
     this._videoTiming = this._createTrackTimingState();
-    this._pcmTiming = this._createTrackTimingState();
     this._videoPresentationOffset = undefined;
     this._videoPresentationOffsetBeforeDiscontinuity = undefined;
-    this._videoInitialPresentationOffset = undefined;
     this._videoInitialOutputTime = undefined;
     this._h264Guard = null;
     this._h264GuardAvcc = undefined;
@@ -196,9 +222,13 @@ class MP4Remuxer {
     // While only FireFox supports 'audio/mp4, codecs="mp3"', use 'audio/mpeg' for chrome, safari, ...
     this._mp3UseMpegAudio = !isFirefox;
 
-    this._silentAudioMode = false;
-    this._silentAudioLastDts = undefined;
-    this._silentAudioDurationResidual = 0;
+    this._transcoder = null;
+    this._transcodedAudio = null;
+    this._flacInitFormat = null;
+    this._flacSequenceNumber = 0;
+    // The transcoder may still hold decoder state from a previous timeline.
+    this._mp2Queue = ["discontinuity"];
+    this._videoTimelineShift = undefined;
     this._tsSegmentContinuityNormalization = false;
     this._mediaSegmentBatchDurationMs = normalizeMediaBatchLimit(
       options.mediaSegmentBatchDurationMs,
@@ -208,6 +238,7 @@ class MP4Remuxer {
       options.mediaSegmentBatchMaxBytes,
       DEFAULT_MEDIA_SEGMENT_BATCH_MAX_BYTES,
     );
+    this._maxAudioLagMs = options.maxAudioLagMs ?? DEFAULT_MAX_AUDIO_LAG_MS;
     this._audioMediaSegmentEmitted = false;
     this._videoMediaSegmentEmitted = false;
   }
@@ -215,18 +246,18 @@ class MP4Remuxer {
   destroy(): void {
     this._dtsBase = -1;
     this._dtsBaseInited = false;
-    this._silentAudioMode = false;
-    this._silentAudioLastDts = undefined;
-    this._silentAudioDurationResidual = 0;
+    this._transcoder = null;
+    this._transcodedAudio = null;
+    this._flacInitFormat = null;
+    this._mp2Queue = [];
+    this._videoTimelineShift = undefined;
     this._tsSegmentContinuityNormalization = false;
     this._audioMediaSegmentEmitted = false;
     this._videoMediaSegmentEmitted = false;
     this._audioTiming = this._createTrackTimingState();
     this._videoTiming = this._createTrackTimingState();
-    this._pcmTiming = this._createTrackTimingState();
     this._videoPresentationOffset = undefined;
     this._videoPresentationOffsetBeforeDiscontinuity = undefined;
-    this._videoInitialPresentationOffset = undefined;
     this._videoInitialOutputTime = undefined;
     this._h264Guard = null;
     this._h264GuardAvcc = undefined;
@@ -270,8 +301,8 @@ class MP4Remuxer {
 
   insertDiscontinuity(): void {
     this._audioNextDts = this._videoNextDts = undefined;
-    this._silentAudioLastDts = undefined;
-    this._silentAudioDurationResidual = 0;
+    this._videoTimelineShift = undefined;
+    this.resetTranscodedAudioInput();
     if (this._videoPresentationOffset !== undefined) {
       this._videoPresentationOffsetBeforeDiscontinuity = this._videoPresentationOffset;
     }
@@ -293,6 +324,11 @@ class MP4Remuxer {
 
   setTsSegmentContinuityNormalization(enabled: boolean): void {
     this._tsSegmentContinuityNormalization = enabled;
+    if (enabled) {
+      // The next input is spliced to the current end of video; its mapping is not known yet.
+      this._videoTimelineShift = undefined;
+      this._mp2RepeatedUntilMs = this._mp2SourceEndMs;
+    }
   }
 
   private _createTrackTimingState(): TrackTimingState {
@@ -433,110 +469,191 @@ class MP4Remuxer {
     }
   }
 
-  /**
-   * Generate silent AAC audio frames synced to video timestamps.
-   * Used in soft decode mode to keep MSE audio track active (prevents
-   * Safari/Chrome from pausing video when tab goes to background).
-   */
-  private _generateSilentAudio(videoSamples: MP4Sample[]): void {
-    if (!this._audioMeta || !this._onMediaSegment) {
+  /** Provide the transcoder once it has loaded, and process the MP2 audio queued until then. */
+  setAudioTranscoder(transcoder: AudioTranscoder): void {
+    this._transcoder = transcoder;
+    this._processMp2Queue();
+    if (this._videoNextDts !== undefined) {
+      this._padTranscodedAudio(this._videoNextDts);
+    }
+    this._emitTranscodedAudio();
+  }
+
+  /** Queue an MP2 PES payload. It is emitted as FLAC on the timeline that video is mapped to. */
+  pushMp2Payload(data: Uint8Array, ptsMs: number | undefined): void {
+    this._mp2Queue.push({ data, ptsMs });
+    if (this._mp2Queue.length > MAX_QUEUED_MP2_PAYLOADS) {
+      this._mp2Queue.shift();
+    }
+    this._processMp2Queue();
+    this._emitTranscodedAudio();
+  }
+
+  /** Audio input was interrupted while video continues: later audio realigns to its timestamps. */
+  insertAudioDiscontinuity(): void {
+    this._mp2Queue.push("discontinuity");
+    this._processMp2Queue();
+  }
+
+  /** The input was interrupted: drop audio that has not been placed on the timeline yet. */
+  resetTranscodedAudioInput(): void {
+    this._mp2Queue = [];
+    this.insertAudioDiscontinuity();
+  }
+
+  /** End of stream: emit the last, incomplete block of transcoded audio. */
+  finishTranscodedAudio(): void {
+    this._transcodedAudio?.finish();
+    this._emitTranscodedAudio(true);
+  }
+
+  private _processMp2Queue(): void {
+    const transcoder = this._transcoder;
+    if (!transcoder) {
       return;
     }
+    while (this._mp2Queue.length > 0) {
+      const entry = this._mp2Queue[0];
+      if (entry === "discontinuity") {
+        this._mp2Queue.shift();
+        transcoder.resetDecoder();
+        this._transcodedAudio?.resync();
+        continue;
+      }
 
-    const sampleRate = (this._audioMeta.audioSampleRate as number) || 48000;
-    const channelCount = (this._audioMeta.channelCount as number) || 2;
-    const frameDuration = (1024 / sampleRate) * 1000; // AAC frame duration in ms
+      const timelineShift = this._getMp2TimelineShift(entry.ptsMs);
+      if (timelineShift === undefined) {
+        return;
+      }
+      this._mp2Queue.shift();
+      const decoded = transcoder.decode(entry.data);
+      if (!decoded) {
+        continue;
+      }
+      const { samples, sampleRate, channels, samplesBeforeInput } = decoded;
+      let startMs: number | undefined;
+      if (entry.ptsMs !== undefined) {
+        const sourceStartMs = entry.ptsMs - (Math.min(samplesBeforeInput, samples) / sampleRate) * 1000;
+        const sourceEndMs = sourceStartMs + (samples / sampleRate) * 1000;
+        if (sourceEndMs <= this._mp2RepeatedUntilMs) {
+          continue;
+        }
+        this._mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
+        this._mp2SourceEndMs = sourceEndMs;
+        startMs = sourceStartMs - timelineShift;
+      } else if (this._mp2RepeatedUntilMs > Number.NEGATIVE_INFINITY) {
+        continue;
+      }
+      this._ensureTranscodedAudio({ sampleRate, channels }).append(samples, startMs);
+    }
+  }
 
-    const silentUnit = AAC.getSilentFrame(this._audioMeta.originalCodec ?? "mp4a.40.2", channelCount);
-    if (!silentUnit) {
+  /** Source minus output time (ms) for MP2 audio, or undefined while video has not established it. */
+  private _getMp2TimelineShift(ptsMs: number | undefined): number | undefined {
+    if (this._videoMeta) {
+      return this._videoTimelineShift;
+    }
+    if (!this._dtsBaseInited && ptsMs !== undefined) {
+      // Audio-only stream: the first audio starts the output timeline.
+      this._dtsBase = ptsMs - this._dtsBaseOffset;
+      this._dtsBaseInited = true;
+    }
+    return this._dtsBaseInited ? this._dtsBase : undefined;
+  }
+
+  private _ensureTranscodedAudio(format: TranscodedAudioFormat): TranscodedAudioTrack {
+    const current = this._transcodedAudio;
+    if (current?.format.sampleRate === format.sampleRate && current.format.channels === format.channels) {
+      return current;
+    }
+    // A new format continues where the previous one ends.
+    this.finishTranscodedAudio();
+    const startMs = current?.endMs ?? this._getTranscodedAudioStart();
+    // Silence only follows video to within the allowed lag, and resuming audio
+    // may be multiplexed ahead of video by as much again.
+    const maxTimestampLeadMs = 2 * this._maxAudioLagMs;
+    const track = new TranscodedAudioTrack(this._transcoder as AudioTranscoder, format, startMs, maxTimestampLeadMs);
+    this._transcodedAudio = track;
+    this._emitFlacInitSegment(format);
+    return track;
+  }
+
+  private _getTranscodedAudioStart(): number {
+    // Follow audio of another codec on this track, or start together with video.
+    return this._audioTiming.lastOutputEndDts ?? this._videoInitialOutputTime ?? this._dtsBaseOffset;
+  }
+
+  private _padTranscodedAudio(videoEndMs: number): void {
+    if (this._audioMeta?.codec !== "mp2" || !this._transcoder) {
       return;
     }
+    const minimumEndMs = videoEndMs - this._maxAudioLagMs;
+    const track = this._transcodedAudio;
+    if (track) {
+      const previousEndMs = track.endMs;
+      track.padTo(minimumEndMs);
+      // Audio for this silence would also repeat what has been output.
+      this._mp2SourceEndMs += track.endMs - previousEndMs;
+    } else if (this._flacInitFormat && minimumEndMs > this._getTranscodedAudioStart()) {
+      this._ensureTranscodedAudio(this._flacInitFormat).padTo(minimumEndMs);
+    }
+  }
 
-    if (videoSamples.length === 0) {
+  private _emitFlacInitSegment(format: TranscodedAudioFormat): void {
+    const { sampleRate, channels } = format;
+    if (this._flacInitFormat?.sampleRate === sampleRate && this._flacInitFormat.channels === channels) {
       return;
     }
-
-    const videoEndDts = videoSamples[videoSamples.length - 1].dts + videoSamples[videoSamples.length - 1].duration;
-
-    if (this._silentAudioLastDts === undefined) {
-      this._silentAudioLastDts = videoSamples[0].dts;
-    }
-
-    const samples: Array<{ unit: Uint8Array; dts: number; pts: number; duration: number }> = [];
-    let mdatBytes = 0;
-    let dts = this._silentAudioLastDts;
-
-    while (dts < videoEndDts) {
-      const durationWithResidual = frameDuration + this._silentAudioDurationResidual;
-      const duration = Math.max(1, Math.round(durationWithResidual));
-      this._silentAudioDurationResidual = durationWithResidual - duration;
-      samples.push({ unit: silentUnit, dts, pts: dts, duration });
-      mdatBytes += silentUnit.byteLength;
-      dts += duration;
-    }
-
-    this._silentAudioLastDts = dts;
-
-    if (samples.length === 0) {
-      return;
-    }
-
-    // Build mp4 samples
-    const mp4Samples: MP4Sample[] = [];
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i];
-
-      mp4Samples.push({
-        dts: sample.dts,
-        pts: sample.pts,
-        cts: 0,
-        unit: sample.unit,
-        size: sample.unit.byteLength,
-        duration: sample.duration,
-        originalDts: sample.dts,
-        flags: {
-          isLeading: 0,
-          dependsOn: 1,
-          isDependedOn: 0,
-          hasRedundancy: 0,
-        },
-      });
-    }
-
-    // Generate mdat
-    const mdatbox = new Uint8Array(mdatBytes + 8);
-    const mdatView = new DataView(mdatbox.buffer);
-    mdatView.setUint32(0, mdatBytes + 8);
-    mdatbox.set(new Uint8Array(MP4.types.mdat), 4);
-
-    let offset = 8;
-    for (const s of mp4Samples) {
-      mdatbox.set(s.unit as Uint8Array, offset);
-      offset += s.size;
-    }
-
-    // Generate moof
-    const firstDts = mp4Samples[0].dts;
-    const sequenceNumber = ((this._audioMeta as Record<string, unknown>).sequenceNumber as number) ?? 0;
-    (this._audioMeta as Record<string, unknown>).sequenceNumber = sequenceNumber + 1;
-
-    const silentTrack = {
+    this._flacInitFormat = format;
+    const initSegment = MP4.generateInitSegment({
       type: "audio",
-      id: this._audioMeta.id ?? 2,
-      sequenceNumber,
-      samples: mp4Samples,
-    };
-    const moofbox = MP4.moof(silentTrack as unknown as import("./mp4-generator").MP4Track, firstDts);
-
-    // Emit media segment
-    const segment = new Uint8Array(moofbox.byteLength + mdatbox.byteLength);
-    segment.set(moofbox, 0);
-    segment.set(mdatbox, moofbox.byteLength);
-
-    this._onMediaSegment("audio", {
-      type: "audio",
-      data: segment.buffer,
+      id: 2,
+      codec: "flac",
+      // One tick per sample: block durations are exact at every sample rate.
+      timescale: sampleRate,
+      duration: 0,
+      audioSampleRate: sampleRate,
+      channelCount: channels,
+      config: MP4.flacStreamInfo(sampleRate, channels, FLAC_BLOCK_SIZE),
     });
+    this._onInitSegment?.("audio", {
+      type: "audio",
+      data: initSegment.buffer,
+      codec: "flac",
+      container: "audio/mp4",
+    });
+  }
+
+  private _emitTranscodedAudio(force = false): void {
+    const track = this._transcodedAudio;
+    if (!track || track.pendingDurationMs === 0) {
+      return;
+    }
+    if (!force && this._audioMediaSegmentEmitted && track.pendingDurationMs < this._mediaSegmentBatchDurationMs) {
+      return;
+    }
+
+    const { frames, startSample } = track.take();
+    const samples = frames.map((unit, i) => {
+      const dts = startSample + i * FLAC_BLOCK_SIZE;
+      return {
+        dts,
+        pts: dts,
+        cts: 0,
+        unit,
+        size: unit.byteLength,
+        duration: FLAC_BLOCK_SIZE,
+        originalDts: dts,
+        flags: { isLeading: 0, dependsOn: 2, isDependedOn: 0, hasRedundancy: 0 },
+      };
+    });
+    const moof = MP4.moof({ id: 2, sequenceNumber: this._flacSequenceNumber++, samples, length: 0 }, startSample);
+    const segment = this._mergeBoxes(moof, MP4.box(MP4.types.mdat, ...frames));
+
+    // Lets another codec on this track continue after the transcoded audio.
+    this._audioNextDts = Math.round(track.endMs);
+
+    this._onMediaSegment?.("audio", { type: "audio", data: segment.buffer });
     this._audioMediaSegmentEmitted = true;
   }
 
@@ -569,15 +686,31 @@ class MP4Remuxer {
     let codec = metadata.codec;
 
     if (type === "audio") {
-      const previousSampleRate = this._audioMeta?.audioSampleRate;
+      const wasMp2 = this._audioMeta?.codec === "mp2";
       this._audioMeta = metadata;
-      this._audioMediaSegmentEmitted = false;
-      if (metadata.silentAudioMode === true) {
-        this._silentAudioMode = true;
-        if (metadata.audioSampleRate !== previousSampleRate) {
-          this._silentAudioDurationResidual = 0;
+      if (metadata.codec === "mp2") {
+        // The PES header announces the format so that the audio track is created
+        // together with the video track. Later changes follow the decoded audio.
+        if (!wasMp2) {
+          this._audioMediaSegmentEmitted = false;
+          this._emitFlacInitSegment({
+            sampleRate: metadata.audioSampleRate as number,
+            channels: metadata.channelCount as number,
+          });
         }
+        return;
       }
+      if (wasMp2) {
+        this.finishTranscodedAudio();
+        if (this._transcodedAudio) {
+          // The new codec continues here even if a discontinuity cleared the position.
+          this._audioNextDts = Math.round(this._transcodedAudio.endMs);
+        }
+        this._transcodedAudio = null;
+        this._flacInitFormat = null;
+        this.resetTranscodedAudioInput();
+      }
+      this._audioMediaSegmentEmitted = false;
       if (metadata.codec === "mp3" && this._mp3UseMpegAudio) {
         // 'audio/mpeg' for MP3 audio track
         container = "mpeg";
@@ -644,68 +777,6 @@ class MP4Remuxer {
     return this._videoTiming.lastOriginalEndDts + this._dtsBase;
   }
 
-  getTimestampBase(): number | undefined {
-    if (!this._dtsBaseInited) {
-      return undefined;
-    }
-    return this._dtsBase;
-  }
-
-  getInitialPresentationOffset(): number {
-    return this._videoInitialPresentationOffset ?? 0;
-  }
-
-  getInitialOutputTime(): number {
-    return this._videoInitialOutputTime ?? 0;
-  }
-
-  mapPcmTimestamp(ptsMs: number, durationMs: number): PcmTimestampMapping | undefined {
-    if (!this._dtsBaseInited) {
-      return undefined;
-    }
-
-    const originalTime = ptsMs - this._dtsBase;
-    const duration = Math.max(0, durationMs);
-    let outputTime: number;
-    let trimStartMs = 0;
-
-    if (this._pcmTiming.lastOriginalEndDts === undefined || this._pcmTiming.lastOutputEndDts === undefined) {
-      if (
-        this._videoDtsBase !== Infinity &&
-        (this._videoInitialPresentationOffset === undefined || this._videoInitialOutputTime === undefined)
-      ) {
-        return undefined;
-      }
-
-      const presentationFloor = this.getInitialOutputTime();
-      const presentationStart = originalTime - this.getInitialPresentationOffset();
-      const presentationEnd = presentationStart + duration;
-
-      if (presentationEnd <= presentationFloor) {
-        return { action: "drop" };
-      }
-
-      trimStartMs = Math.max(0, presentationFloor - presentationStart);
-      outputTime = Math.max(presentationFloor, presentationStart);
-    } else {
-      const distance = originalTime - this._pcmTiming.lastOriginalEndDts;
-      outputTime = this._pcmTiming.lastOutputEndDts + (distance > 0 ? 0 : distance);
-      if (distance > 0) {
-        Log.v(this.TAG, `PCM: bridging ${Math.round(distance)}ms timestamp hole`);
-      }
-    }
-
-    const emittedDuration = duration - trimStartMs;
-    if (emittedDuration <= 0) {
-      return { action: "drop" };
-    }
-
-    this._pcmTiming.lastOriginalEndDts = originalTime + duration;
-    this._pcmTiming.lastOutputEndDts = outputTime + emittedDuration;
-    this._pcmTiming.lastOutputDuration = emittedDuration;
-    return { action: "emit", time: outputTime / 1000, trimStartMs };
-  }
-
   flushStashedSamples(): void {
     const videoSample = this._videoStashedLastSample;
     const audioSample = this._audioStashedLastSample;
@@ -741,6 +812,7 @@ class MP4Remuxer {
 
     this._remuxVideo(videoTrack, true);
     this._remuxAudio(audioTrack, true);
+    this._emitTranscodedAudio(true);
   }
 
   private _remuxAudio(audioTrack: DemuxTrack, force?: boolean): void {
@@ -1021,9 +1093,6 @@ class MP4Remuxer {
           reusePresentationOffset && this._videoPresentationOffsetBeforeDiscontinuity !== undefined
             ? this._videoPresentationOffsetBeforeDiscontinuity
             : correctedPtsBase - dts;
-        if (this._videoInitialPresentationOffset === undefined) {
-          this._videoInitialPresentationOffset = this._videoPresentationOffset;
-        }
       }
 
       const pts = correctedPtsBase - this._videoPresentationOffset;
@@ -1116,9 +1185,14 @@ class MP4Remuxer {
       data: segment.buffer,
     });
     this._videoMediaSegmentEmitted = true;
-    if (this._silentAudioMode) {
-      this._generateSilentAudio(mp4Samples);
+
+    if (this._videoPresentationOffset !== undefined) {
+      this._videoTimelineShift =
+        this._dtsBase + this._videoPresentationOffset + (this._tsSegmentContinuityNormalization ? dtsCorrection : 0);
     }
+    this._processMp2Queue();
+    this._padTranscodedAudio(this._videoNextDts);
+    this._emitTranscodedAudio();
   }
 
   private _mergeBoxes(moof: Uint8Array, mdat: Uint8Array): Uint8Array {

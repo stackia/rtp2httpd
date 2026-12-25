@@ -50,18 +50,14 @@ function createPipeline(segments: PlayerSegment[], config: PlayerConfig): Pipeli
     onIOError(type, info) {
       post({ type: "error", category: "io", detail: type, info: info.msg, code: info.code, url: info.url, gen });
     },
-    onDemuxError(type, info) {
-      post({ type: "error", category: "demux", detail: type, info, gen });
+    onDemuxError(type, info, track) {
+      post({ type: "error", category: "demux", detail: type, info, ...track, gen });
     },
     onHlsInfo(info) {
       post({ type: "hls-info", live: info.live, totalDuration: info.totalDuration, gen });
     },
     onMediaInfo(info) {
       post({ type: "media-info", info, gen });
-    },
-    onPCMAudioData(pcm, channels, sampleRate, time) {
-      const buffer = pcm.buffer as ArrayBuffer;
-      post({ type: "pcm-audio-data", pcm: buffer, channels, sampleRate, time, gen }, [buffer]);
     },
   };
 

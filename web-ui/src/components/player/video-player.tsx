@@ -462,16 +462,73 @@ function VideoPlayerComponent({
     }
   });
 
+  /** Rebuild the stream: at the live edge, or at the current position in catchup. */
+  const reloadPlayback = useEffectEvent(() => {
+    shouldAutoPlayRef.current = true;
+    if (playMode === "live") {
+      onSeek?.(new Date(), true);
+      // The live URL stays the same, so the parent does not emit new segments.
+      currentVideoTimeRef.current = 0;
+      wallClockCalibratedRef.current = false;
+      setLiveSessionAnchor(null);
+      handleLoadSegments(segments, true);
+      return;
+    }
+    const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
+    onSeek?.(seekTime, isNearLiveWallClock(seekTime, liveSessionAnchor, streamStartTime));
+  });
+
+  /** Play on behalf of the user: on-screen button, keyboard, or media center. */
+  const resumePlayback = useEffectEvent(() => {
+    const player = getActivePlayer();
+    if (!player) return;
+    userPausedRef.current = false;
+    shouldAutoPlayRef.current = true;
+    setNeedsUserInteraction(false);
+
+    // The system can close the media pipeline in background; play() cannot revive it.
+    if (getActiveVideo()?.error) {
+      reloadPlayback();
+      return;
+    }
+
+    const pending = pendingTransitionRef.current;
+    if (pending) playVideoWithAutoplayFallback(pending.slotId, pending);
+
+    player.play().catch((err: Error) => {
+      if (isInterruptedPlayError(err)) return;
+      // In background there is nobody to answer the prompt; returning to the page resumes.
+      if (err.name === "NotAllowedError" && document.visibilityState === "visible") {
+        setNeedsUserInteraction(true);
+        return;
+      }
+      console.warn("Failed to resume playback:", err);
+    });
+  });
+
+  /** Pause on behalf of the user: on-screen button, keyboard, or media center. */
+  const pausePlayback = useEffectEvent(() => {
+    userPausedRef.current = true;
+
+    // A channel switch in progress would start playing once loaded. Finish it
+    // now, so that the new channel is the one that is paused and later resumed.
+    const pending = pendingTransitionRef.current;
+    if (pending) {
+      pending.player.pause();
+      completePendingSwitchIfNeeded(pending.slotId);
+      setIsPlaying(false);
+      return;
+    }
+    getActivePlayer()?.pause();
+  });
+
   const togglePlayPause = useEffectEvent(() => {
     const player = getActivePlayer();
-    if (player) {
-      if (player.getState().paused) {
-        userPausedRef.current = false;
-        player.play().catch(ignoreInterruptedPlayError);
-      } else {
-        userPausedRef.current = true;
-        player.pause();
-      }
+    if (!player) return;
+    if (player.getState().paused || getActiveVideo()?.error) {
+      resumePlayback();
+    } else {
+      pausePlayback();
     }
   });
 
@@ -701,6 +758,8 @@ function VideoPlayerComponent({
   const runPlayerErrorRecovery = useEffectEvent((playerError: PlayerError, slotId: SlotId) => {
     console.error("Player error:", playerError);
     setWarning(null);
+    // Reloading must not start playback that the user has paused.
+    if (userPausedRef.current) shouldAutoPlayRef.current = false;
 
     const isPendingTransition = pendingTransitionRef.current?.slotId === slotId;
     if (isPendingTransition) {
@@ -1006,16 +1065,6 @@ function VideoPlayerComponent({
     }
   });
 
-  const handleMediaSessionPlay = useEffectEvent(() => {
-    userPausedRef.current = false;
-    getActivePlayer()?.play().catch(ignoreInterruptedPlayError);
-  });
-
-  const handleMediaSessionPause = useEffectEvent(() => {
-    userPausedRef.current = true;
-    getActivePlayer()?.pause();
-  });
-
   const handleMediaSessionSeekBackward = useEffectEvent((details: MediaSessionActionDetails) => {
     handleRelativeSeek(-(details.seekOffset ?? 5));
   });
@@ -1099,6 +1148,10 @@ function VideoPlayerComponent({
       channel != null &&
       prevStreamRef.current != null &&
       (channel.id !== prevStreamRef.current.channelId || activeSourceIndex !== prevStreamRef.current.sourceIndex);
+    // An earlier paused seek or reload does not apply to a newly selected channel.
+    if (channel && prevStreamRef.current && channel.id !== prevStreamRef.current.channelId) {
+      shouldAutoPlayRef.current = true;
+    }
     const activeVideo = slotVideoRef(activeId).current;
     const activeState = activePlayer.getState();
     const useSeamlessSwitch =
@@ -1304,30 +1357,15 @@ function VideoPlayerComponent({
     // for tens of seconds; tied to the sync config rather than a magic 10s.
     const staleLiveMs = (defaultConfig.liveSyncMaxLatency + 5) * 1000;
 
-    if (playMode === "live" && (mediaDead || behindLiveMs > staleLiveMs)) {
-      // Dead session or stale buffer — rebuild the stream at the live edge
-      console.log("Reloading at live edge after background suspension");
-      shouldAutoPlayRef.current = true;
-      onSeek?.(new Date(), true);
+    if (mediaDead || (playMode === "live" && behindLiveMs > staleLiveMs)) {
+      console.log("Reloading after background suspension");
+      reloadPlayback();
       return;
     }
 
-    if (mediaDead) {
-      // Catchup: rebuild the stream at the current position
-      console.log("Reloading at current position after background suspension");
-      shouldAutoPlayRef.current = true;
-      const seekTime = mseToWallClock(currentVideoTimeRef.current, streamStartTime);
-      onSeek?.(seekTime, isNearLiveWallClock(seekTime, liveSessionAnchor, streamStartTime));
-      return;
-    }
-
-    if (activePlayer.getState().paused) {
-      activePlayer.play().catch((err: Error) => {
-        if (isInterruptedPlayError(err)) return;
-        if (err.name === "NotAllowedError") {
-          setNeedsUserInteraction(true);
-        }
-      });
+    const pending = pendingTransitionRef.current;
+    if (activePlayer.getState().paused || pending?.player.getState().paused) {
+      resumePlayback();
     }
   });
 
@@ -1693,8 +1731,8 @@ function VideoPlayerComponent({
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
     const mediaSession = navigator.mediaSession;
-    setMediaSessionAction(mediaSession, "play", handleMediaSessionPlay);
-    setMediaSessionAction(mediaSession, "pause", handleMediaSessionPause);
+    setMediaSessionAction(mediaSession, "play", resumePlayback);
+    setMediaSessionAction(mediaSession, "pause", pausePlayback);
     setMediaSessionAction(
       mediaSession,
       "previoustrack",

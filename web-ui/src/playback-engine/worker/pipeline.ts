@@ -1,6 +1,5 @@
 import type { PlayerConfig } from "../config";
 import { createDefaultConfig } from "../config";
-import { WorkerAudioDecoder } from "../decoder/worker-audio-decoder";
 import TSDemuxer from "../demux/ts-demuxer";
 import { type DemuxErrorDetail, type LoaderErrorDetail, PlayerErrors } from "../errors";
 import {
@@ -15,6 +14,7 @@ import { type HlsInfo, HlsRequestError, HlsSource } from "../hls/hls-source";
 import FetchLoader, { type LoaderErrorInfo } from "../io/fetch-loader";
 import { identifyAudioCodec, identifyVideoCodec } from "../media-codecs";
 import MP4Remuxer from "../remux/mp4-remuxer";
+import { Mp2Transcoder } from "../transcode/mp2-transcoder";
 import type { PlayerDynamicRange, PlayerMediaInfo, PlayerSegment } from "../types";
 import Log from "../utils/logger";
 import {
@@ -46,11 +46,21 @@ export interface PipelineCallbacks {
   ) => void;
   onLoadingComplete: () => void;
   onIOError: (type: LoaderErrorDetail, info: LoaderErrorInfo) => void;
-  onDemuxError: (type: DemuxErrorDetail, info: string) => void;
+  onDemuxError: (type: DemuxErrorDetail, info: string, track?: { track: "audio" | "video"; codec: string }) => void;
   onHlsInfo: (info: HlsInfo) => void;
   onMediaInfo: (info: PlayerMediaInfo) => void;
-  /** `time` is normalized to the MSE timeline (seconds, same space as video.currentTime). */
-  onPCMAudioData: (pcm: Float32Array, channels: number, sampleRate: number, time: number) => void;
+}
+
+interface HeldOutput {
+  /** Belongs to the transcoded audio track, which is dropped if the transcoder cannot be loaded. */
+  transcoded: boolean;
+  emit: () => void;
+}
+
+interface TranscoderLoad {
+  /** Resolves once the transcoder is usable, has failed to load or is no longer wanted. */
+  settled: Promise<void>;
+  cancel: () => void;
 }
 
 class LoadError extends Error {
@@ -71,6 +81,10 @@ const PCR_TIMESCALE = 90000;
 const TS_TIMESTAMP_WRAP_MS = 0x200000000 / 90;
 /** Max DTS distance for an HLS discontinuity to still count as the same timeline. */
 const HLS_DISCONTINUITY_CONTINUITY_TOLERANCE_MS = 200;
+/** Audio trailing HLS video by more than a typical segment is missing (see `maxAudioLagMs`). */
+const HLS_MAX_AUDIO_LAG_MS = 10_000;
+/** Output, including video, is held back while the transcoder loads. */
+const TRANSCODER_LOAD_TIMEOUT_MS = 10_000;
 const BITRATE_MEDIA_WINDOW_MS = 5000;
 const BITRATE_STABLE_AFTER_MS = 500;
 const BITRATE_UPDATE_INTERVAL_MS = 1000;
@@ -169,24 +183,18 @@ class Pipeline {
   private _lastBitrateUpdatePcr = 0;
   private _measuredBitrateStable = false;
 
-  private _workerAudioDecoder: WorkerAudioDecoder | null = null;
-  private _workerAudioDecoderInitPromise: Promise<boolean> | null = null;
-
-  // --- MP2 software decode timing state ---
-  /** PTS anchor (ms) for sample-count extrapolation across PES packets. */
-  private _audioAnchorPtsMs: number | null = null;
-  private _audioSamplesSinceAnchor = 0;
-  private _audioSampleRate = 0;
-  /** PCM decoded before the remuxer dts base is known (flushed once available). */
-  private _pendingPcm: Array<{
-    pcm: Float32Array;
-    channels: number;
-    sampleRate: number;
-    ptsMs: number;
-    durationMs: number;
-  }> = [];
-  /** Incremented on audio timing resets to invalidate decode callbacks queued before the reset. */
-  private _audioGen = 0;
+  // --- MP2 transcoding ---
+  private _transcoder: Mp2Transcoder | null = null;
+  /** Pending load of the transcoder for the current stream. */
+  private _transcoderLoad: TranscoderLoad | null = null;
+  private _transcoderFailed = false;
+  /** Whether the current audio of the current stream is MP2. */
+  private _needsTranscoder = false;
+  /**
+   * Output held back while the transcoder loads, so that the audio track is
+   * only created when there will be audio for it.
+   */
+  private _heldOutput: HeldOutput[] | null = null;
 
   constructor(segments: PlayerSegment[], config: PlayerConfig, callbacks: PipelineCallbacks) {
     this._callbacks = callbacks;
@@ -222,11 +230,8 @@ class Pipeline {
   destroy(): void {
     this._runId++;
     this._teardown();
-    if (this._workerAudioDecoder) {
-      this._workerAudioDecoder.destroy();
-      this._workerAudioDecoder = null;
-    }
-    this._workerAudioDecoderInitPromise = null;
+    this._transcoder?.destroy();
+    this._transcoder = null;
   }
 
   // ---- Private methods ----
@@ -446,7 +451,7 @@ class Pipeline {
     }
 
     if (type === "audio") {
-      const sourceCodec = trackMetadata.sourceCodec ?? trackMetadata.originalCodec ?? trackMetadata.codec;
+      const sourceCodec = trackMetadata.originalCodec ?? trackMetadata.codec;
       this._hasActualAudioInfo = true;
       this._mergeMediaInfo({
         audio: {
@@ -480,9 +485,7 @@ class Pipeline {
     this._teardown();
     this._resetMediaInfo();
 
-    // Reset WASM audio decoder state (clear stale mdct/qmf + carry from previous stream)
-    this._workerAudioDecoder?.reset();
-    this._resetAudioTiming();
+    this._transcoderFailed = false;
 
     const firstSegment = segments[0];
     if (!firstSegment) return;
@@ -530,6 +533,10 @@ class Pipeline {
       this._remuxer.destroy();
       this._remuxer = null;
     }
+    this._transcoderLoad?.cancel();
+    this._transcoderLoad = null;
+    this._heldOutput = null;
+    this._needsTranscoder = false;
     this._pendingDtsOffsetMs = 0;
     this._deferredDiscontinuityStart = null;
     this._fmp4Mode = false;
@@ -599,6 +606,7 @@ class Pipeline {
       if (!meta) {
         this._demuxer?.flushSegmentBoundary();
         this._remuxer?.flushStashedSamples();
+        this._remuxer?.finishTranscodedAudio();
         this._callbacks.onLoadingComplete();
         return;
       }
@@ -624,6 +632,8 @@ class Pipeline {
         if (!(await this._waitIfPaused(runId))) return;
         this._currentSegmentBytes = 0;
         await this._loadSegment(meta);
+        // Audio of this segment may still be waiting for the transcoder.
+        await this._transcoderLoad?.settled;
         if (this._runId !== runId) return;
         if (this._sourceMode === "hls" || this._fmp4Mode) {
           this._publishSegmentBitrate(meta.duration);
@@ -670,9 +680,6 @@ class Pipeline {
       this._remuxer = null;
     }
     this._pendingDtsOffsetMs = startSeconds * 1000;
-    // The output timeline restarts: stale carry bytes and the PTS anchor are invalid
-    this._workerAudioDecoder?.reset();
-    this._resetAudioTiming();
   }
 
   private _shouldAnchorSegment(meta: SegmentMeta): boolean {
@@ -689,8 +696,7 @@ class Pipeline {
     this._demuxer?.flushPendingVideoField();
     this._demuxer?.flushSegmentBoundary();
     this._remuxer?.flushStashedSamples();
-    this._workerAudioDecoder?.reset();
-    this._resetAudioTiming();
+    this._remuxer?.resetTranscodedAudioInput();
   }
 
   private _prepareContinuousLiveTsRestart(meta: SegmentMeta, ioctl: FetchLoader): void {
@@ -704,14 +710,6 @@ class Pipeline {
     this._fmp4Mode = false;
     this._fmp4Chunks = [];
     ioctl.onDataArrival = (data, byteStart) => this._onInputChunk(meta, data, byteStart);
-  }
-
-  private _resetAudioTiming(): void {
-    this._audioGen++;
-    this._audioAnchorPtsMs = null;
-    this._audioSamplesSinceAnchor = 0;
-    this._audioSampleRate = 0;
-    this._pendingPcm = [];
   }
 
   private _loadSegment(meta: SegmentMeta): Promise<void> {
@@ -841,7 +839,11 @@ class Pipeline {
     this._demuxer = demuxer;
 
     if (!this._remuxer) {
-      this._remuxer = new MP4Remuxer();
+      // Segments may interleave audio loosely, but never beyond their own duration.
+      this._remuxer = new MP4Remuxer({ maxAudioLagMs: this._hlsSource ? HLS_MAX_AUDIO_LAG_MS : undefined });
+      if (this._transcoder) {
+        this._remuxer.setAudioTranscoder(this._transcoder);
+      }
       if (this._pendingDtsOffsetMs !== 0) {
         this._remuxer.setDtsBaseOffset(this._pendingDtsOffsetMs);
         this._pendingDtsOffsetMs = 0;
@@ -855,18 +857,20 @@ class Pipeline {
       if (track === "video") {
         this._remuxer?.flushStashedSamples();
         this._remuxer?.insertDiscontinuity();
+      } else {
+        this._remuxer?.insertAudioDiscontinuity();
       }
-      this._workerAudioDecoder?.reset();
-      this._resetAudioTiming();
     };
     demuxer.onPcr = (pcrBase, bytePosition, discontinuity) => {
       this._recordTsPcr(pcrBase, bytePosition, discontinuity);
     };
 
-    // Set up software audio decode callback when MP2 WASM URL is configured
-    if (this._config.wasmDecoders.mp2) {
-      demuxer.onRawAudioData = (frame) => {
-        this._handleRawAudioFrame(frame);
+    const mp2WasmUrl = this._config.wasmDecoders.mp2;
+    if (mp2WasmUrl) {
+      demuxer.onRawAudioData = (payload) => {
+        if (!this._transcoderFailed) {
+          this._remuxer?.pushMp2Payload(payload.data, payload.pts);
+        }
       };
     }
 
@@ -879,18 +883,106 @@ class Pipeline {
     const remuxTrackMetadata = demuxer.onTrackMetadata;
     demuxer.onTrackMetadata = (type, metadata) => {
       this._handleTsTrackMetadata(type, metadata);
+      if (mp2WasmUrl && type === "audio") {
+        this._needsTranscoder = (metadata as { codec?: string }).codec === "mp2";
+        if (this._needsTranscoder) {
+          this._loadTranscoder(mp2WasmUrl);
+          if (this._transcoderFailed) return;
+        }
+      }
       remuxTrackMetadata?.(type, metadata);
     };
 
     this._remuxer.onInitSegment = (type, initSegment) => {
-      this._callbacks.onInitSegment(type, initSegment as unknown as Parameters<PipelineCallbacks["onInitSegment"]>[1]);
-    };
-    this._remuxer.onMediaSegment = (type, mediaSegment) => {
-      this._callbacks.onMediaSegment(
-        type,
-        mediaSegment as unknown as Parameters<PipelineCallbacks["onMediaSegment"]>[1],
+      this._emitOutput(type, () =>
+        this._callbacks.onInitSegment(
+          type,
+          initSegment as unknown as Parameters<PipelineCallbacks["onInitSegment"]>[1],
+        ),
       );
     };
+    this._remuxer.onMediaSegment = (type, mediaSegment) => {
+      this._emitOutput(type, () =>
+        this._callbacks.onMediaSegment(
+          type,
+          mediaSegment as unknown as Parameters<PipelineCallbacks["onMediaSegment"]>[1],
+        ),
+      );
+    };
+  }
+
+  private _emitOutput(track: string, emit: () => void): void {
+    if (this._heldOutput) {
+      this._heldOutput.push({ transcoded: track === "audio" && this._needsTranscoder, emit });
+    } else {
+      emit();
+    }
+  }
+
+  /** Load the MP2 transcoder on first use, holding back output until it is known to work. */
+  private _loadTranscoder(wasmUrl: string): void {
+    if (this._transcoder || this._transcoderFailed) return;
+    this._heldOutput ??= [];
+    if (this._transcoderLoad) return;
+
+    const abort = new AbortController();
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const settled = new Promise<void>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    const timeout = setTimeout(() => {
+      finish(new Error(`No response within ${TRANSCODER_LOAD_TIMEOUT_MS / 1000}s`));
+      abort.abort();
+    }, TRANSCODER_LOAD_TIMEOUT_MS);
+    const load: TranscoderLoad = {
+      settled,
+      cancel: () => {
+        clearTimeout(timeout);
+        abort.abort();
+        resolve();
+      },
+    };
+    const finish = (result: Mp2Transcoder | Error) => {
+      if (this._transcoderLoad !== load) {
+        // Cancelled or timed out before.
+        if (!(result instanceof Error)) result.destroy();
+        return;
+      }
+      clearTimeout(timeout);
+      this._transcoderLoad = null;
+      try {
+        if (result instanceof Error) {
+          this._onTranscoderLoadFailed(result);
+        } else {
+          this._transcoder = result;
+          this._remuxer?.setAudioTranscoder(result);
+        }
+        resolve();
+      } catch (error) {
+        reject(error);
+      } finally {
+        const held = this._heldOutput ?? [];
+        this._heldOutput = null;
+        for (const output of held) output.emit();
+      }
+    };
+    this._transcoderLoad = load;
+    Mp2Transcoder.load(wasmUrl, abort.signal).then(finish, finish);
+  }
+
+  private _onTranscoderLoadFailed(error: Error): void {
+    Log.e(this.TAG, `Failed to load the MP2 transcoder: ${error.message}`);
+    this._heldOutput = this._heldOutput?.filter((output) => !output.transcoded) ?? null;
+    // Loading is retried if MP2 audio appears later.
+    if (!this._needsTranscoder) return;
+    // Without a transcoder the stream plays as video only.
+    this._transcoderFailed = true;
+    this._callbacks.onDemuxError(PlayerErrors.CODEC_UNSUPPORTED, `MP2 transcoder: ${error.message}`, {
+      track: "audio",
+      codec: "mp2",
+    });
   }
 
   private _onDemuxException(type: DemuxErrorDetail, info: string): void {
@@ -1016,103 +1108,6 @@ class Pipeline {
         data: toArrayBuffer(media),
         timestampOffset: this._getFmp4TimestampOffset(meta, media),
       });
-    }
-  }
-
-  // ---- MP2 software audio decode ----
-
-  private _handleRawAudioFrame(frame: { codec: "mp2"; data: Uint8Array; pts: number }): void {
-    // Lazily create WorkerAudioDecoder on first raw audio frame
-    if (!this._workerAudioDecoder) {
-      const mp2Url = this._config.wasmDecoders.mp2;
-      if (!mp2Url) return;
-      this._workerAudioDecoder = new WorkerAudioDecoder(mp2Url);
-      this._workerAudioDecoderInitPromise = this._workerAudioDecoder.initDecoder();
-    }
-
-    // Queue decode after init completes; gen guard drops frames queued before a reset
-    const gen = this._audioGen;
-    this._workerAudioDecoderInitPromise?.then((ready) => {
-      if (!ready || !this._workerAudioDecoder || gen !== this._audioGen) return;
-
-      const result = this._workerAudioDecoder.decode(frame.data);
-      if (!result) return;
-
-      // PTS extrapolation: anchor on the PES PTS, advance by decoded sample count.
-      // This gives every decoded chunk a jitter-free timestamp even when frames
-      // straddle PES boundaries or a PES contains multiple frames. Re-anchor only
-      // on genuine discontinuities (> 100ms deviation).
-      const sr = result.sampleRate;
-      const carriedSamples = Math.min(Math.max(0, result.samplesBeforeInput), result.samplesPerChannel);
-      const decodedStartPts = frame.pts - (carriedSamples / sr) * 1000;
-      if (this._audioAnchorPtsMs === null || this._audioSampleRate !== sr) {
-        this._audioAnchorPtsMs = decodedStartPts;
-        this._audioSamplesSinceAnchor = 0;
-        this._audioSampleRate = sr;
-      } else {
-        const extrapolatedMs = this._audioAnchorPtsMs + (this._audioSamplesSinceAnchor / sr) * 1000;
-        if (Math.abs(decodedStartPts - extrapolatedMs) > 100) {
-          Log.v(
-            this.TAG,
-            `Audio PTS discontinuity: decoded=${decodedStartPts.toFixed(1)}ms extrap=${extrapolatedMs.toFixed(1)}ms`,
-          );
-          this._audioAnchorPtsMs = decodedStartPts;
-          this._audioSamplesSinceAnchor = 0;
-        }
-      }
-      const ptsMs = this._audioAnchorPtsMs + (this._audioSamplesSinceAnchor / sr) * 1000;
-      this._audioSamplesSinceAnchor += result.samplesPerChannel;
-
-      this._emitPcm(result.pcm, result.channels, sr, ptsMs);
-    });
-  }
-
-  /**
-   * Normalize PCM timestamps to the MSE timeline using the remuxer's dts base
-   * (the exact mapping used for video), then forward to the main thread.
-   * PCM decoded before the first remux (dts base unknown) is queued.
-   */
-  private _emitPcm(pcm: Float32Array, channels: number, sampleRate: number, ptsMs: number): void {
-    const durationMs = (Math.floor(pcm.length / channels) / sampleRate) * 1000;
-    this._pendingPcm.push({ pcm, channels, sampleRate, ptsMs, durationMs });
-
-    if (this._remuxer?.getTimestampBase() === undefined) {
-      // Bound the queue: ~25s of audio at one payload per ~72ms is plenty
-      if (this._pendingPcm.length > 512) {
-        this._pendingPcm.shift();
-      }
-      return;
-    }
-
-    const pending = this._pendingPcm;
-    this._pendingPcm = [];
-
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      const mapping = this._remuxer?.mapPcmTimestamp(item.ptsMs, item.durationMs);
-      if (mapping === undefined) {
-        this._pendingPcm.push(...pending.slice(i));
-        if (this._pendingPcm.length > 512) {
-          this._pendingPcm.splice(0, this._pendingPcm.length - 512);
-        }
-        break;
-      }
-      if (mapping.action === "drop") {
-        continue;
-      }
-
-      let pcm = item.pcm;
-      if (mapping.trimStartMs > 0) {
-        const cutFrames = Math.round((mapping.trimStartMs / 1000) * item.sampleRate);
-        const totalFrames = Math.floor(pcm.length / item.channels);
-        if (cutFrames >= totalFrames) {
-          continue;
-        }
-        if (cutFrames > 0) {
-          pcm = pcm.slice(cutFrames * item.channels);
-        }
-      }
-      this._callbacks.onPCMAudioData(pcm, item.channels, item.sampleRate, mapping.time);
     }
   }
 }

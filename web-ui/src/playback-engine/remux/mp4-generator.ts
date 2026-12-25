@@ -118,6 +118,8 @@ class MP4 {
       dac3: [],
       "ec-3": [],
       dec3: [],
+      fLaC: [],
+      dfLa: [],
     };
 
     for (const name in MP4.types) {
@@ -699,6 +701,8 @@ class MP4 {
         return MP4.box(MP4.types.stsd, MP4.constants.STSD_PREFIX, MP4.ac3(meta));
       } else if (meta.codec === "ec-3") {
         return MP4.box(MP4.types.stsd, MP4.constants.STSD_PREFIX, MP4.ec3(meta));
+      } else if (meta.codec === "flac") {
+        return MP4.box(MP4.types.stsd, MP4.constants.STSD_PREFIX, MP4.flac(meta));
       }
       // else: aac -> mp4a
       return MP4.box(MP4.types.stsd, MP4.constants.STSD_PREFIX, MP4.mp4a(meta));
@@ -869,6 +873,37 @@ class MP4 {
       MP4.box(MP4.types.dec3, new Uint8Array(meta.config as ArrayLike<number>)),
       MP4.btrt(meta),
     );
+  }
+
+  // FLAC sample entry: https://github.com/xiph/flac/blob/master/doc/isoflac.txt
+  static flac(meta: MP4Meta): Uint8Array {
+    const sampleRate = meta.audioSampleRate || 0;
+    const entry = new Uint8Array(28);
+    entry[7] = 1; // data_reference_index
+    entry[17] = meta.channelCount || 0;
+    entry[19] = 16; // sampleSize
+    entry[24] = (sampleRate >>> 8) & 0xff;
+    entry[25] = sampleRate & 0xff;
+
+    const streamInfo = meta.config as Uint8Array;
+    const dfLa = new Uint8Array(8 + streamInfo.byteLength); // version(0) + flags, metadata block header
+    dfLa[4] = 0x80; // last metadata block, type 0 (STREAMINFO)
+    dfLa[7] = streamInfo.byteLength;
+    dfLa.set(streamInfo, 8);
+    return MP4.box(MP4.types.fLaC, entry, MP4.box(MP4.types.dfLa, dfLa));
+  }
+
+  /** STREAMINFO for 16-bit audio in fixed-size blocks. Unknown fields of a live stream stay 0. */
+  static flacStreamInfo(sampleRate: number, channelCount: number, blockSize: number): Uint8Array {
+    const info = new Uint8Array(34);
+    info[0] = info[2] = blockSize >>> 8; // minimum and maximum block size
+    info[1] = info[3] = blockSize & 0xff;
+    // sample rate (20 bits), channels - 1 (3 bits), bits per sample - 1 (5 bits)
+    info[10] = sampleRate >>> 12;
+    info[11] = (sampleRate >>> 4) & 0xff;
+    info[12] = ((sampleRate & 0x0f) << 4) | ((channelCount - 1) << 1);
+    info[13] = 15 << 4;
+    return info;
   }
 
   static btrt(meta: MP4Meta): Uint8Array {
@@ -1193,22 +1228,31 @@ class MP4 {
         trackId & 0xff,
       ]),
     );
-    // Track Fragment Decode Time
+    // Track Fragment Decode Time. Sample-rate timescales outgrow 32 bits after about a day.
+    const decodeTimeHigh = Math.floor(baseMediaDecodeTime / 0x100000000);
     const tfdt = MP4.box(
       MP4.types.tfdt,
       new Uint8Array([
+        decodeTimeHigh > 0 ? 0x01 : 0x00, // version: 1 for 64-bit times
         0x00,
         0x00,
-        0x00,
-        0x00, // version(0) & flags
-        (baseMediaDecodeTime >>> 24) & 0xff, // baseMediaDecodeTime: int32
+        0x00, // flags
+        ...(decodeTimeHigh > 0
+          ? [
+              (decodeTimeHigh >>> 24) & 0xff,
+              (decodeTimeHigh >>> 16) & 0xff,
+              (decodeTimeHigh >>> 8) & 0xff,
+              decodeTimeHigh & 0xff,
+            ]
+          : []),
+        (baseMediaDecodeTime >>> 24) & 0xff, // baseMediaDecodeTime (low 32 bits)
         (baseMediaDecodeTime >>> 16) & 0xff,
         (baseMediaDecodeTime >>> 8) & 0xff,
         baseMediaDecodeTime & 0xff,
       ]),
     );
     const sdtp = MP4.sdtp(track);
-    const trun = MP4.trun(track, sdtp.byteLength + 16 + 16 + 8 + 16 + 8 + 8);
+    const trun = MP4.trun(track, sdtp.byteLength + tfhd.byteLength + tfdt.byteLength + 8 + 16 + 8 + 8);
 
     return MP4.box(MP4.types.traf, tfhd, tfdt, trun, sdtp);
   }

@@ -7,10 +7,10 @@
  * MP2 frames, and a frame may straddle a PES boundary. The decoder loops
  * over all complete frames in the input and keeps the trailing partial
  * frame in an internal carry buffer that is prepended to the next payload.
+ * Output is 16-bit PCM, the input format of flac_encoder.c in the same module.
  */
 
 #define MINIMP3_ONLY_L12
-#define MINIMP3_FLOAT_OUTPUT
 #define MINIMP3_IMPLEMENTATION
 #include "minimp3.h"
 
@@ -72,8 +72,8 @@ void mpeg_audio_decoder_destroy(MpegAudioDecoder* decoder) {
  *   decoder         - decoder instance
  *   input           - input buffer containing MPEG audio data (PES payload)
  *   input_size      - size of input buffer in bytes
- *   output          - output buffer for interleaved float32 PCM
- *   output_capacity - capacity of output buffer in floats (all channels)
+ *   output          - output buffer for interleaved 16-bit PCM
+ *   output_capacity - capacity of output buffer in samples (all channels)
  *   out_info        - output array:
  *                     [0] total samples decoded per channel
  *                     [1] sample rate (Hz)
@@ -90,7 +90,7 @@ int mpeg_audio_decode_payload(
     MpegAudioDecoder* decoder,
     const unsigned char* input,
     int input_size,
-    float* output,
+    int16_t* output,
     int output_capacity,
     int* out_info
 ) {
@@ -219,15 +219,6 @@ int mpeg_audio_decode_payload(
     out_info[6] = samples_before_input;
 
     return total_samples;
-}
-
-/*
- * Get the maximum number of samples per frame
- * This is useful for allocating output buffers
- */
-EXPORT
-int mpeg_audio_max_samples_per_frame(void) {
-    return MINIMP3_MAX_SAMPLES_PER_FRAME;
 }
 
 /*

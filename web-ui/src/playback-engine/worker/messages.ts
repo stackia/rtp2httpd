@@ -23,15 +23,8 @@ export type WorkerEvent =
       info?: string;
       code?: number;
       url?: string;
+      track?: "video" | "audio";
+      codec?: string;
       gen: number;
     }
-  | { type: "hls-info"; live: boolean; totalDuration: number; gen: number }
-  | {
-      type: "pcm-audio-data";
-      pcm: ArrayBuffer;
-      channels: number;
-      sampleRate: number;
-      /** Start time normalized to the MSE timeline (seconds). */
-      time: number;
-      gen: number;
-    };
+  | { type: "hls-info"; live: boolean; totalDuration: number; gen: number };

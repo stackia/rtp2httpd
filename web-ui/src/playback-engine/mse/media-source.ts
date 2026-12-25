@@ -55,10 +55,32 @@ export interface MediaSourceController {
 
 const TAG = "MSE";
 
+/**
+ * Browsers disagree on the codec string of FLAC in MP4: older ones only know
+ * "flac", Safari only "fLaC". Some Chrome versions report "fLaC" as supported
+ * but cannot play it, so it comes second.
+ */
+const FLAC_CODEC_STRINGS = ["flac", "fLaC"];
+
+function resolveMimeType(container: string, codec: string, isTypeSupported: (mimeType: string) => boolean): string {
+  // Quoting is required when the codec list contains commas (muxed fMP4 renditions)
+  const candidates = (codec === "flac" ? FLAC_CODEC_STRINGS : [codec]).map((candidate) =>
+    candidate ? `${container};codecs="${candidate}"` : container,
+  );
+  return (
+    candidates.find((mimeType, i) => i < candidates.length - 1 && isTypeSupported(mimeType)) ??
+    candidates[candidates.length - 1]
+  );
+}
+
 export function createMediaSourceController(video: HTMLVideoElement, config: PlayerConfig): MediaSourceController {
   // Use ManagedMediaSource only if w3c MediaSource is not available (e.g. iOS Safari)
   const selfRecord = self as unknown as Record<string, unknown>;
   const useManagedMediaSource = "ManagedMediaSource" in self && !("MediaSource" in self);
+  const MSEConstructor = (useManagedMediaSource ? selfRecord.ManagedMediaSource : selfRecord.MediaSource) as {
+    new (): MSEMediaSource;
+    isTypeSupported(mimeType: string): boolean;
+  };
 
   let mediaSource: MSEMediaSource | null = null;
   let objectURL: string | null = null;
@@ -87,6 +109,14 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
   let onStartStreamingHandler: (() => void) | null = null;
   let onEndStreamingHandler: (() => void) | null = null;
   let onQualityChangeHandler: (() => void) | null = null;
+
+  // Once a SourceBuffer is full, only playback frees space in it. New input may
+  // be paused or finished by then, so retry as the playhead advances.
+  const onTimeUpdate = () => {
+    if (isBufferFull && hasPendingSegments()) {
+      tryAppendPending();
+    }
+  };
 
   // Per-track event handler references for cleanup
   const sbErrorHandlers: Record<Track, ((e: Event) => void) | null> = { video: null, audio: null };
@@ -330,11 +360,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
       return;
     }
 
-    let mimeType = container;
-    if (codec && codec.length > 0) {
-      // Quoting is required when the codec list contains commas (muxed fMP4 renditions)
-      mimeType += `;codecs="${codec}"`;
-    }
+    const mimeType = resolveMimeType(container, codec, MSEConstructor.isTypeSupported);
 
     if (mimeType !== mimeTypes[track]) {
       const existing = sourceBuffers[track];
@@ -372,9 +398,9 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         sb.addEventListener("updateend", updateEndHandler);
       } catch (error: unknown) {
         Log.e(TAG, (error as Error).message);
-        if ((error as DOMException).name === "NotSupportedError") {
-          disableTrack(track);
-        }
+        // Without a SourceBuffer nothing on this track can ever be appended, and
+        // segments kept for it would hold back the end of the stream.
+        disableTrack(track);
         mse.onError?.({
           code: (error as DOMException).code,
           msg: (error as Error).message,
@@ -411,9 +437,6 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
 
       sourceOpenCallback = onOpen;
 
-      const MSEConstructor = (useManagedMediaSource ? selfRecord.ManagedMediaSource : selfRecord.MediaSource) as {
-        new (): MSEMediaSource;
-      };
       const ms = new MSEConstructor();
       mediaSource = ms;
 
@@ -456,6 +479,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         }
       };
 
+      video.addEventListener("timeupdate", onTimeUpdate);
       ms.addEventListener("sourceopen", onSourceOpenHandler);
       ms.addEventListener("sourceended", onSourceEndedHandler);
       ms.addEventListener("sourceclose", onSourceCloseHandler);
@@ -502,8 +526,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         return;
       }
 
-      const mimePreview = codec ? `${container};codecs="${codec}"` : container;
-      Log.v(TAG, `Received Initialization Segment, mimeType: ${mimePreview}`);
+      Log.v(TAG, `Received Initialization Segment: ${container} ${codec}`);
       lastInitSegments[track] = { data, codec, container };
 
       createSourceBuffer(track, codec, container);
@@ -547,7 +570,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
       }
       const sbVideo = sourceBuffers.video;
       const sbAudio = sourceBuffers.audio;
-      if (sbVideo?.updating || sbAudio?.updating) {
+      if (sbVideo?.updating || sbAudio?.updating || hasPendingSegments()) {
         hasPendingEos = true;
       } else {
         hasPendingEos = false;
@@ -588,6 +611,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
           }
         }
 
+        video.removeEventListener("timeupdate", onTimeUpdate);
         ms.removeEventListener("sourceopen", onSourceOpenHandler);
         ms.removeEventListener("sourceended", onSourceEndedHandler);
         ms.removeEventListener("sourceclose", onSourceCloseHandler);

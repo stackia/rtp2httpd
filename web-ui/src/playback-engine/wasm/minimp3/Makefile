@@ -1,10 +1,11 @@
-# Makefile for minimp3 WASM decoder
+# Makefile for the MP2-to-FLAC WASM transcoder
 
 EMCC = emcc
 OUTPUT = mp2_decoder
 
 # Standalone WASM has no JS glue and retains the public KEEPALIVE exports.
-EMFLAGS = -O3 \
+EMFLAGS = -Os \
+	-s MALLOC=emmalloc \
 	-s EXPORTED_FUNCTIONS='["_malloc", "_free"]' \
 	-s EXPORTED_RUNTIME_METHODS='[]' \
 	-s ALLOW_MEMORY_GROWTH=1 \
@@ -12,7 +13,7 @@ EMFLAGS = -O3 \
 	-s STACK_SIZE=65536 \
 	--no-entry
 
-SOURCES = mp2_decoder.c wsola.c
+SOURCES = mp2_decoder.c flac_encoder.c
 
 .PHONY: all clean
 

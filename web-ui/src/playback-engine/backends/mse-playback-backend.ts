@@ -44,6 +44,8 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
   const onCanPlay = (event: Event) => events.emit("playback-state-change", "canplay", event.timeStamp);
   const onPlaying = (event: Event) => events.emit("playback-state-change", "playing", event.timeStamp);
   const onPause = (event: Event) => events.emit("playback-state-change", "paused", event.timeStamp);
+  // A failed element stops without a pause event and keeps reporting paused=false.
+  const onError = (event: Event) => events.emit("playback-state-change", "paused", event.timeStamp);
   const onWaiting = (event: Event) => events.emit("playback-state-change", "waiting", event.timeStamp);
   const onVolumeChange = () => events.emit("volume-change", video.volume, video.muted);
   video.addEventListener("timeupdate", onTimeUpdate);
@@ -51,6 +53,7 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
   video.addEventListener("canplay", onCanPlay);
   video.addEventListener("playing", onPlaying);
   video.addEventListener("pause", onPause);
+  video.addEventListener("error", onError);
   video.addEventListener("waiting", onWaiting);
   video.addEventListener("volumechange", onVolumeChange);
 
@@ -64,7 +67,6 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
       );
       controller.onError = (error) => events.emit("error", error);
       controller.onLiveStateChange = (isLive) => events.emit("live-state-change", isLive);
-      controller.onAudioSuspended = () => events.emit("audio-suspended");
       controller.onMediaInfo = (info) => {
         renderPipeline?.setScanType(info.video?.scanType);
         events.emit("media-info", info);
@@ -122,6 +124,7 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
       video.removeEventListener("canplay", onCanPlay);
       video.removeEventListener("playing", onPlaying);
       video.removeEventListener("pause", onPause);
+      video.removeEventListener("error", onError);
       video.removeEventListener("waiting", onWaiting);
       video.removeEventListener("volumechange", onVolumeChange);
       renderPipeline?.destroy();
