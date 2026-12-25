@@ -65,7 +65,10 @@ class TestVideo extends EventTarget {
     this.callbacks.delete(handle);
   }
 
-  /** `now` is on the time origin of the window that holds the video. */
+  get awaitsFrame(): boolean {
+    return this.callbacks.size > 0;
+  }
+
   deliverFrame(mediaTime = 0, now = mediaTime * 1000): void {
     const callbacks = [...this.callbacks.values()];
     this.callbacks.clear();
@@ -129,7 +132,6 @@ function createCanvas(): HTMLCanvasElement {
     width: 300,
     height: 150,
     parentElement: null,
-    ownerDocument: { defaultView: window },
     getContext: () => gl,
   }) as unknown as HTMLCanvasElement;
 }
@@ -234,7 +236,7 @@ describe("field presentation", () => {
 
   /**
    * Play 25 fps video on a 60 Hz display. `arrivals` lists the refresh on which each
-   * frame arrives; `origin` is the time origin offset of the window that shows it.
+   * frame arrives; `origin` is the time of the first refresh slot.
    * Returns the refreshes on which a field was drawn.
    */
   function play(clock: TestWindow, arrivals: number[], origin = 0, firstFrame = 0): number[] {
@@ -289,26 +291,6 @@ describe("field presentation", () => {
       Array.from({ length: 60 }, (_, i) => i * 2),
     );
     expect(new Set(holds(drawn).slice(5))).toEqual(new Set([1]));
-  });
-
-  it("follows the canvas into another window with its own time origin, and back", () => {
-    const mainWindow = window as unknown as TestWindow;
-    const pipWindow = new TestWindow();
-    const moveTo = (defaultView: TestWindow) => Object.assign(canvas, { ownerDocument: { defaultView } });
-
-    // The main window opened 10 s before the Picture-in-Picture window.
-    play(mainWindow, steadyArrivals(20), 10_000);
-
-    moveTo(pipWindow);
-    const inPip = play(pipWindow, steadyArrivals(20), 0, 20);
-    expect(Math.max(...holds(inPip).slice(3))).toBe(2);
-    const drawnInPip = present.mock.calls.length;
-    mainWindow.tick(20_000);
-    expect(present).toHaveBeenCalledTimes(drawnInPip);
-
-    moveTo(mainWindow);
-    const back = play(mainWindow, steadyArrivals(20), 12_000, 40);
-    expect(Math.max(...holds(back).slice(3))).toBe(2);
   });
 });
 
@@ -522,82 +504,61 @@ describe("source changes", () => {
     expect(canvas.width).toBe(768);
     expect(present).toHaveBeenCalledTimes(1);
   });
-});
 
-describe("frame callbacks after a window change", () => {
-  let pipeline: VideoRenderPipeline;
-  let video: TestVideo;
-  let clock: TestWindow;
-  /** Media time of the frame on screen, in seconds. */
-  let shown = 0;
+  describe("while suspended", () => {
+    it("shows the raw video and requests no frames, whatever changes", () => {
+      pipeline.setSuspended(true);
+      expect(pipeline.active).toBe(false);
 
-  beforeEach(() => {
-    vi.clearAllMocks();
-    clock = new TestWindow();
-    vi.stubGlobal("HTMLVideoElement", TestVideo);
-    vi.stubGlobal("HTMLMediaElement", { HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2 });
-    vi.stubGlobal("window", clock);
-    vi.stubGlobal(
-      "VideoFrame",
-      class {
-        timestamp = Math.round(shown * 1e6);
-        visibleRect = { width: 720, height: 576 };
-        close() {}
-      },
-    );
-    video = new TestVideo();
-    video.paused = false;
-    video.readyState = 4;
-    pipeline = createPipeline(video);
-    pipeline.setScanType("progressive");
-    shown = 0;
-    video.deliverFrame(0, 0);
-    vi.clearAllMocks();
-  });
+      pipeline.setPictureEnhancementEnabled(false);
+      pipeline.setAutoDeinterlaceEnabled(false);
+      pipeline.setAutoDeinterlaceEnabled(true);
+      pipeline.setScanType("progressive");
+      oldVideo.dispatchEvent(new Event("seeking"));
+      oldVideo.dispatchEvent(new Event("seeked"));
+      expect(oldVideo.awaitsFrame).toBe(false);
 
-  afterEach(() => {
-    pipeline.destroy();
-    vi.unstubAllGlobals();
-  });
+      unload(oldVideo);
+      pipeline.setSource(asElement(oldVideo));
+      expect(oldVideo.awaitsFrame).toBe(false);
 
-  /** Show 25 fps video for `frames` frames, with or without frame callbacks. */
-  function play(frames: number, callbacks: boolean): void {
-    for (let i = 0; i < frames; i++) {
-      shown += 0.04;
-      if (callbacks) video.deliverFrame(shown);
-      clock.tick(shown * 1000);
-      clock.tick(shown * 1000 + 20);
-    }
-  }
+      pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0));
+      clock.tick(1000);
+      expect(oldVideo.awaitsFrame).toBe(false);
+      expect(newVideo.awaitsFrame).toBe(false);
+      expect(pipeline.active).toBe(false);
+      expect(upload).not.toHaveBeenCalled();
+      expect(present).not.toHaveBeenCalled();
+    });
 
-  it("draws every frame once when callbacks have stopped", () => {
-    pipeline.handleWindowChange();
-    clock.tick(1);
-    play(5, false);
-    vi.clearAllMocks();
+    it("resumes with the current frame, even when paused", () => {
+      pipeline.setSuspended(true);
+      oldVideo.paused = true;
+      pipeline.setSuspended(false);
 
-    play(10, false);
-    expect(upload).toHaveBeenCalledTimes(10);
-    expect(present).toHaveBeenCalledTimes(10);
-  });
+      expect(pipeline.active).toBe(true);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(present).toHaveBeenCalledTimes(1);
 
-  it("does not draw frames twice while callbacks arrive", () => {
-    pipeline.handleWindowChange();
-    clock.tick(1);
-    play(10, true);
-    expect(upload).toHaveBeenCalledTimes(10);
-  });
+      oldVideo.paused = false;
+      play(oldVideo, 5, 10);
+      // Two fields per frame, starting without history from before the suspension.
+      expect(present.mock.calls.length).toBeGreaterThanOrEqual(9);
+      expect(filterRender.mock.calls[0][1]).toHaveLength(1);
+    });
 
-  it("returns to callbacks when new media is loaded", () => {
-    pipeline.handleWindowChange();
-    clock.tick(1);
-    play(5, false);
-    pipeline.setSource(video as unknown as HTMLVideoElement, "progressive");
-    vi.clearAllMocks();
+    it("resumes with the settings and the source chosen meanwhile", () => {
+      pipeline.setSuspended(true);
+      pipeline.setPictureEnhancementEnabled(false);
+      pipeline.setSource(asElement(newVideo));
+      pipeline.setScanType("progressive");
+      pipeline.setSuspended(false);
+      newVideo.deliverFrame(0);
+      expect(pipeline.active).toBe(false);
 
-    play(5, false);
-    expect(upload).not.toHaveBeenCalled();
-    play(5, true);
-    expect(upload).toHaveBeenCalledTimes(5);
+      pipeline.setScanType("interlaced");
+      expect(pipeline.active).toBe(true);
+      expect(upload.mock.calls.map((call) => call.at(-1))).toEqual([newVideo]);
+    });
   });
 });

@@ -128,6 +128,8 @@ type PendingTransition = {
   startedAt: number;
   /** Latest frame decoded by the slot. */
   frame?: SourceFrame;
+  /** Frame callback requested from the slot's video, while its frames are watched. */
+  frameHandle?: number;
   /** The slot is playing; the switch completes with its first frame. */
   playing?: boolean;
 };
@@ -618,8 +620,8 @@ function VideoPlayerComponent({
     const dock = playerDockRef.current;
     if (dock && playerPortalHost.parentNode !== dock) {
       dock.append(playerPortalHost);
-      renderPipelineRef.current?.handleWindowChange();
     }
+    renderPipelineRef.current?.setSuspended(false);
     documentPiPWindowRef.current = null;
     setIsDocumentPiP(false);
     setIsPiP(!!document.pictureInPictureElement);
@@ -637,7 +639,15 @@ function VideoPlayerComponent({
     };
   }, [playerPortalHost]);
 
+  const stopWatchingPendingFrames = useEffectEvent(() => {
+    const pending = pendingTransitionRef.current;
+    if (!pending?.frameHandle) return;
+    pending.player.mediaElement.cancelVideoFrameCallback(pending.frameHandle);
+    pending.frameHandle = undefined;
+  });
+
   const cancelPendingTransition = useEffectEvent(() => {
+    stopWatchingPendingFrames();
     pendingTransitionRef.current = null;
   });
 
@@ -723,18 +733,14 @@ function VideoPlayerComponent({
       // Skip a frame that was presented just before its media was unloaded.
       if (video.videoWidth > 0) pending.frame = metadata;
       if (pending.playing && pending.frame) completeStartedSwitch(pending);
-      else video.requestVideoFrameCallback(handleFrame);
+      else pending.frameHandle = video.requestVideoFrameCallback(handleFrame);
     };
-    video.requestVideoFrameCallback(handleFrame);
+    pending.frameHandle = video.requestVideoFrameCallback(handleFrame);
   });
 
   /** The pending slot plays: switch now if it has a picture, otherwise with its first frame. */
   const handlePendingSlotPlaying = useEffectEvent((pending: PendingTransition) => {
-    const awaitsFrame =
-      renderPipelineRef.current &&
-      isVideoRenderSupported() &&
-      !pending.frame &&
-      pending.player.mediaElement.videoWidth > 0;
+    const awaitsFrame = pending.frameHandle && !pending.frame && pending.player.mediaElement.videoWidth > 0;
     if (!awaitsFrame) {
       completeStartedSwitch(pending);
       return;
@@ -1760,8 +1766,12 @@ function VideoPlayerComponent({
         setIsDocumentPiP(true);
         setIsPiP(true);
         showControlsImmediately();
+        // Document Picture-in-Picture shows the raw video.
+        stopWatchingPendingFrames();
+        renderPipelineRef.current?.setSuspended(true);
+        // Event times start at zero in the new window.
+        if (pendingTransitionRef.current) pendingTransitionRef.current.startedAt = 0;
         pipWindow.document.body.append(playerPortalHost);
-        renderPipelineRef.current?.handleWindowChange();
         return;
       }
 

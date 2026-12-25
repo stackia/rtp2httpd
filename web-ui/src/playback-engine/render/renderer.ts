@@ -27,9 +27,6 @@ export function isRenderResolutionEligible(width: number, height: number): boole
 const MAX_UPSCALE_WIDTH = 3840;
 const MAX_UPSCALE_HEIGHT = 2160;
 
-/** A frame that stays unreported for this long means that frame callbacks no longer arrive. */
-const LOST_CALLBACK_MS = 100;
-
 /** What a source's latest frame callback reported. */
 export type SourceFrame = Pick<VideoFrameCallbackMetadata, "width" | "height" | "mediaTime">;
 
@@ -84,14 +81,8 @@ export class VideoRenderer {
   /** Leading ring textures that hold frames of the current picture sequence; the rest is spare storage. */
   private validFrames = 0;
   private rvfcHandle = 0;
-  /** Animation frame that checks for frames without a callback; see `handleWindowChange`. */
-  private pollHandle = 0;
-  private pollWindow: Window | null = null;
-  /** `VideoFrame` timestamp of the last frame seen by the check. */
-  private polledTimestamp: number | null = null;
-  private unreportedSince = -1;
-  private callbacksLost = false;
   private running = false;
+  private suspended = false;
   private destroyed = false;
   /**
    * Decoded media pixels, before the sample aspect ratio is applied for display.
@@ -124,8 +115,6 @@ export class VideoRenderer {
   private pendingFields: PendingField[] = [];
   private readonly timeline = new FrameTimeline();
   private presentClockHandle = 0;
-  /** Window whose requestAnimationFrame drives the presentation clock. */
-  private presentClockWindow: Window | null = null;
   private lastPresentClockTs = -1;
   /** Recent deltas between presentation clock ticks, for refresh estimation. */
   private refreshDeltasMs: number[] = [];
@@ -133,13 +122,6 @@ export class VideoRenderer {
 
   private resizeObserver: ResizeObserver | null = null;
   private observedSizeEl: HTMLElement | null = null;
-  /**
-   * Document the current observer was constructed in. Used to detect cross-document
-   * re-parenting (Document Picture-in-Picture moves the whole player surface into a
-   * floating window) — the observed element and the canvas move together, so they can't
-   * detect the change between themselves; the observer's own document can.
-   */
-  private observerDoc: Document | null = null;
   /**
    * Latest **device-pixel** content size of the sized container; null until first
    * measured. Stored in device pixels so the per-frame path needs no DPR read.
@@ -213,8 +195,6 @@ export class VideoRenderer {
    */
   setSource(video: HTMLVideoElement, frame?: SourceFrame): void {
     this.cancelFrameCallbacks();
-    // Loading media makes the element's frame callbacks work again.
-    this.stopFramePolling();
     if (video !== this.video) {
       this.detachSource();
       this.video = video;
@@ -232,53 +212,6 @@ export class VideoRenderer {
     // which include sample-aspect-ratio scaling on anamorphic broadcasts.
     this.scheduleFrame();
   }
-
-  /**
-   * Call after the player has moved to another window. Chromium runs frame callbacks in
-   * the animation frame of the document that held the video when the frame came. If that
-   * is a Picture-in-Picture window that closes first, the element never reports a frame
-   * again until it loads new media. So check that callbacks still arrive, and take
-   * frames from the animation clock if they do not.
-   */
-  handleWindowChange(): void {
-    this.stopFramePolling();
-    if (typeof VideoFrame === "undefined" || !this.video) return;
-    this.pollWindow = this.canvas.ownerDocument.defaultView ?? window;
-    this.pollHandle = this.pollWindow.requestAnimationFrame(this.pollFrame);
-  }
-
-  private stopFramePolling(): void {
-    this.pollWindow?.cancelAnimationFrame(this.pollHandle);
-    this.pollWindow = null;
-    this.polledTimestamp = null;
-    this.unreportedSince = -1;
-    this.callbacksLost = false;
-  }
-
-  private readonly pollFrame = (now: DOMHighResTimeStamp) => {
-    const video = this.video;
-    if (!video || !this.pollWindow) return;
-    this.pollHandle = this.pollWindow.requestAnimationFrame(this.pollFrame);
-    if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
-
-    const frame = new VideoFrame(video);
-    const { timestamp, visibleRect } = frame;
-    frame.close();
-    this.polledTimestamp ??= timestamp;
-    if (timestamp === this.polledTimestamp || !visibleRect) return;
-    if (!this.callbacksLost) {
-      if (this.unreportedSince < 0) this.unreportedSince = now;
-      if (now - this.unreportedSince < LOST_CALLBACK_MS) return;
-      this.callbacksLost = true;
-      Log.w(TAG, "Video frame callbacks stopped after a window change; following the animation clock");
-    }
-    this.polledTimestamp = timestamp;
-    // Chromium slows down an invisible video that nobody has requested frames of for a second.
-    if (this.rvfcHandle) video.cancelVideoFrameCallback(this.rvfcHandle);
-    this.rvfcHandle = 0;
-    this.scheduleFrame();
-    this.handleFrame(now, { width: visibleRect.width, height: visibleRect.height, mediaTime: timestamp / 1e6 });
-  };
 
   private detachSource(): void {
     const video = this.video;
@@ -374,6 +307,13 @@ export class VideoRenderer {
     Log.i(TAG, "Stopped");
   }
 
+  /** While suspended, the source gets no frame callbacks. The caller also stops the loop. */
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+    if (suspended) this.cancelFrameCallbacks();
+    else this.scheduleFrame();
+  }
+
   /** Draw the source's current frame now unless it has been drawn already. */
   showCurrentFrame(): void {
     if (this.validFrames === 0) this.primeCanvas();
@@ -395,12 +335,10 @@ export class VideoRenderer {
     this.destroyContextResources();
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
-    this.stopFramePolling();
     this.detachSource();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.observedSizeEl = null;
-    this.observerDoc = null;
     this.cachedDisplaySize = null;
     this.gl = null;
   }
@@ -617,27 +555,15 @@ export class VideoRenderer {
    * playing. In the bwdif stage each tick draws the field whose time falls
    * nearest this vsync, so field flips always land on the vsync grid instead of
    * a timer's completion point.
-   *
-   * The clock runs in the window that currently holds the canvas. Document
-   * Picture-in-Picture moves the player into another window with its own time origin,
-   * and rVFC timestamps follow the video there; ticks from the original window would
-   * make every second field look overdue and collapse 50i to 25p.
    */
   private startPresentClock(): void {
-    const clockWindow = this.canvas.ownerDocument.defaultView ?? window;
-    if (clockWindow !== this.presentClockWindow) {
-      // Timestamps and refresh intervals of the previous window do not carry over.
-      this.stopPresentClock();
-      this.refreshDeltasMs = [];
-      this.presentClockWindow = clockWindow;
-    }
     if (this.presentClockHandle) return;
-    this.presentClockHandle = clockWindow.requestAnimationFrame(this.presentClockTick);
+    this.presentClockHandle = window.requestAnimationFrame(this.presentClockTick);
   }
 
   private stopPresentClock(): void {
     if (!this.presentClockHandle) return;
-    this.presentClockWindow?.cancelAnimationFrame(this.presentClockHandle);
+    window.cancelAnimationFrame(this.presentClockHandle);
     this.presentClockHandle = 0;
     this.lastPresentClockTs = -1;
   }
@@ -703,17 +629,12 @@ export class VideoRenderer {
   }
 
   private scheduleFrame(): void {
-    if (this.destroyed || this.rvfcHandle || !this.video) return;
-    this.rvfcHandle = this.video.requestVideoFrameCallback(this.handleFrameCallback);
+    if (this.destroyed || this.suspended || this.rvfcHandle || !this.video) return;
+    this.rvfcHandle = this.video.requestVideoFrameCallback(this.handleFrame);
   }
 
-  private readonly handleFrameCallback: VideoFrameRequestCallback = (now, metadata) => {
+  private readonly handleFrame = (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata) => {
     this.rvfcHandle = 0;
-    this.stopFramePolling();
-    this.handleFrame(now, metadata);
-  };
-
-  private readonly handleFrame = (now: DOMHighResTimeStamp, metadata: SourceFrame) => {
     // A frame presented just before its media was unloaded says nothing about the next stream.
     if (!this.video?.videoWidth) {
       this.scheduleFrame();
@@ -734,7 +655,7 @@ export class VideoRenderer {
     this.scheduleFrame();
   };
 
-  private processFrame(now: DOMHighResTimeStamp, metadata: SourceFrame): void {
+  private processFrame(now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata): void {
     const gl = this.gl;
     if (!gl || !this.video || this.contextLost) return;
 
@@ -778,7 +699,7 @@ export class VideoRenderer {
   private frameDurationEstimateMs = 40;
 
   /** Estimate the source frame duration from consecutive rVFC mediaTime values. */
-  private frameDurationMs(metadata: SourceFrame): number {
+  private frameDurationMs(metadata: VideoFrameCallbackMetadata): number {
     if (this.lastMediaTime >= 0) {
       const delta = (metadata.mediaTime - this.lastMediaTime) * 1000;
       if (delta > 10 && delta < 100) this.frameDurationEstimateMs = delta;
@@ -917,18 +838,9 @@ export class VideoRenderer {
   }
 
   private desiredEnhancedCanvasSize(sourceWidth: number, sourceHeight: number): { width: number; height: number } {
-    // Re-resolve when we have no cached size yet, the observed element detached, or the
-    // player surface moved to a different document (Document Picture-in-Picture re-parents
-    // it into a floating window) — detected by the observer's document diverging from the
-    // canvas's current one. All checks are layout-free, so the steady-state per-frame path
-    // never forces a layout.
-    if (
-      !this.cachedDisplaySize ||
-      !this.observedSizeEl?.isConnected ||
-      this.observerDoc !== this.canvas.ownerDocument
-    ) {
-      this.ensureSizeObserved();
-    }
+    // Re-resolve when we have no cached size yet or the observed element detached. Both
+    // checks are layout-free, so the steady-state per-frame path never forces a layout.
+    if (!this.cachedDisplaySize || !this.observedSizeEl?.isConnected) this.ensureSizeObserved();
     const size = this.cachedDisplaySize; // already in device pixels
     if (!size) return { width: sourceWidth, height: sourceHeight };
 
@@ -955,7 +867,7 @@ export class VideoRenderer {
       // `content-box` is reported in CSS pixels, so scale by DPR to match device pixels.
       const box = entry.contentBoxSize?.[0];
       if (!box) return;
-      const dpr = this.observerDoc?.defaultView?.devicePixelRatio || 1;
+      const dpr = window.devicePixelRatio || 1;
       inlineSize = box.inlineSize * dpr;
       blockSize = box.blockSize * dpr;
     }
@@ -996,22 +908,7 @@ export class VideoRenderer {
     const target = this.resolveSizedAncestor();
     if (!target) return;
 
-    const targetDoc = target.ownerDocument;
-    const targetWindow = targetDoc.defaultView;
-    if (!targetWindow) return;
-
-    // (Re)create the observer in the target's own window whenever it doesn't exist yet or
-    // the target moved to a different document. ResizeObserver delivery is driven by the
-    // rendering steps of the document its global belongs to, so an observer left behind in
-    // the original document goes stale once the surface is re-parented into a Document
-    // Picture-in-Picture window (or restored back out of one).
-    if (!this.resizeObserver || this.observerDoc !== targetDoc) {
-      this.resizeObserver?.disconnect();
-      this.resizeObserver = new targetWindow.ResizeObserver(this.handleResize);
-      this.observerDoc = targetDoc;
-      this.observedSizeEl = null;
-    }
-
+    this.resizeObserver ??= new ResizeObserver(this.handleResize);
     if (target !== this.observedSizeEl) {
       if (this.observedSizeEl) this.resizeObserver.unobserve(this.observedSizeEl);
       this.observedSizeEl = target;
@@ -1031,7 +928,7 @@ export class VideoRenderer {
     // is CSS px, so scale by DPR to match the device pixels the observer will report.
     const rect = target.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
-      const dpr = targetWindow.devicePixelRatio || 1;
+      const dpr = window.devicePixelRatio || 1;
       this.cachedDisplaySize = { width: rect.width * dpr, height: rect.height * dpr };
     }
   }

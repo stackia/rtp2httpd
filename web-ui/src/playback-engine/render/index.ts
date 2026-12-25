@@ -20,8 +20,12 @@ export interface VideoRenderPipeline {
   setScanType(scanType?: PlayerVideoScanType): void;
   /** Stop showing the previous stream's picture; call when the new stream cannot be played. */
   dropHeldPicture(): void;
-  /** Call after the page has moved the player to another window. */
-  handleWindowChange(): void;
+  /**
+   * Show the raw video and request no frame callbacks from it. Suspend before the video
+   * moves to another window and resume once it is back: Chromium stops reporting frames
+   * for good when the window that should have run a callback closes first.
+   */
+  setSuspended(suspended: boolean): void;
   /** Free the buffer of an inactive canvas; call once the page has hidden it. */
   releaseCanvas(): void;
   /** True while the WebGL canvas is the visible video output. */
@@ -41,8 +45,8 @@ export function isVideoRenderSupported(): boolean {
  * picture enhancement is on, or auto deinterlacing is on and metadata declared
  * interlaced scan. Eligible interlaced frames then use bwdif (always TFF);
  * otherwise the source frame is presented directly.
- * Larger frames, both features disabled, WebGL failures, or missing rVFC support
- * all fall back to the raw video element by reporting active = false.
+ * Larger frames, both features disabled, suspension, WebGL failures, or missing
+ * rVFC support all fall back to the raw video element by reporting active = false.
  */
 export function createVideoRenderPipeline(
   canvas: HTMLCanvasElement,
@@ -56,7 +60,7 @@ export function createVideoRenderPipeline(
       setSource() {},
       setScanType() {},
       dropHeldPicture() {},
-      handleWindowChange() {},
+      setSuspended() {},
       releaseCanvas() {},
       get active() {
         return false;
@@ -70,6 +74,7 @@ export function createVideoRenderPipeline(
   let source: HTMLVideoElement | null = null;
   let active = false;
   let destroyed = false;
+  let suspended = false;
   let renderRunning = false;
   let scanType: PlayerVideoScanType | undefined;
   let currentStage: RenderStageName = "passthrough";
@@ -169,6 +174,10 @@ export function createVideoRenderPipeline(
   };
 
   const apply = () => {
+    if (suspended) {
+      stopRenderChain();
+      return;
+    }
     const { width, height } = renderer.frameSize;
     // Nothing to decide on yet: keep showing the previous picture.
     if (!source || !width || !height) return;
@@ -247,7 +256,12 @@ export function createVideoRenderPipeline(
     dropHeldPicture() {
       if (!renderer.frameSize.width) stopRenderChain();
     },
-    handleWindowChange: () => renderer.handleWindowChange(),
+    setSuspended(next) {
+      if (suspended === next) return;
+      suspended = next;
+      renderer.setSuspended(next);
+      apply();
+    },
     releaseCanvas: () => renderer.releaseCanvas(),
     get active() {
       return active;
