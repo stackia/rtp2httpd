@@ -1,6 +1,7 @@
 import Log from "../utils/logger";
 import { TemporalDenoiser } from "./denoise";
 import { createFilter, type RenderParams, type VideoFilter } from "./filters/types";
+import { FrameTimeline } from "./frame-timeline";
 import { FsrPresenter } from "./fsr";
 import { PassthroughPresenter, type Presenter } from "./presenters";
 
@@ -34,28 +35,27 @@ interface RenderTarget {
 }
 
 interface PendingField {
-  presentAt: number;
-  enhanced: boolean;
-  texture: WebGLTexture;
-  width: number;
-  height: number;
+  /** `frameSerial` of the frame this field belongs to. */
+  frame: number;
+  field: 0 | 1;
+  /** Time of the animation frame that should draw it. */
+  presentAt: DOMHighResTimeStamp;
 }
 
 /**
  * WebGL2 render loop. It pulls decoded frames from the <video> element via
  * requestVideoFrameCallback, uploads them into a history ring, runs the active
  * source stage (`bwdif`, or nothing when `passthrough` — the uploaded frame
- * texture is used as-is) and temporal denoising into per-field
- * presentation targets, then presents to the canvas (FSR 1 EASU+RCAS upscale
- * when enhancement sized the canvas to the display, plain blit otherwise).
+ * texture is used as-is) and temporal denoising, then presents to the canvas
+ * (FSR 1 EASU+RCAS upscale when enhancement sized the canvas to the display,
+ * plain blit otherwise).
  *
- * Rendering and presentation are decoupled for bwdif: both fields of a frame
- * are rendered up front when the frame arrives, the top field is presented
- * immediately (TFF), and the bottom field is presented by a requestAnimationFrame
- * clock on the vsync nearest half a frame duration after the first field's
- * estimated display time (see `secondFieldPresentAt`). A setTimeout here
- * would drift against the vsync grid and make each field's on-screen
- * duration irregular, which reads as motion judder.
+ * Passthrough frames are drawn as they arrive. In the bwdif stage arrival and
+ * presentation are decoupled: a frame queues its two fields (top field first) at
+ * evenly spaced times on a smoothed timeline, and a requestAnimationFrame clock
+ * draws each on the vsync nearest its time. Drawing on arrival instead would pass
+ * the browser's uneven frame delivery on to the screen, and a frame that comes
+ * early would replace the previous frame's second field before it was shown.
  */
 export class VideoRenderer {
   private readonly video: HTMLVideoElement;
@@ -93,13 +93,11 @@ export class VideoRenderer {
   private uploadedWidth = 0;
   private uploadedHeight = 0;
 
-  /**
-   * Fully filtered second-field output of the current frame, rendered at
-   * frame arrival and kept alive until the presentation clock shows it.
-   */
-  private secondFieldTarget: RenderTarget | null = null;
-  /** Second field awaiting presentation, with its target display time. */
-  private pendingSecondField: PendingField | null = null;
+  /** Counts uploaded frames; a pending field finds its textures by its frame's age. */
+  private frameSerial = 0;
+  /** Fields awaiting presentation, oldest first. */
+  private pendingFields: PendingField[] = [];
+  private readonly timeline = new FrameTimeline();
   private presentClockHandle = 0;
   /** Window whose requestAnimationFrame drives the presentation clock. */
   private presentClockWindow: Window | null = null;
@@ -152,7 +150,7 @@ export class VideoRenderer {
   };
 
   private readonly handleDiscontinuity = () => {
-    this.clearPendingSecondField();
+    this.clearPendingFields();
     this.clearTextureRing();
     this.denoiser?.reset();
     this.lastMediaTime = -1;
@@ -202,7 +200,7 @@ export class VideoRenderer {
   setPictureEnhancementEnabled(enabled: boolean): void {
     if (this.pictureEnhancementEnabled === enabled) return;
     this.pictureEnhancementEnabled = enabled;
-    this.clearPendingSecondField();
+    this.clearPendingFields();
     this.denoiser?.reset();
     if (!enabled) this.releaseEnhancementTargets();
     this.primeCanvas();
@@ -222,7 +220,7 @@ export class VideoRenderer {
       this.stageName = previousStageName;
       return false;
     }
-    this.clearPendingSecondField();
+    this.clearPendingFields();
     this.clearTextureRing();
     this.denoiser?.reset();
     this.primeCanvas();
@@ -427,17 +425,15 @@ export class VideoRenderer {
   /** Release all source-specific textures/FBOs while keeping context-bound programs alive. */
   private releaseStreamResources(): void {
     this.stopPresentClock();
-    this.pendingSecondField = null;
+    this.pendingFields = [];
 
     const gl = this.gl;
     if (gl && !this.contextLost) {
       this.deleteRenderTarget(this.stageTarget);
-      this.deleteRenderTarget(this.secondFieldTarget);
     }
     this.releaseEnhancementTargets();
     this.clearTextureRing();
     this.stageTarget = null;
-    this.secondFieldTarget = null;
     this.lastMediaTime = -1;
     this.frameDurationEstimateMs = 40;
     this.lastPresentClockTs = -1;
@@ -467,11 +463,11 @@ export class VideoRenderer {
   /** Drop all references to GL objects without deleting them (context is gone). */
   private forgetGlResources(): void {
     this.textures = [];
+    this.timeline.reset();
     this.uploadedWidth = 0;
     this.uploadedHeight = 0;
     this.stageTarget = null;
-    this.secondFieldTarget = null;
-    this.pendingSecondField = null;
+    this.pendingFields = [];
     this.stageFilter = null;
     this.stageFilterCache.clear();
     this.stageFilterInitFailures.clear();
@@ -488,6 +484,8 @@ export class VideoRenderer {
   }
 
   private clearTextureRing(): void {
+    // Without earlier pictures there is no pace to keep.
+    this.timeline.reset();
     if (this.gl && !this.contextLost) {
       for (const texture of this.textures) {
         this.gl.deleteTexture(texture);
@@ -504,18 +502,18 @@ export class VideoRenderer {
       this.rvfcHandle = 0;
     }
     this.stopPresentClock();
-    this.pendingSecondField = null;
+    this.pendingFields = [];
   }
 
-  private clearPendingSecondField(): void {
-    this.pendingSecondField = null;
+  private clearPendingFields(): void {
+    this.pendingFields = [];
   }
 
   /**
    * Presentation clock: one requestAnimationFrame per display refresh while
-   * playing. In the bwdif stage each tick presents the queued second field once
-   * its target display time falls within the upcoming vsync interval, so field
-   * flips always land on the vsync grid instead of a timer's completion point.
+   * playing. In the bwdif stage each tick draws the field whose time falls
+   * nearest this vsync, so field flips always land on the vsync grid instead of
+   * a timer's completion point.
    *
    * The clock runs in the window that currently holds the canvas. Document
    * Picture-in-Picture moves the player into another window with its own time origin,
@@ -550,17 +548,11 @@ export class VideoRenderer {
 
     this.updateRefreshEstimate(now);
 
-    const pending = this.pendingSecondField;
-    if (pending) {
-      // Draws issued in this callback reach the screen roughly one refresh
-      // from `now`. Present on the vsync closest to the field's target time:
-      // if the target is more than half a refresh past this vsync, wait one
-      // more tick.
-      const displayTime = now + this.refreshIntervalMs;
-      if (pending.presentAt <= displayTime + this.refreshIntervalMs / 2) {
-        this.pendingSecondField = null;
-        this.presentSecondField(pending);
-      }
+    // More than one field can be due on a slow display or after a stall: show the newest.
+    const dueCount = this.pendingFields.filter(({ presentAt }) => presentAt <= now + this.refreshIntervalMs / 2).length;
+    if (dueCount > 0) {
+      const due = this.pendingFields.splice(0, dueCount)[dueCount - 1];
+      this.drawField(due.field, this.frameSerial - due.frame);
     }
 
     // Keep ticking through playback even with no field queued: updateRefreshEstimate
@@ -568,7 +560,7 @@ export class VideoRenderer {
     // refresh interval, and that estimate is what aligns field flips to vsync. Only
     // present short bursts per frame would never accumulate enough clean samples.
     // Stop when idle so a paused/stalled video does not keep a rAF loop alive.
-    if (this.pendingSecondField || !this.video.paused) this.startPresentClock();
+    if (this.pendingFields.length > 0 || !this.video.paused) this.startPresentClock();
     else this.lastPresentClockTs = -1;
   };
 
@@ -595,7 +587,7 @@ export class VideoRenderer {
     const width = this.frameWidth;
     const height = this.frameHeight;
     if (!gl || this.contextLost || !isRenderResolutionEligible(width, height)) return;
-    this.clearPendingSecondField();
+    this.clearPendingFields();
     // Toggling a setting while paused must not push the same decoded frame
     // into bwdif's ring again or recursively denoise it as fresh evidence.
     this.denoiser?.reset();
@@ -604,7 +596,7 @@ export class VideoRenderer {
       !this.uploadFrame(gl, width, height)
     )
       return;
-    this.drawCurrentOutput(0);
+    this.drawField(0);
   }
 
   private scheduleFrame(): void {
@@ -642,41 +634,32 @@ export class VideoRenderer {
     }
     const frameDurationMs = this.frameDurationMs(metadata);
 
+    const isFirstPicture = this.textures.length === 0;
     if (!this.uploadFrame(gl, width, height)) return;
 
-    if (this.stageName === "bwdif") {
-      // A new frame supersedes any not-yet-presented second field. Always TFF:
-      // top field first, bottom field half a frame later.
-      this.clearPendingSecondField();
-      this.drawCurrentOutput(0);
-      if (!this.video.paused && frameDurationMs > 10) {
-        this.queueSecondField(1, this.secondFieldPresentAt(now, frameDurationMs));
-      }
-    } else {
-      this.drawCurrentOutput(0);
+    if (this.stageName !== "bwdif") {
+      this.drawField(0);
+      return;
     }
+
+    const { paused, playbackRate } = this.video;
+    const fieldDurationMs = frameDurationMs / 2 / (playbackRate || 1);
+    // One field of delay leaves room for frames that arrive late.
+    const presentAt = this.timeline.advance(now, metadata.mediaTime * 1000, playbackRate) + fieldDurationMs;
+    if (isFirstPicture || paused) {
+      this.clearPendingFields();
+      this.drawField(0);
+    } else {
+      this.pendingFields.push({ frame: this.frameSerial, field: 0, presentAt });
+    }
+    if (!paused && frameDurationMs > 10) {
+      this.pendingFields.push({ frame: this.frameSerial, field: 1, presentAt: presentAt + fieldDurationMs });
+    }
+    if (this.pendingFields.length > 0) this.startPresentClock();
   }
 
   private lastMediaTime = -1;
   private frameDurationEstimateMs = 40;
-
-  /**
-   * Target display time for the second field: half a frame after the first.
-   *
-   * Derived purely from the rVFC callback timestamp: the first field drawn in
-   * this rendering update reaches the screen roughly one refresh from `now`,
-   * so the second field is due `frameDuration / 2` after that. `now` shares
-   * the rAF/performance.now() timeline the presentation clock ticks on, and
-   * `refreshIntervalMs` is the median-estimated interval of that clock, so
-   * this holds on any display refresh rate. `metadata.expectedDisplayTime`
-   * would be the spec'd source for the same instant, but Safari reports it on
-   * an unrelated clock domain (off by days), which made the presentation
-   * clock's vsync test always pass and collapsed 50i to an effective 25p —
-   * so it is deliberately not used.
-   */
-  private secondFieldPresentAt(now: DOMHighResTimeStamp, frameDurationMs: number): number {
-    return now + this.refreshIntervalMs + frameDurationMs / 2;
-  }
 
   /** Estimate the source frame duration from consecutive rVFC mediaTime values. */
   private frameDurationMs(metadata: VideoFrameCallbackMetadata): number {
@@ -709,11 +692,12 @@ export class VideoRenderer {
 
     if (this.uploadedWidth && (this.uploadedWidth !== width || this.uploadedHeight !== height)) {
       this.clearTextureRing();
-      this.clearPendingSecondField();
+      this.clearPendingFields();
       this.denoiser?.reset();
     }
 
-    const ringSize = (this.stageFilter?.historyFrames ?? 0) + 1;
+    // One more than the filter reads, because the previous frame's fields can still be pending.
+    const ringSize = this.stageFilter ? this.stageFilter.historyFrames + 2 : 1;
     const isNew = this.textures.length < ringSize;
     const target = isNew ? this.createFrameTexture(gl, width, height) : this.textures[this.textures.length - 1];
     if (!target) return false;
@@ -731,89 +715,20 @@ export class VideoRenderer {
     }
     if (!isNew) this.textures.pop();
     this.textures.unshift(target);
+    this.frameSerial++;
+    // Fields of older frames have lost their history to this upload.
+    this.pendingFields = this.pendingFields.filter(({ frame }) => frame >= this.frameSerial - 1);
     return true;
   }
 
-  /**
-   * Render the second field through the full filter chain into its dedicated
-   * target now, and let the presentation clock present it at the vsync closest
-   * to `presentAt`. Deinterlacing and denoising run at source size; final
-   * upscaling and sharpening run when the field is presented.
-   */
-  private queueSecondField(field: 0 | 1, presentAt: number): void {
-    const gl = this.gl;
-    const stageFilter = this.stageFilter;
-    if (!gl || !stageFilter || this.contextLost || this.textures.length === 0) return;
-
-    const width = this.uploadedWidth;
-    const height = this.uploadedHeight;
-    if (!width || !height) return;
-
-    const dest = this.ensureSecondFieldTarget(gl, width, height);
-    if (!dest) return;
-
-    const enhancementReady = this.pictureEnhancementEnabled && this.ensureEnhancementResources();
-    const spatialOnly = this.textures.length <= stageFilter.historyFrames;
-    // Second-field input is always bwdif's framebuffer, already native orientation.
-    const params: RenderParams = { width, height, keepField: field, isSecondField: true, spatialOnly, flipY: false };
-
-    gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fbo);
-    gl.viewport(0, 0, width, height);
-    stageFilter.render(gl, this.textures, params);
-
-    let enhanced = enhancementReady;
-    let texture = dest.texture;
-    if (enhancementReady && this.denoiser) {
-      try {
-        texture = this.denoiser.render(gl, texture, width, height, false);
-      } catch (err) {
-        Log.w(TAG, "Second field enhancement failed; presenting unenhanced field:", err);
-        this.enhancementInitFailed = true;
-        this.denoiser.reset();
-        enhanced = false;
-      }
-    }
-
-    // The denoiser's ping-pong output remains alive until the next frame,
-    // which clears this pending field before either history target is reused.
-    this.pendingSecondField = { presentAt, enhanced, texture, width, height };
-    this.startPresentClock();
-  }
-
-  /** Blit the pre-rendered second field to the canvas. Called by the presentation clock. */
-  private presentSecondField(dest: PendingField): void {
-    const gl = this.gl;
-    if (!gl || this.contextLost) return;
-
-    const canvasWidth = this.canvas.width;
-    const canvasHeight = this.canvas.height;
-    if (!canvasWidth || !canvasHeight) return;
-
-    const presenter = dest.enhanced && this.upscalePresenter ? this.upscalePresenter : this.passthroughPresenter;
-    if (!presenter) return;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, canvasWidth, canvasHeight);
-    try {
-      // `dest` is framebuffer-backed (bwdif plus any enhancement), already in
-      // native orientation, and never needs a Y-flip.
-      presenter.present(gl, dest.texture, dest.width, dest.height, canvasWidth, canvasHeight, false);
-    } catch (err) {
-      // Never let a failed present escape into the rAF present clock. Fall back
-      // to a plain passthrough blit so the field still reaches the canvas.
-      Log.w(TAG, "Second field enhancement present failed; falling back to passthrough:", err);
-      this.enhancementInitFailed = true;
-      if (presenter !== this.passthroughPresenter) {
-        this.passthroughPresenter?.present(gl, dest.texture, dest.width, dest.height, canvasWidth, canvasHeight, false);
-      }
-    }
-  }
-
-  /** Render `field` of the newest frame through the full chain and present it immediately. */
-  private drawCurrentOutput(field: 0 | 1): void {
+  /** Render `field` of the frame uploaded `age` frames ago through the full chain and present it. */
+  private drawField(field: 0 | 1, age = 0): void {
     const gl = this.gl;
     const stageFilter = this.stageFilter;
     const passthroughPresenter = this.passthroughPresenter;
-    if (!gl || !passthroughPresenter || this.contextLost || this.textures.length === 0) return;
+    if (!gl || !passthroughPresenter || this.contextLost) return;
+    const textures = this.textures.slice(age, age + (stageFilter?.historyFrames ?? 0) + 1);
+    if (textures.length === 0) return;
 
     const width = this.uploadedWidth;
     const height = this.uploadedHeight;
@@ -827,7 +742,7 @@ export class VideoRenderer {
       : { width: displayWidth, height: displayHeight };
     this.resizeCanvas(desiredSize.width, desiredSize.height);
 
-    const spatialOnly = this.textures.length <= (stageFilter?.historyFrames ?? 0);
+    const spatialOnly = textures.length <= (stageFilter?.historyFrames ?? 0);
     // A framebuffer-rendered stage output is already in native orientation; the raw
     // video upload sampled directly (no stage filter) needs a Y-flip.
     const sourceFlipY = !stageFilter;
@@ -835,7 +750,7 @@ export class VideoRenderer {
       width,
       height,
       keepField: field,
-      isSecondField: false,
+      isSecondField: field === 1,
       spatialOnly,
       flipY: sourceFlipY,
     };
@@ -848,10 +763,10 @@ export class VideoRenderer {
       if (!target) return;
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
       gl.viewport(0, 0, width, height);
-      stageFilter.render(gl, this.textures, params);
+      stageFilter.render(gl, textures, params);
       sourceTexture = target.texture;
     } else {
-      sourceTexture = this.textures[0];
+      sourceTexture = textures[0];
     }
 
     if (enhancementReady && this.upscalePresenter && this.denoiser) {
@@ -1006,15 +921,6 @@ export class VideoRenderer {
     this.deleteRenderTarget(this.stageTarget);
     this.stageTarget = this.createRenderTarget(gl, width, height);
     return this.stageTarget;
-  }
-
-  private ensureSecondFieldTarget(gl: WebGL2RenderingContext, width: number, height: number): RenderTarget | null {
-    if (this.secondFieldTarget?.width === width && this.secondFieldTarget.height === height) {
-      return this.secondFieldTarget;
-    }
-    this.deleteRenderTarget(this.secondFieldTarget);
-    this.secondFieldTarget = this.createRenderTarget(gl, width, height);
-    return this.secondFieldTarget;
   }
 
   private createRenderTarget(gl: WebGL2RenderingContext, width: number, height: number): RenderTarget | null {
