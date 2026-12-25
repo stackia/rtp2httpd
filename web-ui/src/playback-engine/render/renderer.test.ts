@@ -208,6 +208,24 @@ describe("first decoded video frame", () => {
     expect(upload).not.toHaveBeenCalled();
     expect(present).not.toHaveBeenCalled();
   });
+
+  it("requests a frame callback before it uploads a video that was shown raw", () => {
+    const video = new TestVideo();
+    video.readyState = 4;
+    video.paused = false;
+    pipeline = createPipeline(video);
+    pipeline.setPictureEnhancementEnabled(false);
+    pipeline.setAutoDeinterlaceEnabled(false);
+    video.deliverFrame();
+    expect(video.awaitsFrame).toBe(false);
+
+    const awaitedAtUpload: boolean[] = [];
+    upload.mockImplementation(() => awaitedAtUpload.push(video.awaitsFrame));
+    pipeline.setPictureEnhancementEnabled(true);
+    upload.mockReset();
+
+    expect(awaitedAtUpload).toEqual([true]);
+  });
 });
 
 describe("field presentation", () => {

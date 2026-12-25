@@ -289,8 +289,10 @@ export class VideoRenderer {
     }
 
     this.running = true;
-    this.primeCanvas();
+    // Request the frame callback first: when WebKit uploads a playing video that has none
+    // pending, every later upload returns that same frame.
     this.scheduleFrame();
+    this.primeCanvas();
     Log.i(TAG, `Frame loop started (stage '${stageName}')`);
     return true;
   }
