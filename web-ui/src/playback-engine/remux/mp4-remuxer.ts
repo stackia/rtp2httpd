@@ -181,6 +181,10 @@ class MP4Remuxer {
   private _mp2Queue: Array<Mp2Payload | "discontinuity">;
   /** Source minus output presentation time (ms) of current video; undefined until video sets it. */
   private _videoTimelineShift: number | undefined;
+  /** Source timestamp (ms) up to which MP2 audio has been output. */
+  private _mp2SourceEndMs = Number.NEGATIVE_INFINITY;
+  /** At the start of a spliced input, audio up to this source timestamp has been output before. */
+  private _mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
   private _tsSegmentContinuityNormalization: boolean;
   private _mediaSegmentBatchDurationMs: number;
   private _mediaSegmentBatchMaxBytes: number;
@@ -323,6 +327,7 @@ class MP4Remuxer {
     if (enabled) {
       // The next input is spliced to the current end of video; its mapping is not known yet.
       this._videoTimelineShift = undefined;
+      this._mp2RepeatedUntilMs = this._mp2SourceEndMs;
     }
   }
 
@@ -526,10 +531,19 @@ class MP4Remuxer {
         continue;
       }
       const { samples, sampleRate, channels, samplesBeforeInput } = decoded;
-      const startMs =
-        entry.ptsMs === undefined
-          ? undefined
-          : entry.ptsMs - timelineShift - (Math.min(samplesBeforeInput, samples) / sampleRate) * 1000;
+      let startMs: number | undefined;
+      if (entry.ptsMs !== undefined) {
+        const sourceStartMs = entry.ptsMs - (Math.min(samplesBeforeInput, samples) / sampleRate) * 1000;
+        const sourceEndMs = sourceStartMs + (samples / sampleRate) * 1000;
+        if (sourceEndMs <= this._mp2RepeatedUntilMs) {
+          continue;
+        }
+        this._mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
+        this._mp2SourceEndMs = sourceEndMs;
+        startMs = sourceStartMs - timelineShift;
+      } else if (this._mp2RepeatedUntilMs > Number.NEGATIVE_INFINITY) {
+        continue;
+      }
       this._ensureTranscodedAudio({ sampleRate, channels }).append(samples, startMs);
     }
   }
@@ -576,7 +590,10 @@ class MP4Remuxer {
     const minimumEndMs = videoEndMs - this._maxAudioLagMs;
     const track = this._transcodedAudio;
     if (track) {
+      const previousEndMs = track.endMs;
       track.padTo(minimumEndMs);
+      // Audio for this silence would also repeat what has been output.
+      this._mp2SourceEndMs += track.endMs - previousEndMs;
     } else if (this._flacInitFormat && minimumEndMs > this._getTranscodedAudioStart()) {
       this._ensureTranscodedAudio(this._flacInitFormat).padTo(minimumEndMs);
     }

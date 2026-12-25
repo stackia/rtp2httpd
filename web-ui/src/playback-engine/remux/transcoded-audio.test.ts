@@ -188,11 +188,18 @@ class Harness {
   }
 
   /** Interleave video and audio of one source interval in 240 ms steps, as a multiplexer does. */
-  pushBoth(fromMs: number, toMs: number) {
+  pushBoth(fromMs: number, toMs: number, sourceOffsetMs = 0) {
     for (let start = fromMs; start < toMs; start += 240) {
       this.pushVideo(start, start + 240);
-      this.pushAudio(start + 80, start + 320, { frames: 1 });
+      this.pushAudio(start + 80, start + 320, { frames: 1, sourceOffsetMs });
     }
+  }
+
+  /** End the current TS input; the next one is spliced to it. */
+  nextInput() {
+    this.remuxer.flushStashedSamples();
+    this.remuxer.resetTranscodedAudioInput();
+    this.remuxer.setTsSegmentContinuityNormalization(true);
   }
 
   audioAt(outputMs: number): number {
@@ -352,15 +359,50 @@ describe("transcoded audio timeline", () => {
     expect(stream.syncError(EPOCH + 2000)).toBeCloseTo(0, 1);
   });
 
-  it("splices overlapping catchup segments", () => {
+  // The longest overlap has more payloads than are kept waiting for video.
+  it.each([960, 3840, 8160, 15120, 129840])("splices catchup segments that overlap by %i ms", (overlap) => {
     const stream = new Harness();
-    stream.pushBoth(EPOCH, EPOCH + 4800);
-    stream.remuxer.flushStashedSamples();
-    stream.remuxer.resetTranscodedAudioInput();
-    stream.remuxer.setTsSegmentContinuityNormalization(true);
-    stream.pushBoth(EPOCH + 3840, EPOCH + 9600);
+    const end = EPOCH + overlap + 960;
+    stream.pushBoth(EPOCH, end);
+    stream.nextInput();
+    stream.pushBoth(end - overlap, end + 4800);
     expect(stream.silentMs()).toBe(0);
-    for (const at of [3600, 4400, 5200, 9200]) expect(Math.abs(stream.syncError(EPOCH + at))).toBeLessThanOrEqual(10);
+    expect(Math.abs((stream.audioStart + stream.audio.length) / 48 - (overlap + 960 + 4800))).toBeLessThan(100);
+    for (const at of [-400, 400, 4400]) expect(Math.abs(stream.syncError(end + at))).toBeLessThanOrEqual(10);
+  });
+
+  it("does not repeat overlapping audio that was missing before", () => {
+    const stream = new Harness();
+    stream.pushBoth(EPOCH, EPOCH + 2400);
+    stream.pushVideo(EPOCH + 2400, EPOCH + 24000);
+    stream.nextInput();
+    stream.pushBoth(EPOCH + 4800, EPOCH + 28800);
+    for (const at of [22000, 24400, 28400]) {
+      expect(Math.abs(stream.syncError(EPOCH + at))).toBeLessThanOrEqual(10);
+    }
+  });
+
+  it.each([7_200_000, -900_000])("does not repeat overlapping audio on a clock %i ms off", (sourceOffsetMs) => {
+    const stream = new Harness();
+    stream.pushBoth(EPOCH, EPOCH + 9600, sourceOffsetMs);
+    stream.nextInput();
+    stream.pushPayload(EPOCH + 1440, BLOCK, undefined);
+    stream.pushBoth(EPOCH + 1440, EPOCH + 14400, sourceOffsetMs);
+    expect(stream.silentMs()).toBe(0);
+    expect(Math.abs(stream.audio.length / 48 - 14400)).toBeLessThan(100);
+  });
+
+  it("keeps playing when the audio clock jumps back later in a spliced input", () => {
+    const stream = new Harness();
+    stream.pushBoth(EPOCH, EPOCH + 9600);
+    stream.nextInput();
+    stream.pushBoth(EPOCH + 8640, EPOCH + 12000);
+    const before = stream.audio.length;
+    stream.remuxer.insertAudioDiscontinuity();
+    stream.pushVideo(EPOCH + 12000, EPOCH + 14400);
+    stream.pushAudio(EPOCH + 12080, EPOCH + 14400, { sourceOffsetMs: -900_000 });
+    expect((stream.audio.length - before) / 48).toBeGreaterThan(2000);
+    expect(stream.silentMs()).toBe(0);
   });
 
   it.each([undefined, HLS_LAG_MS])("plays audio on an unrelated clock back to back (lag %s)", (maxAudioLagMs) => {
