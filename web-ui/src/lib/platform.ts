@@ -51,3 +51,13 @@ export function getDesktopOS(): DesktopOS | null {
 export function isVolumeControlSupported(): boolean {
   return !isIOS();
 }
+
+/**
+ * Whether fullscreen should use the video element's native player (`webkitEnterFullscreen`).
+ *
+ * iPhone has no standard Fullscreen API for page elements; iPad does, so it is not included.
+ * The UA check is deliberate: it was kept after testing the alternatives.
+ */
+export function usesNativeVideoFullscreen(): boolean {
+  return /iPhone|iPod/.test(navigator.userAgent);
+}

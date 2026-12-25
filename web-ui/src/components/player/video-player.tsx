@@ -26,7 +26,7 @@ import {
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
 import { buildCatchupSegments } from "../../lib/m3u-parser";
-import { getDesktopOS, isVolumeControlSupported } from "../../lib/platform";
+import { getDesktopOS, isVolumeControlSupported, usesNativeVideoFullscreen } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
 import {
@@ -1638,13 +1638,10 @@ function VideoPlayerComponent({
   });
 
   const handleFullscreen = useEffectEvent(async () => {
-    const isIOS = /iPhone|iPod/.test(navigator.userAgent);
     await exitPictureInPicture();
 
     const video = getActiveVideo();
-    if (isIOS && video) {
-      // iPhone doesn't support the standard Fullscreen API, but has webkitEnterFullscreen for videos
-      // iPad doesn't have such limitations and works with the standard API, so we only apply this workaround for iPhone/iPod
+    if (usesNativeVideoFullscreen() && video) {
       const iosVideo = video as HTMLVideoElement & {
         webkitSupportsFullscreen?: boolean;
         webkitEnterFullscreen?: () => void;
@@ -1814,7 +1811,11 @@ function VideoPlayerComponent({
       ref={playerSurfaceRef}
       className={clsx(
         "player-performance-video-background dark @container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)]",
-        isDocumentPiP ? "h-screen min-h-screen aspect-auto" : "md:aspect-auto md:h-full",
+        isDocumentPiP
+          ? "h-screen min-h-screen aspect-auto"
+          : isFullscreen
+            ? "aspect-auto h-full"
+            : "split:aspect-auto split:h-full",
         !showControls && "cursor-none",
       )}
       onPointerEnter={handlePointerHover}
@@ -2061,7 +2062,7 @@ function VideoPlayerComponent({
           onPointerDownCapture={showControlsImmediately}
           className={clsx(
             "player-performance-controls-position player-performance-motion absolute bottom-0 left-[calc(0px_-_env(safe-area-inset-left))] right-[calc(0px_-_env(safe-area-inset-right))] z-10 transition-opacity duration-300",
-            showSidebar && "md:right-0",
+            showSidebar && "split:right-0",
             // Invisible pulse animations still wake the compositor. Restore the
             // live indicator animation when pointer or keyboard controls appear.
             showControls
@@ -2111,13 +2112,14 @@ function VideoPlayerComponent({
   return (
     <div
       className={clsx(
-        "player-performance-video-background relative w-full bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] md:h-full",
-        showSidebar && "md:pr-0",
+        "player-performance-video-background relative w-full bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] split:h-full",
+        isFullscreen && "h-full",
+        showSidebar && "split:pr-0",
       )}
     >
       <div ref={playerDockRef} className="contents">
         {isDocumentPiP && (
-          <div className="@container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_center,#102044_0%,#050b18_62%,#01030a_100%)] px-4 text-center font-medium text-blue-50/65 text-sm md:aspect-auto md:h-full md:text-base">
+          <div className="@container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_center,#102044_0%,#050b18_62%,#01030a_100%)] px-4 text-center font-medium text-blue-50/65 text-sm md:text-base split:aspect-auto split:h-full">
             {t("playingInPictureInPicture")}
           </div>
         )}

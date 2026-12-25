@@ -4,6 +4,11 @@
 /* The player's simple (flat) style, toggled on <html>: lets components flatten their own effects
    with `player-simple:` utilities instead of a bespoke native rule per element. */
 @custom-variant player-simple (&:where(.player-theme-simple, .player-theme-simple *));
+/* The player's side-by-side layout: the sidebar sits next to the video instead of below it. Stacked,
+   a 16:9 video at full width leaves too little height for the list once the window is wider than
+   about 5:4. The minimum width is a compact sidebar (240px) plus a usable video (320px).
+   Keep in sync with SPLIT_LAYOUT_QUERY in lib/player-layout.ts. */
+@custom-variant split (@media (min-width: 560px) and (min-aspect-ratio: 5 / 4));
 
 @theme {
   --font-sans:

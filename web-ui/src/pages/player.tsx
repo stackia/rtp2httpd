@@ -28,6 +28,7 @@ import { buildCatchupSegments, clampCatchupStartTime, parseM3U } from "../lib/m3
 import { getChannelLiveMediaUrl, getProgramMediaUrl } from "../lib/media-direct-link";
 import { isLGWebOS } from "../lib/platform";
 import { findDeepLinkChannel, syncChannelDeepLink } from "../lib/player-deep-link";
+import { hasMirroredRightInset, isSplitLayout } from "../lib/player-layout";
 import {
   getAutoDeinterlace,
   getLastChannelId,
@@ -78,16 +79,6 @@ function unlockScreenOrientation(): void {
   }
 }
 
-function shouldInsetSidebarRight(): boolean {
-  const { angle, type } = screen.orientation;
-  if (!type.startsWith("landscape")) return true;
-
-  // At 90°, the sidebar's right edge is on the device-bottom side and may
-  // overlap the smaller system area. Preserve the inset at 270° and for other
-  // angles, including naturally landscape devices.
-  return angle !== 90;
-}
-
 function PlayerPage() {
   const playbackBackendKind = getPlaybackBackendKind();
   const supportsMSEVideoProcessing = playbackBackendKind === "mse";
@@ -116,8 +107,7 @@ function PlayerPage() {
   const [selectedSidebarView, setSelectedSidebarView] = useState<"channels" | "epg">("channels");
   const [renderedSidebarView, setRenderedSidebarView] = useState<"channels" | "epg">("channels");
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth < 768);
-  const [insetSidebarRight, setInsetSidebarRight] = useState(shouldInsetSidebarRight);
+  const [mirroredRightInset, setMirroredRightInset] = useState(hasMirroredRightInset);
   const [seamlessSwitch, setSeamlessSwitch] = useState(() => (supportsSeamlessSwitch ? getSeamlessSwitch() : false));
   const [autoDeinterlace, setAutoDeinterlace] = useState(() =>
     supportsMSEVideoProcessing ? getAutoDeinterlace() : false,
@@ -176,14 +166,9 @@ function PlayerPage() {
     };
   }, []);
 
-  // Track responsive layout and which physical edge is on the sidebar's right.
+  // Track which physical edge is on the sidebar's right.
   useEffect(() => {
-    const handleViewportChange = () => {
-      startTransition(() => {
-        setIsMobile(window.innerWidth < 768);
-        setInsetSidebarRight(shouldInsetSidebarRight());
-      });
-    };
+    const handleViewportChange = () => setMirroredRightInset(hasMirroredRightInset());
 
     window.addEventListener("resize", handleViewportChange);
     screen.orientation.addEventListener("change", handleViewportChange);
@@ -526,7 +511,7 @@ function PlayerPage() {
         return true;
       }
 
-      if (!isMobile) {
+      if (isSplitLayout()) {
         isSimulatedFullscreenRef.current = true;
         setIsFullscreen(true);
         setShowSidebar(false);
@@ -535,7 +520,7 @@ function PlayerPage() {
 
       return false;
     }
-  }, [isMobile]);
+  }, []);
 
   const handleSeamlessSwitchChange = useCallback(
     (enabled: boolean) => {
@@ -618,9 +603,9 @@ function PlayerPage() {
         <title>{t("title")}</title>
 
         {/* Main Content */}
-        <div className="flex flex-col md:flex-row flex-1 overflow-hidden">
-          {/* Video Player - Mobile: fixed aspect ratio at top, Desktop: fills left side */}
-          <div className="w-full sticky md:static md:flex-1 shrink-0">
+        <div className="flex flex-col split:flex-row flex-1 overflow-hidden">
+          {/* Video Player - Stacked: fixed aspect ratio at top, Split: fills left side, Fullscreen: fills the page */}
+          <div className={clsx("w-full sticky split:static split:flex-1 shrink-0", isFullscreen && "flex-1")}>
             <VideoPlayer
               channel={currentChannel}
               segments={playbackSegments}
@@ -651,12 +636,16 @@ function PlayerPage() {
             />
           </div>
 
-          {/* Sidebar - Mobile: always visible (below video, hidden in fullscreen), Desktop: toggle-able side panel (visible in fullscreen) */}
+          {/* Sidebar - Stacked: always visible (below video, hidden in fullscreen), Split: toggle-able side panel (visible in fullscreen).
+              Its right inset adds to the split width, so the content keeps its size. */}
           <div
             className={clsx(
-              "player-performance-panel-background flex w-full flex-1 flex-col overflow-hidden border-blue-950/10 border-t bg-white/68 pl-[env(safe-area-inset-left)] shadow-[-14px_0_40px_rgba(30,64,175,0.06)] dark:border-blue-100/10 dark:bg-[linear-gradient(160deg,rgba(5,13,32,0.96),rgba(17,16,49,0.92))] dark:shadow-[-18px_0_48px_rgba(1,7,24,0.28)] md:w-80 md:flex-initial md:border-t-0 md:border-l md:pt-[env(safe-area-inset-top)] md:pl-0",
-              insetSidebarRight && "pr-[env(safe-area-inset-right)]",
-              (showSidebar || isMobile) && !(isFullscreen && isMobile) ? "" : "hidden",
+              "player-performance-panel-background w-full flex-1 flex-col overflow-hidden border-blue-950/10 border-t bg-white/68 pr-(--sidebar-inset-right) pl-[env(safe-area-inset-left)] shadow-[-14px_0_40px_rgba(30,64,175,0.06)] dark:border-blue-100/10 dark:bg-[linear-gradient(160deg,rgba(5,13,32,0.96),rgba(17,16,49,0.92))] dark:shadow-[-18px_0_48px_rgba(1,7,24,0.28)] split:w-[calc(15rem_+_var(--sidebar-inset-right))] split:flex-initial split:border-t-0 split:border-l split:pt-[env(safe-area-inset-top)] split:pl-0 md:split:w-[calc(20rem_+_var(--sidebar-inset-right))]",
+              mirroredRightInset
+                ? "[--sidebar-inset-right:max(0px,env(safe-area-inset-right)_-_env(safe-area-inset-left))]"
+                : "[--sidebar-inset-right:env(safe-area-inset-right)]",
+              isFullscreen ? "hidden" : "flex",
+              showSidebar ? "split:flex" : "split:hidden",
             )}
           >
             {/* Sidebar Tabs */}
