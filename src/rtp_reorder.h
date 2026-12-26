@@ -40,6 +40,7 @@ typedef struct rtp_reorder_s {
   int (*deliver)(void *arg, buffer_ref_t *buf);
   void *deliver_arg;
   const char *name; /* Log label: "client" or "multicast source" */
+  int quiet;        /* Do not log: another window handles the same packets */
   /* Current run of lost sequences, logged as one line once the run ends */
   uint16_t lost_first;
   uint16_t lost_last;

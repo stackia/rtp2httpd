@@ -540,11 +540,8 @@ int mcast_session_join(mcast_session_t *session, stream_context_t *ctx) {
       break;
   }
 
-  /* Ordinary subscribers use the source's reorder window. Allocate a private
-   * window only for packet delivery, including late joins after in-band FEC. */
-  int private_output =
-      (source ? !source->shared_output : service->fec_port > 0) || ctx->snapshot.initialized || ctx->fcc.initialized;
-  if (private_output && !ctx->reorder.initialized && rtp_reorder_init(&ctx->reorder, service->fec_port > 0) < 0) {
+  /* Every subscriber starts with packet delivery through a private window. */
+  if (!ctx->reorder.initialized && rtp_reorder_init(&ctx->reorder, service->fec_port > 0) < 0) {
     logger(LOG_ERROR, "Multicast: Failed to initialize private RTP reorder buffer");
     return -1;
   }
@@ -614,6 +611,9 @@ int mcast_session_join(mcast_session_t *session, stream_context_t *ctx) {
    * already delivered during its private FCC/snapshot processing. */
   mcast_source_flush(source);
 
+  /* The source's window sees the same packets and reports their losses. */
+  ctx->reorder.quiet = source->shared_output && !ctx->fcc.initialized;
+
   session->source = source;
   session->ctx = ctx;
   session->sock = source->sock;
@@ -621,13 +621,11 @@ int mcast_session_join(mcast_session_t *session, stream_context_t *ctx) {
   session->next = source->subscribers;
   source->subscribers = session;
   source->refs++;
-  session->batched = source->shared_output && !ctx->snapshot.initialized && !ctx->fcc.initialized;
-  if (session->batched) {
-    source->batch_clients++;
-  } else {
-    session->packet_next = source->packet_subscribers;
-    source->packet_subscribers = session;
-  }
+  /* Filling a shared batch would delay startup, and sending it early would cost
+   * the other viewers. mcast_source_promote_ready() moves the session later. */
+  session->batched = 0;
+  session->packet_next = source->packet_subscribers;
+  source->packet_subscribers = session;
   fdmap_set(source->sock, ctx->conn);
   if (source->fec_sock >= 0)
     fdmap_set(source->fec_sock, ctx->conn);
@@ -707,6 +705,7 @@ static void mcast_source_enable_private_fec(mcast_source_t *source) {
   mcast_source_flush(source);
   source->shared_output = 0;
   for (mcast_session_t *session = source->subscribers; session; session = session->next) {
+    session->ctx->reorder.quiet = 0;
     if (!session->batched)
       continue;
     rtp_reorder_t *r = &session->ctx->reorder;
@@ -734,15 +733,15 @@ static void mcast_source_enable_private_fec(mcast_source_t *source) {
   rtp_reorder_cleanup(&source->reorder);
 }
 
-/* FCC unicast/pending data must finish first. Switch only at an identical
+/* Startup and FCC unicast/pending data must finish first. Switch only at an identical
  * delivered sequence boundary, so there is no replay or skipped handoff data. */
-static void mcast_source_promote_ready(mcast_source_t *source) {
+static void mcast_source_promote_ready(mcast_source_t *source, int64_t now) {
   mcast_session_t **entry = &source->packet_subscribers;
   while (*entry) {
     mcast_session_t *session = *entry;
     stream_context_t *ctx = session->ctx;
     if (!session->failed && ctx->conn->state != CONN_CLOSING && !ctx->snapshot.initialized &&
-        !fec_is_enabled(&ctx->fec) &&
+        !stream_is_starting(ctx, now) && !fec_is_enabled(&ctx->fec) &&
         (!ctx->fcc.initialized || (ctx->fcc.state == FCC_STATE_MCAST_ACTIVE && !ctx->fcc.pending_list_head)) &&
         (source->packet_type == 0 || (source->reorder.phase == 2 && ctx->reorder.phase == 2 &&
                                       ctx->reorder.count == 0 && ctx->reorder.base_seq == source->reorder.base_seq))) {
@@ -812,7 +811,7 @@ static void mcast_source_process_packet(mcast_source_t *source, buffer_ref_t *pa
       else
         mcast_source_append(source, packet);
       if (source->packet_subscribers)
-        mcast_source_promote_ready(source);
+        mcast_source_promote_ready(source, now);
     }
   }
 }

@@ -8,6 +8,7 @@ export type WorkerCommand =
   | { type: "load-segments"; segments: PlayerSegment[]; gen: number }
   | { type: "pause" }
   | { type: "resume" }
+  | { type: "set-media-batching"; enabled: boolean }
   | { type: "reset" }
   | { type: "destroy" };
 

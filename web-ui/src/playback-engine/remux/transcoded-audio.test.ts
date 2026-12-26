@@ -501,4 +501,16 @@ describe("transcoded audio timeline", () => {
     expect(stream.audio).toHaveLength(BLOCK * 3);
     expect(stream.audio.filter((sample) => !Number.isNaN(sample))).toHaveLength(BLOCK * 2);
   });
+
+  it("delivers audio without waiting for a batch while batching is off", () => {
+    const delivered = (batching: boolean) => {
+      const stream = new Harness();
+      stream.remuxer.setMediaBatching(batching);
+      stream.pushVideo(EPOCH, EPOCH + 40);
+      stream.pushAudio(EPOCH + 80, EPOCH + 200, { frames: 1 });
+      return stream.audio.length;
+    };
+    expect(delivered(false)).toBe(BLOCK * 5);
+    expect(delivered(true)).toBeLessThan(BLOCK * 5);
+  });
 });

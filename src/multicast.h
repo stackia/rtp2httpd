@@ -22,7 +22,7 @@ typedef struct mcast_session_s {
   mcast_source_t *source;
   stream_context_t *ctx;
   struct mcast_session_s *next;
-  struct mcast_session_s *packet_next; /* FCC/FEC/snapshot subscribers only */
+  struct mcast_session_s *packet_next; /* Starting/FCC/FEC/snapshot subscribers only */
 } mcast_session_t;
 
 /**

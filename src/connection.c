@@ -1321,8 +1321,10 @@ int connection_queue_buffer(connection_t *c, buffer_ref_t *buf_ref) {
    * - Reduces sendmsg() syscall overhead (fewer calls)
    * - Better batching with iovec (up to 64 packets per sendmsg)
    * - Lower latency impact (100ms is acceptable for streaming)
+   * A starting stream sends early instead: at low bitrates a full batch takes
+   * long enough to delay the first picture.
    */
-  if (send_queue_should_flush(&c->send_queue)) {
+  if (send_queue_should_flush(&c->send_queue) || stream_startup_flush_due(&c->stream, now_ms)) {
     connection_schedule_write(c);
   }
 

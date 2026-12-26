@@ -159,6 +159,28 @@ def test_shared_payload_survives_delayed_reader_and_source_release(shared_source
         sender.stop()
 
 
+def test_new_viewer_joins_shared_batches_after_startup(shared_source_r2h):
+    """A starting viewer gets small sends first, then moves to batches without a gap."""
+    r2h = shared_source_r2h
+    sender = MulticastSender(pps=300, unique_payloads=True)
+    sender.start()
+    path = f"/rtp/{MCAST_ADDR}:{sender.port}"
+    try:
+        with _stream(r2h, path) as client:
+            start = time.monotonic()
+            # Twenty packets are far below the 64 KiB batch size.
+            previous = _read_contiguous_rtp(client, packets=20)
+            assert time.monotonic() - start < 0.5
+            assert "Subscriber joined shared payload batches" not in r2h.read_log()
+            # Read past the 5 s startup period.
+            while time.monotonic() - start < 6:
+                previous = _read_contiguous_rtp(client, previous)
+            _wait_log(r2h, "Subscriber joined shared payload batches")
+            _read_contiguous_rtp(client, previous, packets=512)
+    finally:
+        sender.stop()
+
+
 def test_low_bitrate_shared_batch_flushes_promptly(shared_source_r2h):
     """A short raw TS batch must not wait many seconds to reach 64 KiB."""
     sender = MulticastSender(pps=4, encapsulate_rtp=False, unique_payloads=True)
