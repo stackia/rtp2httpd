@@ -2,7 +2,6 @@
 #define __FCC_TELECOM_H__
 
 #include "fcc.h"
-#include <netdb.h>
 #include <stdint.h>
 
 /* Telecom FCC Packet Lengths */
@@ -14,24 +13,6 @@
 #define FCC_FMT_TELECOM_RESP 3 /* RTCP Response */
 #define FCC_FMT_TELECOM_SYN 4  /* RTCP Sync Notification */
 #define FCC_FMT_TELECOM_TERM 5 /* RTCP Termination */
-
-/**
- * Build Telecom FCC request packet (FMT 2)
- *
- * @param maddr Multicast address information
- * @param fcc_client_nport FCC client port (network byte order)
- * @return Pointer to static packet buffer
- */
-uint8_t *build_fcc_request_pk_telecom(struct addrinfo *maddr, uint16_t fcc_client_nport);
-
-/**
- * Build Telecom FCC termination packet (FMT 5)
- *
- * @param maddr Multicast address information
- * @param seqn First multicast sequence number
- * @return Pointer to static packet buffer
- */
-uint8_t *build_fcc_term_pk_telecom(struct addrinfo *maddr, uint16_t seqn);
 
 /**
  * Initialize and send Telecom FCC request
@@ -47,7 +28,8 @@ int fcc_telecom_initialize_and_request(stream_context_t *ctx);
  * @param ctx Stream context
  * @param buf Response buffer
  * @param buf_len Length of response buffer in bytes
- * @return 0 on success, -1 for fallback to multicast, 1 for state restart
+ * @return 0 to keep reading, 1 to repeat the request at the redirected server,
+ * -1 to close the stream (multicast fallback failed)
  */
 int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size_t buf_len);
 

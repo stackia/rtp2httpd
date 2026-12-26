@@ -10,69 +10,49 @@
 #include <stdlib.h>
 #include <string.h>
 
-uint8_t *build_fcc_request_pk_telecom(struct addrinfo *maddr, uint16_t fcc_client_nport) {
+/* Request packet (FMT 2). fcc_client_nport is in network byte order. */
+static void build_fcc_request_pk_telecom(uint8_t *pk, struct addrinfo *maddr, uint16_t fcc_client_nport) {
   struct sockaddr_in *maddr_sin = (struct sockaddr_in *)(uintptr_t)maddr->ai_addr;
 
-  static uint8_t pk[FCC_PK_LEN_REQ_TELECOM];
-  memset(&pk, 0, sizeof(pk));
-
-  // RTCP Header (8 bytes)
-  pk[0] = 0x80 | FCC_FMT_TELECOM_REQ;             // Version 2, Padding 0, FMT 2
-  pk[1] = 205;                                    // Type: Generic RTP Feedback (205)
-  uint16_t len_words = htons(sizeof(pk) / 4 - 1); // Length
-  memcpy(pk + 2, &len_words, sizeof(len_words));
-  // pk[4-7]: Sender SSRC = 0 (already zeroed by memset)
-
-  // Media source SSRC (4 bytes) - multicast IP address
-  uint32_t ssrc = maddr_sin->sin_addr.s_addr;
-  memcpy(pk + 8, &ssrc, sizeof(ssrc));
+  fcc_init_rtcp_header(pk, FCC_PK_LEN_REQ_TELECOM, FCC_FMT_TELECOM_REQ, maddr);
 
   // FCI - Feedback Control Information
-  // pk[12-15]: Version 0, Reserved 3 bytes (already zeroed)
+  // pk[12-15]: Version 0, Reserved 3 bytes
   memcpy(pk + 16, &fcc_client_nport,
          sizeof(fcc_client_nport)); // FCC client port
   memcpy(pk + 18, &maddr_sin->sin_port,
          sizeof(maddr_sin->sin_port)); // Mcast group port
   memcpy(pk + 20, &maddr_sin->sin_addr.s_addr,
          sizeof(maddr_sin->sin_addr.s_addr)); // Mcast group IP
-
-  return pk;
 }
 
-uint8_t *build_fcc_term_pk_telecom(struct addrinfo *maddr, uint16_t seqn) {
-  struct sockaddr_in *maddr_sin = (struct sockaddr_in *)(uintptr_t)maddr->ai_addr;
-
-  static uint8_t pk[FCC_PK_LEN_TERM_TELECOM];
-  memset(&pk, 0, sizeof(pk));
-
-  // RTCP Header (8 bytes)
-  pk[0] = 0x80 | FCC_FMT_TELECOM_TERM;            // Version 2, Padding 0, FMT 5
-  pk[1] = 205;                                    // Type: Generic RTP Feedback (205)
-  uint16_t len_words = htons(sizeof(pk) / 4 - 1); // Length
-  memcpy(pk + 2, &len_words, sizeof(len_words));
-  // pk[4-7]: Sender SSRC = 0 (already zeroed by memset)
-
-  // Media source SSRC (4 bytes) - multicast IP address
-  uint32_t ssrc = maddr_sin->sin_addr.s_addr;
-  memcpy(pk + 8, &ssrc, sizeof(ssrc));
+/* Termination packet (FMT 5). seqn is the first multicast sequence, 0 to force a stop. */
+static void build_fcc_term_pk_telecom(uint8_t *pk, struct addrinfo *maddr, uint16_t seqn) {
+  fcc_init_rtcp_header(pk, FCC_PK_LEN_TERM_TELECOM, FCC_FMT_TELECOM_TERM, maddr);
 
   // FCI - Feedback Control Information
   pk[12] = seqn ? 0 : 1; // Stop bit, 0 = normal, 1 = force
-  // pk[13]: Reserved (already zeroed)
+  // pk[13]: Reserved
   uint16_t seq_be = htons(seqn); // First multicast packet sequence
   memcpy(pk + 14, &seq_be, sizeof(seq_be));
+}
 
-  return pk;
+static void format_bitrate(uint32_t bps, char *buf, size_t size) {
+  if (bps >= 1048576)
+    snprintf(buf, size, "%.2f Mbps", bps / 1048576.0);
+  else if (bps >= 1024)
+    snprintf(buf, size, "%.2f Kbps", bps / 1024.0);
+  else
+    snprintf(buf, size, "%u bps", bps);
 }
 
 int fcc_telecom_initialize_and_request(stream_context_t *ctx) {
   fcc_session_t *fcc = &ctx->fcc;
-  int r;
+  uint8_t pk[FCC_PK_LEN_REQ_TELECOM];
 
   /* Telecom FCC: Send standard request (FMT 2) */
-  r = sendto_triple(fcc->fcc_sock, build_fcc_request_pk_telecom(ctx->service->addr, fcc->fcc_client.sin_port),
-                    FCC_PK_LEN_REQ_TELECOM, 0, fcc->fcc_server, sizeof(*fcc->fcc_server));
-  if (r < 0) {
+  build_fcc_request_pk_telecom(pk, ctx->service->addr, fcc->fcc_client.sin_port);
+  if (sendto_triple(fcc->fcc_sock, pk, sizeof(pk), fcc->fcc_server) < 0) {
     logger(LOG_ERROR, "FCC (Telecom): Unable to send request message: %s", strerror(errno));
     return -1;
   }
@@ -139,20 +119,8 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
   /* Log response for debugging */
   char speed_str[32];
   char speed_after_sync_str[32];
-  if (speed >= 1048576) {
-    snprintf(speed_str, sizeof(speed_str), "%.2f Mbps", speed / 1048576.0);
-  } else if (speed >= 1024) {
-    snprintf(speed_str, sizeof(speed_str), "%.2f Kbps", speed / 1024.0);
-  } else {
-    snprintf(speed_str, sizeof(speed_str), "%u bps", speed);
-  }
-  if (speed_after_sync >= 1048576) {
-    snprintf(speed_after_sync_str, sizeof(speed_after_sync_str), "%.2f Mbps", speed_after_sync / 1048576.0);
-  } else if (speed_after_sync >= 1024) {
-    snprintf(speed_after_sync_str, sizeof(speed_after_sync_str), "%.2f Kbps", speed_after_sync / 1024.0);
-  } else {
-    snprintf(speed_after_sync_str, sizeof(speed_after_sync_str), "%u bps", speed_after_sync);
-  }
+  format_bitrate(speed, speed_str, sizeof(speed_str));
+  format_bitrate(speed_after_sync, speed_after_sync_str, sizeof(speed_after_sync_str));
   logger(LOG_DEBUG,
          "FCC Response: FMT=3, result=%u, signal_port=%u, media_port=%u, "
          "valid_time=%u, speed=%s, speed_after_sync=%s",
@@ -219,10 +187,10 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
     if (media_port_changed && fcc->media_port) {
       struct sockaddr_in sintmp = *fcc->fcc_server;
       sintmp.sin_port = fcc->media_port;
-      sendto_triple(fcc->fcc_sock, NULL, 0, 0, &sintmp, sizeof(sintmp));
+      sendto_triple(fcc->fcc_sock, NULL, 0, &sintmp);
     }
     if (signal_port_changed) {
-      sendto_triple(fcc->fcc_sock, NULL, 0, 0, fcc->fcc_server, sizeof(*fcc->fcc_server));
+      sendto_triple(fcc->fcc_sock, NULL, 0, fcc->fcc_server);
     }
 
     /* Record start time for unicast phase (for sync wait timeout) */
@@ -251,22 +219,11 @@ int fcc_telecom_handle_server_response(stream_context_t *ctx, uint8_t *buf, size
 }
 
 int fcc_telecom_send_term_packet(fcc_session_t *fcc, service_t *service, uint16_t seqn, const char *reason) {
-  int r;
-
-  if (fcc->fcc_sock < 0 || !fcc->fcc_server) {
-    logger(LOG_DEBUG, "FCC: Cannot send termination - missing socket/server");
-    return -1;
-  }
-
-  if (!service) {
-    logger(LOG_DEBUG, "FCC (Telecom): Cannot send termination - missing service");
-    return -1;
-  }
+  uint8_t pk[FCC_PK_LEN_TERM_TELECOM];
 
   /* Telecom FCC: Send standard termination packet (FMT 5) */
-  r = sendto_triple(fcc->fcc_sock, build_fcc_term_pk_telecom(service->addr, seqn), FCC_PK_LEN_TERM_TELECOM, 0,
-                    fcc->fcc_server, sizeof(*fcc->fcc_server));
-  if (r < 0) {
+  build_fcc_term_pk_telecom(pk, service->addr, seqn);
+  if (sendto_triple(fcc->fcc_sock, pk, sizeof(pk), fcc->fcc_server) < 0) {
     logger(LOG_ERROR, "FCC (Telecom): Unable to send termination packet (FMT 5) (%s): %s", reason, strerror(errno));
     return -1;
   }

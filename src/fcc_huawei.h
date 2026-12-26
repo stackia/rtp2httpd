@@ -2,7 +2,6 @@
 #define __FCC_HUAWEI_H__
 
 #include "fcc.h"
-#include <netdb.h>
 #include <stdint.h>
 
 /* Huawei FCC Packet Lengths */
@@ -15,33 +14,6 @@
 #define FCC_FMT_HUAWEI_RESP 6 /* RTCP Response */
 #define FCC_FMT_HUAWEI_SYN 8  /* RTCP Sync Notification */
 #define FCC_FMT_HUAWEI_TERM 9 /* RTCP Termination */
-
-/**
- * Build Huawei FCC request packet - FMT 5
- *
- * @param maddr Multicast address information
- * @param local_ip Local IP address (host byte order)
- * @param fcc_client_nport FCC client port (network byte order)
- * @return Pointer to static packet buffer
- */
-uint8_t *build_fcc_request_pk_huawei(struct addrinfo *maddr, uint32_t local_ip, uint16_t fcc_client_nport);
-
-/**
- * Build Huawei FCC NAT traversal packet - FMT 12
- *
- * @param session_id Session ID for NAT traversal
- * @return Pointer to static packet buffer
- */
-uint8_t *build_fcc_nat_pk_huawei(uint32_t session_id);
-
-/**
- * Build Huawei FCC termination packet - FMT 9
- *
- * @param maddr Multicast address information
- * @param seqn First multicast sequence number
- * @return Pointer to static packet buffer
- */
-uint8_t *build_fcc_term_pk_huawei(struct addrinfo *maddr, uint16_t seqn);
 
 /**
  * Initialize and send Huawei FCC request
@@ -57,7 +29,8 @@ int fcc_huawei_initialize_and_request(stream_context_t *ctx);
  * @param ctx Stream context
  * @param buf Response buffer
  * @param buf_len Buffer length
- * @return 0 on success, -1 for fallback to multicast, 1 for state restart
+ * @return 0 to keep reading, 1 to repeat the request at the redirected server,
+ * -1 to close the stream (multicast fallback failed)
  */
 int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len);
 

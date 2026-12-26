@@ -23,6 +23,8 @@
 static void log_fcc_state_transition(fcc_state_t from, fcc_state_t to, const char *reason);
 static int fcc_send_term_packet(fcc_session_t *fcc, service_t *service, uint16_t seqn, const char *reason);
 static int fcc_send_termination_message(stream_context_t *ctx, uint16_t mcast_seqn);
+static int fcc_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len);
+static void fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref);
 
 static int fcc_create_configured_socket(service_t *service, const char *upstream_if, const char *label) {
   int sock = socket(AF_INET, service->fcc_addr->ai_socktype, service->fcc_addr->ai_protocol);
@@ -268,14 +270,25 @@ static int fcc_initialize_double_sockets(stream_context_t *ctx, const char *upst
   return 0;
 }
 
-ssize_t sendto_triple(int fd, const void *buf, size_t n, int flags, struct sockaddr_in *addr, socklen_t addr_len) {
-  static uint8_t i;
-  for (i = 0; i < 3; i++) {
-    if (sendto(fd, buf, n, flags, (struct sockaddr *)addr, addr_len) < 0) {
+ssize_t sendto_triple(int fd, const void *buf, size_t n, const struct sockaddr_in *addr) {
+  for (int i = 0; i < 3; i++) {
+    if (sendto(fd, buf, n, 0, (const struct sockaddr *)addr, sizeof(*addr)) < 0) {
       return -1;
     }
   }
-  return n;
+  return (ssize_t)n;
+}
+
+void fcc_init_rtcp_header(uint8_t *pk, size_t len, uint8_t fmt, const struct addrinfo *maddr) {
+  const struct sockaddr_in *maddr_sin = (const struct sockaddr_in *)(uintptr_t)maddr->ai_addr;
+  uint16_t len_words = htons((uint16_t)(len / 4 - 1));
+
+  memset(pk, 0, len);
+  pk[0] = 0x80 | fmt; /* V=2, P=0, FMT */
+  pk[1] = 205;        /* PT=205 (Generic RTP Feedback) */
+  memcpy(pk + 2, &len_words, sizeof(len_words));
+  /* pk[4-7]: Sender SSRC = 0 */
+  memcpy(pk + 8, &maddr_sin->sin_addr.s_addr, sizeof(maddr_sin->sin_addr.s_addr)); /* Media source SSRC */
 }
 
 /* Send the termination packet if it has not been sent yet, then close the FCC sockets.
@@ -540,7 +553,7 @@ int fcc_handle_socket_event(stream_context_t *ctx, int fd, int64_t now) {
       result = res;
     } else {
       /* RTP media packet from FCC unicast stream */
-      result = fcc_handle_unicast_media(ctx, recv_buf);
+      fcc_handle_unicast_media(ctx, recv_buf);
     }
 
     /* Release our reference to the buffer */
@@ -575,7 +588,7 @@ void fcc_session_init(fcc_session_t *fcc) {
   fcc->redirect_count = 0;
 }
 
-int fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char *reason) {
+void fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char *reason) {
   /* State mapping lookup table */
   static const client_state_type_t fcc_to_client_state[] = {
       [FCC_STATE_INIT] = CLIENT_STATE_FCC_INIT,
@@ -587,7 +600,7 @@ int fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char 
       [FCC_STATE_ERROR] = CLIENT_STATE_ERROR};
 
   if (fcc->state == new_state) {
-    return 0; /* No change */
+    return;
   }
 
   log_fcc_state_transition(fcc->state, new_state, reason);
@@ -597,8 +610,6 @@ int fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char 
   if (new_state < ARRAY_SIZE(fcc_to_client_state)) {
     status_update_client_state(fcc->status_index, fcc_to_client_state[new_state]);
   }
-
-  return 1;
 }
 
 /*
@@ -680,18 +691,16 @@ int fcc_initialize_and_request(stream_context_t *ctx) {
 /*
  * FCC Protocol Stage 2: Handle server response
  * Dispatches to vendor-specific handler based on FCC type
+ *
+ * Returns 0 to keep reading, 1 to repeat the request at the redirected server,
+ * or -1 to close the stream. Falling back to multicast is done by the handler.
  */
-int fcc_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len) {
+static int fcc_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len) {
   fcc_session_t *fcc = &ctx->fcc;
 
-  /* Dispatch to vendor-specific handler based on FCC type */
-  if (fcc->type == FCC_TYPE_HUAWEI) {
+  if (fcc->type == FCC_TYPE_HUAWEI)
     return fcc_huawei_handle_server_response(ctx, buf, buf_len);
-  } else if (fcc->type == FCC_TYPE_TELECOM) {
-    return fcc_telecom_handle_server_response(ctx, buf, buf_len);
-  }
-
-  return 0;
+  return fcc_telecom_handle_server_response(ctx, buf, buf_len);
 }
 
 /*
@@ -721,12 +730,12 @@ int fcc_handle_sync_notification(stream_context_t *ctx, int timeout_ms) {
 /*
  * FCC Protocol Stage 4: Handle RTP media packets from unicast stream
  */
-int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
+static void fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
   fcc_session_t *fcc = &ctx->fcc;
 
   /* Drop unicast packets if we've already switched to multicast or failed */
   if (fcc->state == FCC_STATE_MCAST_ACTIVE || fcc->state == FCC_STATE_ERROR) {
-    return 0;
+    return;
   }
 
   /* Transition from PENDING to ACTIVE on first unicast packet */
@@ -735,9 +744,10 @@ int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
     logger(LOG_INFO, "FCC: Unicast stream started successfully");
   }
 
-  /* Track the highest received sequence before the reorder buffer consumes the packet */
+  /* Track the highest received sequence before the reorder buffer consumes the packet.
+   * FEC packets are numbered separately from the media. */
   const uint8_t *rtp = (const uint8_t *)buf_ref->data + buf_ref->data_offset;
-  if (buf_ref->data_size >= 12 && (rtp[0] >> 6) == 2) {
+  if (buf_ref->data_size >= 12 && (rtp[0] >> 6) == 2 && !fec_is_payload_type(rtp[1] & 0x7F)) {
     uint16_t seqn = (uint16_t)((rtp[2] << 8) | rtp[3]);
     if (!fcc->unicast_max_seq_valid || (int16_t)(seqn - fcc->unicast_max_seq) > 0) {
       fcc->unicast_max_seq = seqn;
@@ -752,8 +762,6 @@ int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref) {
   if (fcc_unicast_reached_term(fcc)) {
     fcc_complete_unicast(ctx, "Reached termination sequence");
   }
-
-  return 0;
 }
 
 /*
@@ -809,8 +817,9 @@ int fcc_handle_mcast_transition(stream_context_t *ctx, buffer_ref_t *buf_ref) {
     return 0; /* Malformed packet, already logged */
   }
 
-  /* Send termination message if not sent yet */
-  if (!fcc->fcc_term_sent) {
+  /* Send termination message if not sent yet. It has to name the first multicast media
+   * sequence, which a FEC packet does not carry. */
+  if (!fcc->fcc_term_sent && is_rtp != 2) {
     if (fcc_send_termination_message(ctx, seqn) < 0) {
       return -1;
     }
