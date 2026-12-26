@@ -194,7 +194,7 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
   rs->k = data_pkt_num;
 
   rs->en_GM = (uint8_t **)calloc(rs->m, sizeof(uint8_t *));
-  rs->en_GM_buf = (uint8_t *)calloc(rs->m * rs->k, sizeof(uint8_t));
+  rs->en_GM_buf = (uint8_t *)calloc((size_t)rs->m * rs->k, sizeof(uint8_t));
 
   if (rs->en_GM == NULL || rs->en_GM_buf == NULL) {
     goto bailout;
@@ -226,8 +226,8 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
 
     en_left = (uint8_t **)calloc(rs->m, sizeof(uint8_t *));
     en_right = (uint8_t **)calloc(rs->k, sizeof(uint8_t *));
-    en_left_buf = (uint8_t *)calloc(rs->m * rs->k, sizeof(uint8_t));
-    en_right_buf = (uint8_t *)calloc(rs->k * rs->k, sizeof(uint8_t));
+    en_left_buf = (uint8_t *)calloc((size_t)rs->m * rs->k, sizeof(uint8_t));
+    en_right_buf = (uint8_t *)calloc((size_t)rs->k * rs->k, sizeof(uint8_t));
 
     if (en_left == NULL || en_right == NULL || en_left_buf == NULL || en_right_buf == NULL)
       goto release;
@@ -287,7 +287,7 @@ int rs_fec_decode(rs_fec_t *code, uint8_t **data, uint8_t **fec_data, int lost_m
   int result = -1;
 
   int lost_pkt_id[RS_SIZE + 1];
-  uint8_t *de_subGM_buf = calloc(code->k * code->k, sizeof(uint8_t));
+  uint8_t *de_subGM_buf = calloc((size_t)code->k * code->k, sizeof(uint8_t));
   uint8_t **de_subGM = calloc(code->k, sizeof(uint8_t *));
   uint8_t **recv_data = calloc(code->k, sizeof(uint8_t *));
 
