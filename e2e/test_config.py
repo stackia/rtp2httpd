@@ -5,6 +5,8 @@ Tests cover command-line flags, config file sections, default values,
 and precedence rules.
 """
 
+import os
+import signal
 import time  # needed for TestMaxClients deadline loop
 
 import pytest
@@ -17,6 +19,7 @@ from helpers import (
     http_request,
     stream_get,
     wait_for_port,
+    wait_for_status_payload,
 )
 
 _INLINE_M3U = """\
@@ -666,6 +669,67 @@ class TestOptionSourcesAndPriority:
             cli_value=case["priority_cli_value"],
             expected_value=expected_value,
         )
+
+
+# ---------------------------------------------------------------------------
+# Log level: configured verbosity, status API, reload
+# ---------------------------------------------------------------------------
+
+
+def _reload_with(r2h: R2HProcess, config: str) -> None:
+    assert r2h._config_path is not None and r2h.process is not None
+    with open(r2h._config_path, "w") as config_file:
+        config_file.write(config)
+    os.kill(r2h.process.pid, signal.SIGHUP)
+
+
+def _log_level_config(port: int, verbosity: int, maxclients: int = 10) -> str:
+    return f"[global]\nverbosity = {verbosity}\nmaxclients = {maxclients}\n\n[bind]\n* {port}\n"
+
+
+def _set_log_level(port: int, level: int) -> None:
+    status, _, _ = http_request("127.0.0.1", port, "PUT", "/status/api/log-level", body=f"level={level}".encode())
+    assert status == 200
+
+
+class TestLogLevel:
+    """The effective log level follows config edits and the status API."""
+
+    def test_reload_applies_changed_verbosity(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            wait_for_status_payload("127.0.0.1", port, lambda value: value["currentLogLevel"] == 1)
+            _reload_with(r2h, _log_level_config(port, 4))
+            wait_for_status_payload("127.0.0.1", port, lambda value: value["currentLogLevel"] == 4)
+            http_get("127.0.0.1", port, "/verbose-after-reload")
+            assert "/verbose-after-reload" in r2h.read_log()
+        finally:
+            r2h.stop()
+
+    def test_unrelated_reload_keeps_api_level(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            _set_log_level(port, 3)
+            _reload_with(r2h, _log_level_config(port, 1, maxclients=20))
+            payload = wait_for_status_payload("127.0.0.1", port, lambda value: value["maxClients"] == 20)
+            assert payload["currentLogLevel"] == 3
+        finally:
+            r2h.stop()
+
+    def test_page_config_uses_api_level(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            _set_log_level(port, 4)
+            _, _, body = http_get("127.0.0.1", port, "/status")
+            assert b'"logLevel":4' in body
+        finally:
+            r2h.stop()
 
 
 # ---------------------------------------------------------------------------
