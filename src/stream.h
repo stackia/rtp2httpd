@@ -20,6 +20,9 @@
 
 #define STREAM_PLAYBACK_RANGE_SIZE 256
 
+#define TS_PACKET_SIZE 188
+#define TS_SYNC_BYTE 0x47
+
 /* Return values of stream_handle_fd_event() / rtsp_handle_socket_event(). */
 #define STREAM_EVENT_OK 0
 #define STREAM_EVENT_CLOSE (-1)
@@ -185,7 +188,7 @@ int stream_context_init_rtsp_metadata_probe(stream_context_t *ctx, connection_t 
 int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64_t now);
 
 /**
- * Periodic maintenance: update status, manage timers. Should be called ~1s.
+ * Periodic maintenance: update status, manage timers. Called every 100 ms.
  * @return 0 on success, -1 if connection should be closed (e.g., timeout)
  */
 int stream_tick(stream_context_t *ctx, int64_t now);
@@ -208,8 +211,7 @@ void stream_context_destroy(stream_context_t *ctx);
  * or capture I-frame (snapshot)
  * @param ctx Stream context
  * @param buf_ref Buffer reference
- * @return bytes forwarded (>= 0) for streaming, 1 if I-frame captured for
- * snapshot, -1 on error
+ * @return bytes forwarded (>= 0) for streaming, 0 for snapshot, -1 on error
  */
 int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, stream_media_origin_t origin);
 

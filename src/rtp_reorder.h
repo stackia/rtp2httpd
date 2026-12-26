@@ -7,9 +7,9 @@
 
 /* Window sizes must be power of 2 for fast modulo (seq & mask) */
 #define RTP_REORDER_WINDOW_SIZE_SMALL 32 /* Without FEC: minimal reordering */
-#define RTP_REORDER_WINDOW_MASK_SMALL 31
-#define RTP_REORDER_WINDOW_SIZE_LARGE 512 /* With FEC: >= max FEC k value (300) + margin */
-#define RTP_REORDER_WINDOW_MASK_LARGE 511
+/* With FEC: a whole group (k <= 255) must stay buffered until the parity that
+ * follows it has arrived and the next packet triggers recovery */
+#define RTP_REORDER_WINDOW_SIZE_LARGE 512
 
 /*
  * Number of packets to collect before determining base sequence.
@@ -30,7 +30,7 @@ typedef struct connection_s connection_t;
 typedef struct rtp_reorder_s {
   buffer_ref_t **slots; /* RTP payload buffers (dynamically allocated) */
   uint16_t *seq;        /* Sequence number per slot (dynamically allocated) */
-  uint16_t window_size; /* Current window size (64 or 512) */
+  uint16_t window_size; /* Current window size (32 or 512) */
   uint16_t window_mask; /* Fast modulo mask (window_size - 1) */
   uint16_t base_seq;    /* Next expected sequence for delivery */
   uint16_t count;       /* Number of buffered packets */
@@ -50,11 +50,33 @@ typedef struct rtp_reorder_s {
 /**
  * Initialize reorder context
  * @param r Reorder context
- * @param use_fec If true, use large window (512) for FEC; otherwise small (64)
+ * @param use_fec If true, use large window (512) for FEC; otherwise small (32)
  * @return 0 on success, -1 on memory allocation failure
  */
 int rtp_reorder_init(rtp_reorder_t *r, int use_fec);
 void rtp_reorder_cleanup(rtp_reorder_t *r);
+
+/**
+ * Widen a live window to the FEC size
+ *
+ * Buffered packets, the delivery position and loss accounting are kept, so the
+ * output is unaffected. No-op if the window is already large.
+ *
+ * @return 0 on success, -1 on memory allocation failure (the window still works
+ * at its current size)
+ */
+int rtp_reorder_grow(rtp_reorder_t *r);
+
+/**
+ * Initialize dst as an independent window at the same position as src
+ *
+ * Buffered packets are shared through views. Output target, log label and
+ * loss accounting of src are not copied.
+ *
+ * @return 0 on success, -1 on memory allocation failure (dst is left
+ * uninitialized)
+ */
+int rtp_reorder_clone(rtp_reorder_t *dst, const rtp_reorder_t *src);
 
 /**
  * Process RTP packet with reordering
@@ -88,8 +110,8 @@ int rtp_reorder_drain(rtp_reorder_t *r, connection_t *conn, int is_snapshot, fec
 buffer_ref_t *rtp_reorder_get(rtp_reorder_t *r, uint16_t seq);
 
 /**
- * Release RTP buffers for a specific sequence range
- * Used by FEC to free buffers when a group expires.
+ * Release already delivered RTP buffers in a specific sequence range
+ * Used by FEC to free buffers when a group expires or is evicted.
  * @param r Reorder context
  * @param begin_seq First sequence number to release
  * @param end_seq Last sequence number to release (inclusive)

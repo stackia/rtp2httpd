@@ -12,14 +12,8 @@
 int rtp_reorder_init(rtp_reorder_t *r, int use_fec) {
   memset(r, 0, sizeof(*r));
 
-  /* Select window size based on FEC usage */
-  if (use_fec) {
-    r->window_size = RTP_REORDER_WINDOW_SIZE_LARGE;
-    r->window_mask = RTP_REORDER_WINDOW_MASK_LARGE;
-  } else {
-    r->window_size = RTP_REORDER_WINDOW_SIZE_SMALL;
-    r->window_mask = RTP_REORDER_WINDOW_MASK_SMALL;
-  }
+  r->window_size = use_fec ? RTP_REORDER_WINDOW_SIZE_LARGE : RTP_REORDER_WINDOW_SIZE_SMALL;
+  r->window_mask = r->window_size - 1;
 
   /* Allocate slot arrays */
   r->slots = calloc(r->window_size, sizeof(buffer_ref_t *));
@@ -99,6 +93,72 @@ void rtp_reorder_cleanup(rtp_reorder_t *r) {
   r->initialized = 0;
 }
 
+int rtp_reorder_grow(rtp_reorder_t *r) {
+  if (!r->initialized || r->window_size >= RTP_REORDER_WINDOW_SIZE_LARGE)
+    return 0;
+
+  uint16_t new_mask = RTP_REORDER_WINDOW_SIZE_LARGE - 1;
+  buffer_ref_t **new_slots = calloc(RTP_REORDER_WINDOW_SIZE_LARGE, sizeof(*new_slots));
+  uint16_t *new_seq = calloc(RTP_REORDER_WINDOW_SIZE_LARGE, sizeof(*new_seq));
+  if (!new_slots || !new_seq) {
+    free(new_slots);
+    free(new_seq);
+    logger(LOG_WARN, "RTP reorder (%s): Cannot widen window for FEC, recovery is limited", r->name);
+    return -1;
+  }
+
+  /* Sequences in different slots of the small ring also differ modulo the
+   * larger power of two, so they cannot collide. */
+  for (int i = 0; i < r->window_size; i++) {
+    if (!r->slots[i])
+      continue;
+    int slot = r->seq[i] & new_mask;
+    new_slots[slot] = r->slots[i];
+    new_seq[slot] = r->seq[i];
+  }
+  free(r->slots);
+  free(r->seq);
+  r->slots = new_slots;
+  r->seq = new_seq;
+
+  logger(LOG_DEBUG, "RTP reorder (%s): Window widened from %u to %d packets for FEC", r->name, r->window_size,
+         RTP_REORDER_WINDOW_SIZE_LARGE);
+  r->window_size = RTP_REORDER_WINDOW_SIZE_LARGE;
+  r->window_mask = new_mask;
+  return 0;
+}
+
+int rtp_reorder_clone(rtp_reorder_t *dst, const rtp_reorder_t *src) {
+  if (rtp_reorder_init(dst, src->window_size == RTP_REORDER_WINDOW_SIZE_LARGE) < 0)
+    return -1;
+
+  dst->base_seq = src->base_seq;
+  dst->phase = src->phase;
+  dst->count = src->count;
+  for (int i = 0; i < src->window_size; i++) {
+    if (!src->slots[i])
+      continue;
+    dst->seq[i] = src->seq[i];
+    dst->slots[i] = buffer_ref_view(src->slots[i]);
+    if (!dst->slots[i]) {
+      rtp_reorder_cleanup(dst);
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Put an undelivered packet into its slot, replacing a delivered one that was
+ * kept there for FEC */
+static inline void store_packet(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn) {
+  int slot = seqn & r->window_mask;
+  buffer_ref_put(r->slots[slot]);
+  buffer_ref_get(buf_ref);
+  r->slots[slot] = buf_ref;
+  r->seq[slot] = seqn;
+  r->count++;
+}
+
 /* Deliver single packet from buffer_ref */
 static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *conn, int is_snapshot) {
   if (unlikely(r->lost_run))
@@ -106,7 +166,7 @@ static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *con
   if (r->deliver)
     return r->deliver(r->deliver_arg, buf);
   if (is_snapshot) {
-    return snapshot_process_packet(&conn->stream.snapshot, buf->data_size, (uint8_t *)buf->data + buf->data_offset,
+    return snapshot_process_packet(&conn->stream.snapshot, (uint8_t *)buf->data + buf->data_offset, (int)buf->data_size,
                                    conn);
   }
   return rtp_queue_buf_direct(conn, buf);
@@ -115,7 +175,7 @@ static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *con
 /* Deliver raw packet data (used for FEC-recovered packets) */
 static int deliver_raw_packet(uint8_t *data, int len, connection_t *conn, int is_snapshot) {
   if (is_snapshot) {
-    return snapshot_process_packet(&conn->stream.snapshot, len, data, conn);
+    return snapshot_process_packet(&conn->stream.snapshot, data, len, conn);
   }
   /* Send headers lazily on first data packet (same as rtp_queue_buf_direct) */
   if (!conn->headers_sent) {
@@ -184,17 +244,19 @@ static int force_flush_until(rtp_reorder_t *r, uint16_t target_seq, connection_t
     int slot = r->base_seq & r->window_mask;
     buffer_ref_t *buf = r->slots[slot];
 
-    if (buf) {
+    /* With FEC, a missing sequence can find the delivered packet from the
+     * previous ring turn in its slot */
+    if (buf && r->seq[slot] == r->base_seq) {
       int bytes = deliver_packet(r, buf, conn, is_snapshot);
       if (bytes > 0)
         total_bytes += bytes;
-      buffer_ref_put(buf);
-      r->slots[slot] = NULL;
       r->count--;
     } else {
       loss_note(r, r->base_seq);
       lost_count++;
     }
+    buffer_ref_put(buf);
+    r->slots[slot] = NULL;
 
     r->base_seq++;
   }
@@ -209,36 +271,20 @@ static int force_flush_until(rtp_reorder_t *r, uint16_t target_seq, connection_t
 int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, connection_t *conn, int is_snapshot,
                        fec_context_t *fec) {
   int total_bytes = 0;
+  int slot = seqn & r->window_mask;
 
-  /* Phase 0: First packet - start collecting */
-  if (unlikely(r->phase == 0)) {
-    r->base_seq = seqn; /* Remember first seq as reference */
-    r->phase = 1;       /* Enter collecting phase */
-
-    /* Store first packet */
-    int slot = seqn & r->window_mask;
-    buffer_ref_get(buf_ref);
-    r->slots[slot] = buf_ref;
-    r->seq[slot] = seqn;
-    r->count = 1;
-    return 0;
-  }
-
-  /* Phase 1: Collecting initial packets
-   * base_seq dynamically tracks the minimum sequence seen so far */
-  if (unlikely(r->phase == 1)) {
-    int slot = seqn & r->window_mask;
+  /* Phase 0/1: collect initial packets. base_seq dynamically tracks the minimum
+   * sequence seen so far. */
+  if (unlikely(r->phase < 2)) {
+    if (r->phase == 0) {
+      r->base_seq = seqn;
+      r->phase = 1;
+    }
 
     if (!r->slots[slot]) {
-      buffer_ref_get(buf_ref);
-      r->slots[slot] = buf_ref;
-      r->seq[slot] = seqn;
-      r->count++;
-
-      /* Update min_seq: if this packet is earlier than current base_seq */
-      if ((int16_t)(seqn - r->base_seq) < 0) {
+      store_packet(r, buf_ref, seqn);
+      if ((int16_t)(seqn - r->base_seq) < 0)
         r->base_seq = seqn;
-      }
     }
 
     /* Collected enough? Start delivering from base_seq */
@@ -260,21 +306,13 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
 
   /* Case 1: Expected sequence -> store and flush */
   if (likely(seq_diff == 0)) {
-    int slot = seqn & r->window_mask;
     /* In-order traffic without FEC has nothing to retain in the window. */
     if (likely(r->count == 0) && !(fec && fec_is_enabled(fec)) && !r->slots[slot]) {
       int bytes = deliver_packet(r, buf_ref, conn, is_snapshot);
       r->base_seq++;
       return bytes;
     }
-    if (r->slots[slot]) {
-      /* Old packet from ring wrap-around, release it */
-      buffer_ref_put(r->slots[slot]);
-    }
-    buffer_ref_get(buf_ref);
-    r->slots[slot] = buf_ref;
-    r->seq[slot] = seqn;
-    r->count++;
+    store_packet(r, buf_ref, seqn);
 
     /* flush_consecutive will deliver this packet and any following ones */
     return flush_consecutive(r, conn, is_snapshot, 1, fec);
@@ -290,26 +328,12 @@ int rtp_reorder_insert(rtp_reorder_t *r, buffer_ref_t *buf_ref, uint16_t seqn, c
     total_bytes += force_flush_until(r, seqn, conn, is_snapshot, fec);
   }
 
-  /* Store in slot */
-  int slot = seqn & r->window_mask;
-  if (r->slots[slot]) {
-    if (r->seq[slot] == seqn) {
-      /* Slot occupied by same sequence - duplicate packet, silently drop.
-       * This is normal in some network environments where upstream devices
-       * send redundant packets for reliability. */
-      return total_bytes;
-    }
-    /* Slot occupied by old packet from previous ring wrap-around (FEC mode).
-     * Release old buffer and reuse the slot. */
-    buffer_ref_put(r->slots[slot]);
-    r->slots[slot] = NULL;
-    /* Note: don't decrement count - the old packet was already delivered */
+  /* Duplicate packet -> silently drop. This is normal in some network
+   * environments where upstream devices send redundant packets for reliability. */
+  if (r->slots[slot] && r->seq[slot] == seqn) {
+    return total_bytes;
   }
-
-  buffer_ref_get(buf_ref);
-  r->slots[slot] = buf_ref;
-  r->seq[slot] = seqn;
-  r->count++;
+  store_packet(r, buf_ref, seqn);
 
   /* A forced flush can leave base_seq on a packet that has already arrived.
    * Deliver from there; otherwise every later packet would arrive exactly one
@@ -398,7 +422,9 @@ buffer_ref_t *rtp_reorder_get(rtp_reorder_t *r, uint16_t seq) {
 void rtp_reorder_release_range(rtp_reorder_t *r, uint16_t begin_seq, uint16_t end_seq) {
   for (uint16_t seq = begin_seq;; seq++) {
     int slot = seq & r->window_mask;
-    if (r->slots[slot] && r->seq[slot] == seq) {
+    /* Packets at or after base_seq still have to be delivered. An evicted group
+     * can contain them; an expired one cannot. */
+    if (r->slots[slot] && r->seq[slot] == seq && (int16_t)(seq - r->base_seq) < 0) {
       buffer_ref_put(r->slots[slot]);
       r->slots[slot] = NULL;
     }

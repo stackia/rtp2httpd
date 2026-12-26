@@ -13,28 +13,13 @@
  * Huawei FCC Packet Builders
  */
 
-/**
- * Build Huawei FCC request packet - FMT 5
- */
-uint8_t *build_fcc_request_pk_huawei(struct addrinfo *maddr, uint32_t local_ip, uint16_t fcc_client_nport) {
-  struct sockaddr_in *maddr_sin = (struct sockaddr_in *)(uintptr_t)maddr->ai_addr;
+/* Request packet (FMT 5). local_ip is in host byte order, fcc_client_nport in network byte order. */
+static void build_fcc_request_pk_huawei(uint8_t *pk, struct addrinfo *maddr, uint32_t local_ip,
+                                        uint16_t fcc_client_nport) {
+  fcc_init_rtcp_header(pk, FCC_PK_LEN_REQ_HUAWEI, FCC_FMT_HUAWEI_REQ, maddr);
 
-  static uint8_t pk[FCC_PK_LEN_REQ_HUAWEI];
-  memset(&pk, 0, sizeof(pk));
-
-  // RTCP Header (8 bytes)
-  pk[0] = 0x80 | FCC_FMT_HUAWEI_REQ; // V=2, P=0, FMT=5
-  pk[1] = 205;                       // PT=205 (Generic RTP Feedback)
-  uint16_t len_words = htons(7);     // Length = 8 words - 1 = 7
-  memcpy(pk + 2, &len_words, sizeof(len_words));
-  // pk[4-7]: Sender SSRC = 0 (already zeroed by memset)
-
-  // Media Source SSRC (4 bytes) - multicast IP address
-  uint32_t ssrc = maddr_sin->sin_addr.s_addr;
-  memcpy(pk + 8, &ssrc, sizeof(ssrc));
-
-  // FCI - Feedback Control Information (16 bytes)
-  // pk[12-19]: Reserved (8 bytes, already zeroed)
+  // FCI - Feedback Control Information
+  // pk[12-19]: Reserved (8 bytes)
 
   // Local IP address (4 bytes) - network byte order
   uint32_t local_ip_be = htonl(local_ip);
@@ -48,68 +33,31 @@ uint8_t *build_fcc_request_pk_huawei(struct addrinfo *maddr, uint32_t local_ip, 
   // Redirect support flag (4 bytes) - 0x20000000
   uint32_t redirect_flag = htonl(0x20000000);
   memcpy(pk + 28, &redirect_flag, sizeof(redirect_flag));
-
-  return pk;
 }
 
-/**
- * Build Huawei FCC NAT traversal packet - FMT 12
- */
-uint8_t *build_fcc_nat_pk_huawei(uint32_t session_id) {
-  static uint8_t pk[FCC_PK_LEN_NAT_HUAWEI];
-  memset(&pk, 0, sizeof(pk));
-
-  // Special header for NAT packet (not RTCP format)
-  pk[0] = 0x00;
+/* NAT traversal packet (FMT 12). It does not use the RTCP header. */
+static void build_fcc_nat_pk_huawei(uint8_t *pk, uint32_t session_id) {
+  memset(pk, 0, FCC_PK_LEN_NAT_HUAWEI);
   pk[1] = 0x03;
-  pk[2] = 0x00;
-  pk[3] = 0x00;
 
   // Session ID - 4 bytes, network byte order
   uint32_t session_id_be = htonl(session_id);
   memcpy(pk + 4, &session_id_be, sizeof(session_id_be));
-
-  return pk;
 }
 
-/**
- * Build Huawei FCC termination packet - FMT 9
- */
-uint8_t *build_fcc_term_pk_huawei(struct addrinfo *maddr, uint16_t seqn) {
-  struct sockaddr_in *maddr_sin = (struct sockaddr_in *)(uintptr_t)maddr->ai_addr;
-
-  static uint8_t pk[FCC_PK_LEN_TERM_HUAWEI];
-  memset(&pk, 0, sizeof(pk));
-
-  // RTCP Header (8 bytes)
-  pk[0] = 0x80 | FCC_FMT_HUAWEI_TERM; // V=2, P=0, FMT=9
-  pk[1] = 205;                        // PT=205 (Generic RTP Feedback)
-  uint16_t len_words = htons(3);      // Length = 4 words - 1 = 3
-  memcpy(pk + 2, &len_words, sizeof(len_words));
-  // pk[4-7]: Sender SSRC = 0 (already zeroed by memset)
-
-  // Media Source SSRC (4 bytes) - multicast IP address
-  uint32_t ssrc = maddr_sin->sin_addr.s_addr;
-  memcpy(pk + 8, &ssrc, sizeof(ssrc));
+/* Termination packet (FMT 9). seqn is the first multicast sequence, 0 if multicast was not joined. */
+static void build_fcc_term_pk_huawei(uint8_t *pk, struct addrinfo *maddr, uint16_t seqn) {
+  fcc_init_rtcp_header(pk, FCC_PK_LEN_TERM_HUAWEI, FCC_FMT_HUAWEI_TERM, maddr);
 
   // FCI - Status byte and sequence number (4 bytes)
-  if (seqn > 0) {
-    pk[12] = 0x01; // Status: joined multicast successfully
-    pk[13] = 0x00;
-    uint16_t seq_be = htons(seqn); // First multicast sequence number
-    memcpy(pk + 14, &seq_be, sizeof(seq_be));
-  } else {
-    pk[12] = 0x02; // Status: error, cannot join multicast
-    pk[13] = 0x00;
-    // pk[14-15]: seqn already 0 from memset
-  }
-
-  return pk;
+  pk[12] = seqn > 0 ? 0x01 : 0x02; // 1 = joined multicast successfully, 2 = error, cannot join
+  uint16_t seq_be = htons(seqn);   // First multicast sequence number
+  memcpy(pk + 14, &seq_be, sizeof(seq_be));
 }
 
 int fcc_huawei_initialize_and_request(stream_context_t *ctx) {
   fcc_session_t *fcc = &ctx->fcc;
-  int r;
+  uint8_t pk[FCC_PK_LEN_REQ_HUAWEI];
 
   /* Huawei FCC: Send RSR (FMT 5) with local IP and FCC client port */
   service_t *service = ctx->service;
@@ -121,10 +69,8 @@ int fcc_huawei_initialize_and_request(stream_context_t *ctx) {
     return -1;
   }
 
-  uint8_t *request_pk = build_fcc_request_pk_huawei(ctx->service->addr, local_ip, fcc_client_nport);
-
-  r = sendto_triple(fcc->fcc_sock, request_pk, FCC_PK_LEN_REQ_HUAWEI, 0, fcc->fcc_server, sizeof(*fcc->fcc_server));
-  if (r < 0) {
+  build_fcc_request_pk_huawei(pk, service->addr, local_ip, fcc_client_nport);
+  if (sendto_triple(fcc->fcc_sock, pk, sizeof(pk), fcc->fcc_server) < 0) {
     logger(LOG_ERROR, "FCC (Huawei): Unable to send request message: %s", strerror(errno));
     return -1;
   }
@@ -244,8 +190,6 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
 
       if (need_nat_traversal == 1 && fcc->session_id != 0) {
         /* NAT traversal supported - update server address and send NAT packet */
-        fcc->need_nat_traversal = 1;
-
         /* Update unicast server IP and media port (keep fcc_server->sin_port as
          * control port) */
         if (server_ip_be != 0) {
@@ -257,7 +201,8 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
         }
 
         /* Build and send NAT traversal packet (FMT 12) to punch hole in NAT */
-        uint8_t *nat_pk = build_fcc_nat_pk_huawei(fcc->session_id);
+        uint8_t nat_pk[FCC_PK_LEN_NAT_HUAWEI];
+        build_fcc_nat_pk_huawei(nat_pk, fcc->session_id);
 
         /* Send NAT packet to media port (for NAT hole punching on RTP port) */
         struct sockaddr_in media_addr;
@@ -267,9 +212,7 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
         }
 
         int nat_sock = fcc->media_sock >= 0 ? fcc->media_sock : fcc->fcc_sock;
-        int r = sendto_triple(nat_sock, nat_pk, FCC_PK_LEN_NAT_HUAWEI, 0, (struct sockaddr_in *)&media_addr,
-                              sizeof(media_addr));
-        if (r < 0) {
+        if (sendto_triple(nat_sock, nat_pk, sizeof(nat_pk), &media_addr) < 0) {
           logger(LOG_ERROR, "FCC (Huawei): Failed to send NAT packet: %s", strerror(errno));
         }
 
@@ -336,17 +279,11 @@ int fcc_huawei_handle_server_response(stream_context_t *ctx, uint8_t *buf, int b
 }
 
 int fcc_huawei_send_term_packet(fcc_session_t *fcc, service_t *service, uint16_t seqn, const char *reason) {
-  int r;
-
-  if (fcc->fcc_sock < 0 || !fcc->fcc_server) {
-    logger(LOG_DEBUG, "FCC: Cannot send termination - missing socket/server");
-    return -1;
-  }
+  uint8_t pk[FCC_PK_LEN_TERM_HUAWEI];
 
   /* Huawei FCC: Send SCR (FMT 9) termination packet */
-  r = sendto_triple(fcc->fcc_sock, build_fcc_term_pk_huawei(service->addr, seqn), FCC_PK_LEN_TERM_HUAWEI, 0,
-                    fcc->fcc_server, sizeof(*fcc->fcc_server));
-  if (r < 0) {
+  build_fcc_term_pk_huawei(pk, service->addr, seqn);
+  if (sendto_triple(fcc->fcc_sock, pk, sizeof(pk), fcc->fcc_server) < 0) {
     logger(LOG_ERROR, "FCC (Huawei): Unable to send termination packet (FMT 9) (%s): %s", reason, strerror(errno));
     return -1;
   }

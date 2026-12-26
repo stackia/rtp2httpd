@@ -183,17 +183,18 @@ static inline void platform_set_parent_death_signal(int sig) { (void)sig; }
  * macOS/FreeBSD are stricter around RFC 3678 joins in practice.  For IPv4,
  * use the legacy ip_mreq / ip_mreq_source APIs, where INADDR_ANY gives the
  * same default-route behavior.  IPv6 has no IP_ADD_MEMBERSHIP equivalent, so
- * use the native ipv6_mreq join/leave API for ASM groups.
+ * use the native ipv6_mreq join API for ASM groups.
+ *
+ * Memberships end when the socket is closed, so there is no leave operation.
  */
 #if defined(__APPLE__) || defined(__FreeBSD__)
 #include <ifaddrs.h>
 #endif
 
-static inline int platform_mcast_modern_group_op(int sock, int family, const struct sockaddr *group,
-                                                 socklen_t group_len, const struct sockaddr *source,
-                                                 socklen_t source_len, unsigned int ifindex, int is_join) {
-#if defined(MCAST_JOIN_GROUP) && defined(MCAST_LEAVE_GROUP) && defined(MCAST_JOIN_SOURCE_GROUP) &&                     \
-    defined(MCAST_LEAVE_SOURCE_GROUP)
+static inline int platform_mcast_modern_join(int sock, int family, const struct sockaddr *group, socklen_t group_len,
+                                             const struct sockaddr *source, socklen_t source_len,
+                                             unsigned int ifindex) {
+#if defined(MCAST_JOIN_GROUP) && defined(MCAST_JOIN_SOURCE_GROUP)
   int level;
 
   if (family == AF_INET) {
@@ -212,7 +213,6 @@ static inline int platform_mcast_modern_group_op(int sock, int family, const str
 
   if (source) {
     struct group_source_req gsr;
-    int op;
 
     if (source_len > sizeof(gsr.gsr_source)) {
       errno = EINVAL;
@@ -223,17 +223,14 @@ static inline int platform_mcast_modern_group_op(int sock, int family, const str
     gsr.gsr_interface = ifindex;
     memcpy(&gsr.gsr_group, group, group_len);
     memcpy(&gsr.gsr_source, source, source_len);
-    op = is_join ? MCAST_JOIN_SOURCE_GROUP : MCAST_LEAVE_SOURCE_GROUP;
-    return setsockopt(sock, level, op, &gsr, sizeof(gsr));
+    return setsockopt(sock, level, MCAST_JOIN_SOURCE_GROUP, &gsr, sizeof(gsr));
   } else {
     struct group_req gr;
-    int op;
 
     memset(&gr, 0, sizeof(gr));
     gr.gr_interface = ifindex;
     memcpy(&gr.gr_group, group, group_len);
-    op = is_join ? MCAST_JOIN_GROUP : MCAST_LEAVE_GROUP;
-    return setsockopt(sock, level, op, &gr, sizeof(gr));
+    return setsockopt(sock, level, MCAST_JOIN_GROUP, &gr, sizeof(gr));
   }
 #else
   (void)sock;
@@ -243,7 +240,6 @@ static inline int platform_mcast_modern_group_op(int sock, int family, const str
   (void)source;
   (void)source_len;
   (void)ifindex;
-  (void)is_join;
   errno = EOPNOTSUPP;
   return -1;
 #endif
@@ -284,9 +280,8 @@ static inline int platform_ipv4_addr_for_ifindex(unsigned int ifindex, struct in
   return result;
 }
 
-static inline int platform_mcast_ipv4_legacy_group_op(int sock, const struct sockaddr *group,
-                                                      const struct sockaddr *source, unsigned int ifindex,
-                                                      int is_join) {
+static inline int platform_mcast_ipv4_legacy_join(int sock, const struct sockaddr *group, const struct sockaddr *source,
+                                                  unsigned int ifindex) {
   const struct sockaddr_in *group4 = (const struct sockaddr_in *)(const void *)group;
 
   if (!group || group->sa_family != AF_INET) {
@@ -295,10 +290,9 @@ static inline int platform_mcast_ipv4_legacy_group_op(int sock, const struct soc
   }
 
   if (source) {
-#if defined(IP_ADD_SOURCE_MEMBERSHIP) && defined(IP_DROP_SOURCE_MEMBERSHIP)
+#ifdef IP_ADD_SOURCE_MEMBERSHIP
     const struct sockaddr_in *source4 = (const struct sockaddr_in *)(const void *)source;
     struct ip_mreq_source mreq;
-    int op;
 
     if (source->sa_family != AF_INET) {
       errno = EAFNOSUPPORT;
@@ -311,32 +305,27 @@ static inline int platform_mcast_ipv4_legacy_group_op(int sock, const struct soc
     if (platform_ipv4_addr_for_ifindex(ifindex, &mreq.imr_interface) < 0)
       return -1;
 
-    op = is_join ? IP_ADD_SOURCE_MEMBERSHIP : IP_DROP_SOURCE_MEMBERSHIP;
-    return setsockopt(sock, IPPROTO_IP, op, &mreq, sizeof(mreq));
+    return setsockopt(sock, IPPROTO_IP, IP_ADD_SOURCE_MEMBERSHIP, &mreq, sizeof(mreq));
 #else
     errno = EOPNOTSUPP;
     return -1;
 #endif
   } else {
     struct ip_mreq mreq;
-    int op;
 
     memset(&mreq, 0, sizeof(mreq));
     mreq.imr_multiaddr = group4->sin_addr;
     if (platform_ipv4_addr_for_ifindex(ifindex, &mreq.imr_interface) < 0)
       return -1;
 
-    op = is_join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP;
-    return setsockopt(sock, IPPROTO_IP, op, &mreq, sizeof(mreq));
+    return setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
   }
 }
 
-static inline int platform_mcast_ipv6_legacy_group_op(int sock, const struct sockaddr *group,
-                                                      const struct sockaddr *source, socklen_t source_len,
-                                                      unsigned int ifindex, int is_join) {
+static inline int platform_mcast_ipv6_legacy_join(int sock, const struct sockaddr *group, const struct sockaddr *source,
+                                                  socklen_t source_len, unsigned int ifindex) {
   const struct sockaddr_in6 *group6 = (const struct sockaddr_in6 *)(const void *)group;
   struct ipv6_mreq mreq;
-  int op;
 
   if (!group || group->sa_family != AF_INET6) {
     errno = EAFNOSUPPORT;
@@ -344,20 +333,18 @@ static inline int platform_mcast_ipv6_legacy_group_op(int sock, const struct soc
   }
 
   if (source) {
-    return platform_mcast_modern_group_op(sock, AF_INET6, group, sizeof(*group6), source, source_len, ifindex, is_join);
+    return platform_mcast_modern_join(sock, AF_INET6, group, sizeof(*group6), source, source_len, ifindex);
   }
 
   memset(&mreq, 0, sizeof(mreq));
   mreq.ipv6mr_multiaddr = group6->sin6_addr;
   mreq.ipv6mr_interface = ifindex ? ifindex : group6->sin6_scope_id;
-  op = is_join ? IPV6_JOIN_GROUP : IPV6_LEAVE_GROUP;
-  return setsockopt(sock, IPPROTO_IPV6, op, &mreq, sizeof(mreq));
+  return setsockopt(sock, IPPROTO_IPV6, IPV6_JOIN_GROUP, &mreq, sizeof(mreq));
 }
 #endif
 
-static inline int platform_mcast_group_op(int sock, int family, const struct sockaddr *group, socklen_t group_len,
-                                          const struct sockaddr *source, socklen_t source_len, unsigned int ifindex,
-                                          int is_join) {
+static inline int platform_mcast_join(int sock, int family, const struct sockaddr *group, socklen_t group_len,
+                                      const struct sockaddr *source, socklen_t source_len, unsigned int ifindex) {
 #if defined(__APPLE__) || defined(__FreeBSD__)
   (void)group_len;
   if (!group) {
@@ -366,16 +353,16 @@ static inline int platform_mcast_group_op(int sock, int family, const struct soc
   }
 
   if (family == AF_INET) {
-    return platform_mcast_ipv4_legacy_group_op(sock, group, source, ifindex, is_join);
+    return platform_mcast_ipv4_legacy_join(sock, group, source, ifindex);
   }
   if (family == AF_INET6) {
-    return platform_mcast_ipv6_legacy_group_op(sock, group, source, source_len, ifindex, is_join);
+    return platform_mcast_ipv6_legacy_join(sock, group, source, source_len, ifindex);
   }
 
   errno = EAFNOSUPPORT;
   return -1;
 #else
-  return platform_mcast_modern_group_op(sock, family, group, group_len, source, source_len, ifindex, is_join);
+  return platform_mcast_modern_join(sock, family, group, group_len, source, source_len, ifindex);
 #endif
 }
 
