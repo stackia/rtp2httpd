@@ -26,7 +26,6 @@ typedef struct {
   int64_t request_time_ms;                                /* Timestamp when request was sent */
   int retry_count;                                        /* Number of retries attempted */
   uint16_t mapped_rtp_port;                               /* Discovered mapped RTP port (0=none) */
-  uint16_t mapped_rtcp_port;                              /* Discovered mapped RTCP port (0=none) */
   struct in_addr mapped_ip4;                              /* Discovered mapped IPv4 address (INADDR_ANY=none) */
   unsigned char transaction_id[STUN_TRANSACTION_ID_SIZE]; /* Transaction ID */
 } stun_state_t;

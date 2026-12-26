@@ -120,10 +120,7 @@ typedef struct {
   const char *upstream_ifname;
 
   /* Flow control state */
-  int upstream_paused; /* 1 = upstream POLLER_IN currently un-armed due to client backpressure */
-
-  /* Cleanup state */
-  int cleanup_done; /* Flag: cleanup has been completed */
+  int upstream_paused; /* 1 = upstream recv currently suspended due to client backpressure */
 } http_proxy_session_t;
 
 /* ========== FUNCTION PROTOTYPES ========== */

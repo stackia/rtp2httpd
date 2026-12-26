@@ -317,6 +317,26 @@ static char *rewrite_m3u_line(const rewrite_context_t *ctx, const char *line, si
 
 /* ========== Main M3U Rewriting Function ========== */
 
+/* Append to a growing buffer, keeping room for a terminating NUL */
+static int rewrite_append(char **buf, size_t *size, size_t *used, const char *data, size_t len) {
+  if (len >= *size - *used) {
+    size_t new_size = *size;
+    while (len >= new_size - *used)
+      new_size *= 2;
+
+    char *new_buf = realloc(*buf, new_size);
+    if (!new_buf) {
+      logger(LOG_ERROR, "Failed to grow M3U rewrite buffer");
+      return -1;
+    }
+    *buf = new_buf;
+    *size = new_size;
+  }
+  memcpy(*buf + *used, data, len);
+  *used += len;
+  return 0;
+}
+
 int rewrite_m3u_content(const rewrite_context_t *ctx, const char *input, char **output, size_t *output_size) {
   if (!ctx || !input || !output || !output_size)
     return -1;
@@ -329,17 +349,15 @@ int rewrite_m3u_content(const rewrite_context_t *ctx, const char *input, char **
     return -1;
   }
 
-  /* Estimate output size - rewritten URLs are typically longer */
-  /* Assume worst case: every line is a URL that doubles in length */
-  size_t estimated_size = input_len * 3;
-  char *result = malloc(estimated_size);
+  /* Rewritten URLs are longer than the originals */
+  size_t result_size = input_len * 3 + 1;
+  size_t result_len = 0;
+  char *result = malloc(result_size);
   if (!result) {
     logger(LOG_ERROR, "Failed to allocate M3U rewrite buffer");
     return -1;
   }
 
-  char *out_ptr = result;
-  size_t remaining = estimated_size;
   const char *line_start = input;
   const char *input_end = input + input_len;
 
@@ -355,70 +373,29 @@ int rewrite_m3u_content(const rewrite_context_t *ctx, const char *input, char **
 
     size_t line_len = (size_t)(line_end - line_start);
 
-    /* Try to rewrite this line */
     char *rewritten = rewrite_m3u_line(ctx, line_start, line_len);
+    int failed;
 
     if (rewritten) {
-      /* Use rewritten line */
-      size_t rewritten_len = strlen(rewritten);
-
-      /* Check if we need to grow the buffer */
-      while (rewritten_len + 2 > remaining) {
-        size_t used = (size_t)(out_ptr - result);
-        size_t new_size = estimated_size * 2;
-        char *new_result = realloc(result, new_size);
-        if (!new_result) {
-          free(rewritten);
-          free(result);
-          logger(LOG_ERROR, "Failed to grow M3U rewrite buffer");
-          return -1;
-        }
-        result = new_result;
-        out_ptr = result + used;
-        remaining = new_size - used;
-        estimated_size = new_size;
-      }
-
-      memcpy(out_ptr, rewritten, rewritten_len);
-      out_ptr += rewritten_len;
-      remaining -= rewritten_len;
-
-      /* Add line ending if original had one but rewritten doesn't */
-      if (line_len > 0 && line_start[line_len - 1] == '\n' &&
-          (rewritten_len == 0 || rewritten[rewritten_len - 1] != '\n')) {
-        *out_ptr++ = '\n';
-        remaining--;
-      }
-
+      failed = rewrite_append(&result, &result_size, &result_len, rewritten, strlen(rewritten));
+      /* The rewritten line comes without its line ending */
+      if (!failed && line_start[line_len - 1] == '\n')
+        failed = rewrite_append(&result, &result_size, &result_len, "\n", 1);
       free(rewritten);
     } else {
-      /* Keep original line */
-      if (line_len + 1 > remaining) {
-        size_t used = (size_t)(out_ptr - result);
-        size_t new_size = estimated_size * 2;
-        char *new_result = realloc(result, new_size);
-        if (!new_result) {
-          free(result);
-          logger(LOG_ERROR, "Failed to grow M3U rewrite buffer");
-          return -1;
-        }
-        result = new_result;
-        out_ptr = result + used;
-        remaining = new_size - used;
-        estimated_size = new_size;
-      }
-
-      memcpy(out_ptr, line_start, line_len);
-      out_ptr += line_len;
-      remaining -= line_len;
+      failed = rewrite_append(&result, &result_size, &result_len, line_start, line_len);
+    }
+    if (failed) {
+      free(result);
+      return -1;
     }
 
     line_start = line_end;
   }
 
-  *out_ptr = '\0';
+  result[result_len] = '\0';
   *output = result;
-  *output_size = (size_t)(out_ptr - result);
+  *output_size = result_len;
 
   logger(LOG_DEBUG, "M3U rewrite: %zu bytes -> %zu bytes", input_len, *output_size);
   return 0;

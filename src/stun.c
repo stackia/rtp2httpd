@@ -42,23 +42,6 @@ static void stun_gen_transaction_id(unsigned char tid[STUN_TRANSACTION_ID_SIZE])
   }
 }
 
-/**
- * Parse host[:port] string, supporting "[IPv6]:port", bracketed and bare
- * IPv6 literals, hostnames, and IPv4.
- * @param server_str Input string like "stun.miwifi.com:3478" or "[2001:db8::1]:3478"
- * @param host Output host buffer (brackets stripped)
- * @param host_size Size of host buffer
- * @param port Output port (default STUN_DEFAULT_PORT if not specified)
- * @return 0 on success, -1 on error
- */
-static int stun_parse_server(const char *server_str, char *host, size_t host_size, int *port) {
-  *port = STUN_DEFAULT_PORT;
-  if (parse_host_port(server_str, host, host_size, port) < 0) {
-    return -1;
-  }
-  return 0;
-}
-
 int stun_send_request(stun_state_t *state, int socket_fd) {
   struct addrinfo hints, *res = NULL, *rp = NULL;
   struct sockaddr_storage local_addr;
@@ -66,7 +49,7 @@ int stun_send_request(stun_state_t *state, int socket_fd) {
   int socket_family = AF_UNSPEC;
   char host[256];
   char port_str[16];
-  int port;
+  int port = STUN_DEFAULT_PORT;
   uint8_t request[STUN_HEADER_SIZE];
   ssize_t sent;
 
@@ -80,7 +63,7 @@ int stun_send_request(stun_state_t *state, int socket_fd) {
   }
 
   /* Parse server address */
-  if (stun_parse_server(config.rtsp_stun_server, host, sizeof(host), &port) < 0) {
+  if (parse_host_port(config.rtsp_stun_server, host, sizeof(host), &port) < 0) {
     logger(LOG_WARN, "STUN: Failed to parse server address: %s", config.rtsp_stun_server);
     return -1;
   }
@@ -218,7 +201,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         inet_ntop(AF_INET, &ina, ip_str, sizeof(ip_str));
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         state->mapped_ip4 = ina;
         state->in_progress = 0;
         state->completed = 1;
@@ -241,7 +223,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         }
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         state->in_progress = 0;
         state->completed = 1;
 
@@ -260,7 +241,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         uint16_t port = ((uint16_t)data[val_off + 2] << 8) | data[val_off + 3];
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         if (family == STUN_ADDR_FAMILY_IPV4) {
           /* MAPPED-ADDRESS carries the address unobfuscated */
           memcpy(&state->mapped_ip4.s_addr, data + val_off + 4, 4);
