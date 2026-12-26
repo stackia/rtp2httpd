@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDefaultConfig } from "../config";
+import { defaultConfig } from "../config";
 
 vi.hoisted(() => vi.stubGlobal("self", globalThis));
 
@@ -45,7 +45,7 @@ class FakeMediaSource extends EventTarget {
 
 function open() {
   const video = Object.assign(new EventTarget(), { currentTime: 0, src: "" }) as unknown as HTMLVideoElement;
-  const mse = createMediaSourceController(video, createDefaultConfig());
+  const mse = createMediaSourceController(video, defaultConfig);
   mse.onError = vi.fn();
   mse.open(() => {});
   const source = FakeMediaSource.current;
@@ -70,10 +70,10 @@ describe("end of stream", () => {
     "is signalled when a late audio track is rejected with %s",
     (name) => {
       const { mse, source } = open();
-      mse.appendInit("video", data(), "avc1.640028", "video/mp4");
+      mse.appendInit({ track: "video", data: data(), codec: "avc1.640028", container: "video/mp4" });
       source.buffers[0].finishAppend();
       source.audioError = name;
-      mse.appendInit("audio", data(), "flac", "audio/mp4");
+      mse.appendInit({ track: "audio", data: data(), codec: "flac", container: "audio/mp4" });
       mse.appendMedia("audio", data());
       mse.appendMedia("video", data());
       mse.appendMedia("audio", data());
@@ -89,7 +89,12 @@ describe("end of stream", () => {
   it("waits until the segments of all tracks are appended", () => {
     const { mse, source } = open();
     for (const track of ["video", "audio"] as const) {
-      mse.appendInit(track, data(), track === "video" ? "avc1.640028" : "flac", `${track}/mp4`);
+      mse.appendInit({
+        track,
+        data: data(),
+        codec: track === "video" ? "avc1.640028" : "flac",
+        container: `${track}/mp4`,
+      });
       mse.appendMedia(track, data());
     }
     mse.endOfStream();

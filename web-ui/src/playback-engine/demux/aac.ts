@@ -1,403 +1,170 @@
+import { BitReader, BitstreamError } from "../h264/bitstream";
 import { isAndroid, isFirefox } from "../utils/browser";
 import Log from "../utils/logger";
-import ExpGolomb from "./exp-golomb";
-import { type MPEG4AudioObjectTypes, MPEG4SamplingFrequencies, type MPEG4SamplingFrequencyIndex } from "./mpeg4-audio";
+import type { AudioFrame, AudioFrameFormat, AudioTrackConfig } from "./audio-frame";
 
-export class AACFrame {
-  audio_object_type!: MPEG4AudioObjectTypes;
-  sampling_freq_index!: MPEG4SamplingFrequencyIndex;
-  sampling_frequency!: number;
-  channel_config!: number;
+const SAMPLING_FREQUENCIES = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+const OBJECT_TYPE_LC = 2;
+/** Spectral band replication (HE-AAC). */
+const OBJECT_TYPE_SBR = 5;
 
-  data!: Uint8Array;
+interface AacFrame extends AudioFrame {
+  objectType: number;
+  samplingIndex: number;
+  channelConfig: number;
 }
 
-export class LOASAACFrame extends AACFrame {
-  other_data_present!: boolean;
+function createFrame(objectType: number, samplingIndex: number, channelConfig: number, data: Uint8Array): AacFrame {
+  return {
+    objectType,
+    samplingIndex,
+    channelConfig,
+    data,
+    sampleRate: SAMPLING_FREQUENCIES[samplingIndex],
+    sampleCount: 1024,
+    configKey: `aac,${objectType},${samplingIndex},${channelConfig}`,
+  };
 }
 
-export class AACADTSParser {
-  private readonly TAG: string = "AACADTSParser";
-
-  private data_!: Uint8Array;
-  private current_syncword_offset_!: number;
-  private eof_flag_!: boolean;
-  private has_last_incomplete_data!: boolean;
-
-  public constructor(data: Uint8Array) {
-    this.data_ = data;
-    this.current_syncword_offset_ = this.findNextSyncwordOffset(0);
-    if (this.eof_flag_) {
-      Log.e(this.TAG, `Could not found ADTS syncword until payload end`);
-    }
+/** Choose the AudioSpecificConfig that lets each browser follow later AAC profile changes. */
+function createConfig(frame: AacFrame): AudioTrackConfig {
+  const { samplingIndex, channelConfig } = frame;
+  // SBR doubles the sampling frequency of low-rate streams.
+  const lowRate = samplingIndex >= 6;
+  const useSbr = isFirefox ? lowRate : !isAndroid && (lowRate || channelConfig !== 1);
+  const objectType = useSbr ? OBJECT_TYPE_SBR : OBJECT_TYPE_LC;
+  const config = [
+    (objectType << 3) | (samplingIndex >>> 1),
+    ((samplingIndex & 0x01) << 7) | ((channelConfig & 0x0f) << 3),
+  ];
+  if (useSbr) {
+    const extensionIndex = lowRate ? samplingIndex - 3 : samplingIndex;
+    config[1] |= extensionIndex >>> 1;
+    config.push(((extensionIndex & 0x01) << 7) | (OBJECT_TYPE_LC << 2), 0);
   }
-
-  private findNextSyncwordOffset(syncword_offset: number): number {
-    let i = syncword_offset;
-    const data = this.data_;
-
-    while (true) {
-      if (i + 7 >= data.byteLength) {
-        this.eof_flag_ = true;
-        return data.byteLength;
-      }
-
-      // search 12-bit 0xFFF syncword
-      const syncword = ((data[i + 0] << 8) | data[i + 1]) >>> 4;
-      if (syncword === 0xfff) {
-        return i;
-      } else {
-        i++;
-      }
-    }
-  }
-
-  public readNextAACFrame(): AACFrame | null {
-    const data = this.data_;
-    let aac_frame: AACFrame | null = null;
-
-    while (aac_frame == null) {
-      if (this.eof_flag_) {
-        break;
-      }
-
-      const syncword_offset = this.current_syncword_offset_;
-      let offset = syncword_offset;
-
-      // adts_fixed_header()
-      // syncword 0xFFF: 12-bit
-      const ID = (data[offset + 1] & 0x08) >>> 3;
-      const layer = (data[offset + 1] & 0x06) >>> 1;
-      const protection_absent = data[offset + 1] & 0x01;
-      const profile = (data[offset + 2] & 0xc0) >>> 6;
-      const sampling_frequency_index = (data[offset + 2] & 0x3c) >>> 2;
-      const channel_configuration = ((data[offset + 2] & 0x01) << 2) | ((data[offset + 3] & 0xc0) >>> 6);
-
-      // adts_variable_header()
-      const aac_frame_length =
-        ((data[offset + 3] & 0x03) << 11) | (data[offset + 4] << 3) | ((data[offset + 5] & 0xe0) >>> 5);
-      const _number_of_raw_data_blocks_in_frame = data[offset + 6] & 0x03;
-
-      if (offset + aac_frame_length > this.data_.byteLength) {
-        // data not enough for extracting last sample
-        this.eof_flag_ = true;
-        this.has_last_incomplete_data = true;
-        break;
-      }
-
-      const adts_header_length = protection_absent === 1 ? 7 : 9;
-      const adts_frame_payload_length = aac_frame_length - adts_header_length;
-
-      offset += adts_header_length;
-
-      const next_syncword_offset = this.findNextSyncwordOffset(offset + adts_frame_payload_length);
-      this.current_syncword_offset_ = next_syncword_offset;
-
-      if ((ID !== 0 && ID !== 1) || layer !== 0) {
-        // invalid adts frame ?
-        continue;
-      }
-
-      const frame_data = data.subarray(offset, offset + adts_frame_payload_length);
-
-      aac_frame = new AACFrame();
-      aac_frame.audio_object_type = (profile + 1) as MPEG4AudioObjectTypes;
-      aac_frame.sampling_freq_index = sampling_frequency_index as MPEG4SamplingFrequencyIndex;
-      aac_frame.sampling_frequency = MPEG4SamplingFrequencies[sampling_frequency_index];
-      aac_frame.channel_config = channel_configuration;
-      aac_frame.data = frame_data;
-    }
-
-    return aac_frame;
-  }
-
-  public hasIncompleteData(): boolean {
-    return this.has_last_incomplete_data;
-  }
-
-  public getIncompleteData(): Uint8Array | null {
-    if (!this.has_last_incomplete_data) {
-      return null;
-    }
-
-    return this.data_.subarray(this.current_syncword_offset_);
-  }
+  return {
+    codec: `mp4a.40.${objectType}`,
+    originalCodec: `mp4a.40.${frame.objectType}`,
+    audioSampleRate: frame.sampleRate,
+    channelCount: channelConfig,
+    config,
+  };
 }
 
-export class AACLOASParser {
-  private readonly TAG: string = "AACLOASParser";
+export const ADTS_AAC: AudioFrameFormat<AacFrame> = {
+  name: "ADTS",
+  minBytes: 7,
+  isSyncWord: (data, offset) => data[offset] === 0xff && data[offset + 1] >>> 4 === 0xf,
+  parseFrame(data, offset) {
+    const layer = (data[offset + 1] >>> 1) & 0x03;
+    const headerSize = data[offset + 1] & 0x01 ? 7 : 9; // protection_absent
+    const objectType = (data[offset + 2] >>> 6) + 1;
+    const samplingIndex = (data[offset + 2] >>> 2) & 0x0f;
+    const channelConfig = ((data[offset + 2] & 0x01) << 2) | (data[offset + 3] >>> 6);
+    const size = ((data[offset + 3] & 0x03) << 11) | (data[offset + 4] << 3) | (data[offset + 5] >>> 5);
 
-  private data_!: Uint8Array;
-  private current_syncword_offset_!: number;
-  private eof_flag_!: boolean;
-  private has_last_incomplete_data!: boolean;
+    if (size < headerSize || SAMPLING_FREQUENCIES[samplingIndex] === undefined) {
+      return { size: 1 };
+    }
+    if (offset + size > data.byteLength) {
+      return "incomplete";
+    }
+    if (layer !== 0) {
+      return { size };
+    }
+    const payload = data.subarray(offset + headerSize, offset + size);
+    return { frame: createFrame(objectType, samplingIndex, channelConfig, payload), size };
+  },
+  createConfig,
+};
 
-  public constructor(data: Uint8Array) {
-    this.data_ = data;
-    this.current_syncword_offset_ = this.findNextSyncwordOffset(0);
-    if (this.eof_flag_) {
-      Log.e(this.TAG, `Could not found LOAS syncword until payload end`);
+function readLatmValue(br: BitReader): number {
+  let value = 0;
+  for (let bytes = br.u(2); bytes >= 0; bytes--) {
+    value = (value << 8) | br.u(8);
+  }
+  return value;
+}
+
+/** Read StreamMuxConfig (ISO/IEC 14496-3, table 1.42) for a single program and layer. */
+function readStreamMuxConfig(br: BitReader): Pick<AacFrame, "objectType" | "samplingIndex" | "channelConfig"> | null {
+  const unsupported = (reason: string) => {
+    Log.e("LOAS", `Unsupported StreamMuxConfig: ${reason}`);
+    return null;
+  };
+
+  const audioMuxVersion = br.u1();
+  if (audioMuxVersion && br.u1()) return unsupported("audioMuxVersionA");
+  if (audioMuxVersion) readLatmValue(br); // taraBufferFullness
+  if (!br.u1()) return unsupported("allStreamsSameTimeFraming = 0");
+  if (br.u(6)) return unsupported("multiple subframes");
+  if (br.u(4)) return unsupported("multiple programs");
+  if (br.u(3)) return unsupported("multiple layers");
+
+  // AudioSpecificConfig, whose length is only given by the newer syntax
+  const configBits = audioMuxVersion ? readLatmValue(br) : 0;
+  const configStart = br.pos;
+  const objectType = br.u(5);
+  const samplingIndex = br.u(4);
+  const channelConfig = br.u(4);
+  if (SAMPLING_FREQUENCIES[samplingIndex] === undefined) return unsupported("sampling frequency");
+  br.pos = Math.max(br.pos + 3, configStart + configBits); // GASpecificConfig
+
+  if (br.u(3)) return unsupported("frameLengthType");
+  br.u(8); // latmBufferFullness
+
+  if (br.u1()) {
+    // otherDataPresent
+    if (audioMuxVersion) {
+      readLatmValue(br);
+    } else {
+      let more: number;
+      do {
+        more = br.u1();
+        br.u(8);
+      } while (more);
     }
   }
+  if (br.u1()) br.u(8); // crcCheckSum
+  return { objectType, samplingIndex, channelConfig };
+}
 
-  private findNextSyncwordOffset(syncword_offset: number): number {
-    let i = syncword_offset;
-    const data = this.data_;
-
-    while (true) {
-      if (i + 1 >= data.byteLength) {
-        this.eof_flag_ = true;
-        return data.byteLength;
-      }
-
-      // search 12-bit 0xFFF syncword
-      const syncword = (data[i + 0] << 3) | (data[i + 1] >>> 5);
-      if (syncword === 0x2b7) {
-        return i;
-      } else {
-        i++;
-      }
+export const LOAS_AAC: AudioFrameFormat<AacFrame> = {
+  name: "LOAS",
+  minBytes: 1,
+  isSyncWord: (data, offset) => data[offset] === 0x56 && data[offset + 1] >>> 5 === 0x7,
+  parseFrame(data, offset, previous) {
+    const size = 3 + (((data[offset + 1] & 0x1f) << 8) | data[offset + 2]);
+    if (offset + size >= data.byteLength) {
+      return "incomplete";
     }
-  }
 
-  private getLATMValue(gb: ExpGolomb) {
-    const bytesForValue = gb.readBits(2);
-    let value = 0;
-    for (let i = 0; i <= bytesForValue; i++) {
-      value = value << 8;
-      value = value | gb.readByte();
-    }
-    return value;
-  }
-
-  public readNextAACFrame(privious?: LOASAACFrame): LOASAACFrame | null {
-    const data = this.data_;
-    let aac_frame: LOASAACFrame | null = null;
-
-    while (aac_frame == null) {
-      if (this.eof_flag_) {
-        break;
-      }
-
-      const syncword_offset = this.current_syncword_offset_;
-      const offset = syncword_offset;
-
-      const audioMuxLengthBytes = ((data[offset + 1] & 0x1f) << 8) | data[offset + 2];
-      if (offset + 3 + audioMuxLengthBytes >= this.data_.byteLength) {
-        // data not enough for extracting last sample
-        this.eof_flag_ = true;
-        this.has_last_incomplete_data = true;
-        break;
-      }
-
+    try {
       // AudioMuxElement(1)
-      const gb = new ExpGolomb(data.subarray(offset + 3, offset + 3 + audioMuxLengthBytes));
-      const useSameStreamMux = gb.readBool();
-      let streamMuxConfig: LOASAACFrame | null = null;
-      if (!useSameStreamMux) {
-        const audioMuxVersion = gb.readBool();
-        const audioMuxVersionA = audioMuxVersion && gb.readBool();
-        if (audioMuxVersionA) {
-          Log.e(this.TAG, "audioMuxVersionA is Not Supported");
-          gb.destroy();
-          break;
-        }
-        if (audioMuxVersion) {
-          this.getLATMValue(gb);
-        }
-        const allStreamsSameTimeFraming = gb.readBool();
-        if (!allStreamsSameTimeFraming) {
-          Log.e(this.TAG, "allStreamsSameTimeFraming zero is Not Supported");
-          gb.destroy();
-          break;
-        }
-        const numSubFrames = gb.readBits(6);
-        if (numSubFrames !== 0) {
-          Log.e(this.TAG, "more than 2 numSubFrames Not Supported");
-          gb.destroy();
-          break;
-        }
-        const numProgram = gb.readBits(4);
-        if (numProgram !== 0) {
-          Log.e(this.TAG, "more than 2 numProgram Not Supported");
-          gb.destroy();
-          break;
-        }
-        const numLayer = gb.readBits(3);
-        if (numLayer !== 0) {
-          Log.e(this.TAG, "more than 2 numLayer Not Supported");
-          gb.destroy();
-          break;
-        }
-
-        let fillBits = audioMuxVersion ? this.getLATMValue(gb) : 0;
-        const audio_object_type = gb.readBits(5);
-        fillBits -= 5;
-        const sampling_freq_index = gb.readBits(4);
-        fillBits -= 4;
-        const channel_config = gb.readBits(4);
-        fillBits -= 4;
-        gb.readBits(3);
-        fillBits -= 3; // GA Specfic Config
-        if (fillBits > 0) {
-          gb.readBits(fillBits);
-        }
-
-        const frameLengthType = gb.readBits(3);
-        if (frameLengthType === 0) {
-          gb.readByte();
-        } else {
-          Log.e(this.TAG, `frameLengthType = ${frameLengthType}. Only frameLengthType = 0 Supported`);
-          gb.destroy();
-          break;
-        }
-
-        const otherDataPresent = gb.readBool();
-        if (otherDataPresent) {
-          if (audioMuxVersion) {
-            this.getLATMValue(gb);
-          } else {
-            let otherDataLenBits = 0;
-            while (true) {
-              otherDataLenBits = otherDataLenBits << 8;
-              const otherDataLenEsc = gb.readBool();
-              const otherDataLenTmp = gb.readByte();
-              otherDataLenBits += otherDataLenTmp;
-              if (!otherDataLenEsc) {
-                break;
-              }
-            }
-            console.log(otherDataLenBits);
-          }
-        }
-
-        const crcCheckPresent = gb.readBool();
-        if (crcCheckPresent) {
-          gb.readByte();
-        }
-
-        streamMuxConfig = new LOASAACFrame();
-        streamMuxConfig.audio_object_type = audio_object_type;
-        streamMuxConfig.sampling_freq_index = sampling_freq_index;
-        streamMuxConfig.sampling_frequency = MPEG4SamplingFrequencies[streamMuxConfig.sampling_freq_index];
-        streamMuxConfig.channel_config = channel_config;
-        streamMuxConfig.other_data_present = otherDataPresent;
-      } else if (privious == null) {
-        Log.w(this.TAG, "StreamMuxConfig Missing");
-        this.current_syncword_offset_ = this.findNextSyncwordOffset(offset + 3 + audioMuxLengthBytes);
-        gb.destroy();
-        continue;
-      } else {
-        streamMuxConfig = privious;
+      const br = new BitReader(data.subarray(offset + 3, offset + size));
+      const useSameStreamMux = br.u1();
+      if (useSameStreamMux && !previous) {
+        Log.w("LOAS", "StreamMuxConfig missing");
+        return { size };
+      }
+      const config = useSameStreamMux ? previous : readStreamMuxConfig(br);
+      if (!config) {
+        return "stop";
       }
 
       let length = 0;
-      while (true) {
-        const tmp = gb.readByte();
-        length += tmp;
-        if (tmp !== 0xff) {
-          break;
-        }
-      }
-
-      const aac_data = new Uint8Array(length);
-      for (let i = 0; i < length; i++) {
-        aac_data[i] = gb.readByte();
-      }
-
-      aac_frame = new LOASAACFrame();
-      aac_frame.audio_object_type = streamMuxConfig.audio_object_type as MPEG4AudioObjectTypes;
-      aac_frame.sampling_freq_index = streamMuxConfig.sampling_freq_index as MPEG4SamplingFrequencyIndex;
-      aac_frame.sampling_frequency = MPEG4SamplingFrequencies[streamMuxConfig.sampling_freq_index];
-      aac_frame.channel_config = streamMuxConfig.channel_config;
-      aac_frame.other_data_present = streamMuxConfig.other_data_present;
-      aac_frame.data = aac_data;
-
-      this.current_syncword_offset_ = this.findNextSyncwordOffset(offset + 3 + audioMuxLengthBytes);
+      let part: number;
+      do {
+        part = br.u(8);
+        length += part;
+      } while (part === 0xff);
+      const { objectType, samplingIndex, channelConfig } = config;
+      return { frame: createFrame(objectType, samplingIndex, channelConfig, br.bytes(length)), size };
+    } catch (error) {
+      if (!(error instanceof BitstreamError)) throw error;
+      Log.w("LOAS", "Dropping a damaged frame");
+      return { size };
     }
-
-    return aac_frame;
-  }
-
-  public hasIncompleteData(): boolean {
-    return this.has_last_incomplete_data;
-  }
-
-  public getIncompleteData(): Uint8Array | null {
-    if (!this.has_last_incomplete_data) {
-      return null;
-    }
-
-    return this.data_.subarray(this.current_syncword_offset_);
-  }
-}
-
-export class AudioSpecificConfig {
-  public config!: Array<number>;
-  public sampling_rate!: number;
-  public channel_count!: number;
-  public codec_mimetype!: string;
-  public original_codec_mimetype!: string;
-
-  public constructor(frame: AACFrame) {
-    let config: Array<number> | null = null;
-
-    const original_audio_object_type = frame.audio_object_type;
-    let audio_object_type = frame.audio_object_type;
-    const sampling_index = frame.sampling_freq_index;
-    const channel_config = frame.channel_config;
-    let extension_sampling_index = 0;
-
-    if (isFirefox) {
-      // firefox: use SBR (HE-AAC) if freq less than 24kHz
-      if (sampling_index >= 6) {
-        audio_object_type = 5;
-        config = new Array(4);
-        extension_sampling_index = sampling_index - 3;
-      } else {
-        // use LC-AAC
-        audio_object_type = 2;
-        config = new Array(2);
-        extension_sampling_index = sampling_index;
-      }
-    } else if (isAndroid) {
-      // android: always use LC-AAC
-      audio_object_type = 2;
-      config = new Array(2);
-      extension_sampling_index = sampling_index;
-    } else {
-      // for other browsers, e.g. chrome...
-      // Always use HE-AAC to make it easier to switch aac codec profile
-      audio_object_type = 5;
-      extension_sampling_index = sampling_index;
-      config = new Array(4);
-
-      if (sampling_index >= 6) {
-        extension_sampling_index = sampling_index - 3;
-      } else if (channel_config === 1) {
-        // Mono channel
-        audio_object_type = 2;
-        config = new Array(2);
-        extension_sampling_index = sampling_index;
-      }
-    }
-
-    config[0] = audio_object_type << 3;
-    config[0] |= (sampling_index & 0x0f) >>> 1;
-    config[1] = (sampling_index & 0x0f) << 7;
-    config[1] |= (channel_config & 0x0f) << 3;
-    if (audio_object_type === 5) {
-      config[1] |= (extension_sampling_index & 0x0f) >>> 1;
-      config[2] = (extension_sampling_index & 0x01) << 7;
-      // extended audio object type: force to 2 (LC-AAC)
-      config[2] |= 2 << 2;
-      config[3] = 0;
-    }
-
-    this.config = config;
-    this.sampling_rate = MPEG4SamplingFrequencies[sampling_index];
-    this.channel_count = channel_config;
-    this.codec_mimetype = `mp4a.40.${audio_object_type}`;
-    this.original_codec_mimetype = `mp4a.40.${original_audio_object_type}`;
-  }
-}
+  },
+  createConfig,
+};

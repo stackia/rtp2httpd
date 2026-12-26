@@ -1,8 +1,22 @@
+import {
+  AUDIO_TRACK_ID,
+  type AudioSample,
+  type AudioTrack,
+  type AudioTrackMetadata,
+  clearTrack,
+  createTrack,
+  type DemuxTrack,
+  type TrackMetadata,
+  VIDEO_TRACK_ID,
+  type VideoSample,
+  type VideoTrack,
+  type VideoTrackMetadata,
+} from "../demux/types";
 import { H264ReferenceGuard } from "../h264/ref-guard";
 import { type AudioTranscoder, FLAC_BLOCK_SIZE } from "../transcode/mp2-transcoder";
 import { type TranscodedAudioFormat, TranscodedAudioTrack } from "../transcode/transcoded-audio-track";
 import { isFirefox } from "../utils/browser";
-import { IllegalStateException } from "../utils/exception";
+import { concatBytes } from "../utils/bytes";
 import Log from "../utils/logger";
 import {
   DEFAULT_MEDIA_SEGMENT_BATCH_DURATION_MS,
@@ -10,93 +24,48 @@ import {
   isMediaBatchReady,
   normalizeMediaBatchLimit,
 } from "./media-batch";
-import MP4 from "./mp4-generator";
+import { flacStreamInfo, generateInitSegment, generateMediaSegment, type MP4Sample } from "./mp4-generator";
 
-interface AudioSample {
-  unit: Uint8Array;
-  dts: number;
-  pts: number;
-  length: number;
-  [key: string]: unknown;
-}
+type TrackType = "audio" | "video";
 
-interface VideoUnit {
-  data: Uint8Array;
-  /** false for H.264 AnnexB payloads that need AVC length-prefixes written at remux time. */
-  lengthPrefixed?: boolean;
-}
-
-interface VideoSample {
-  units: VideoUnit[];
-  dts: number;
-  pts: number;
-  cts: number;
-  length: number;
-  isKeyframe: boolean;
-  fileposition?: number;
-  [key: string]: unknown;
-}
-
-interface DemuxTrack {
-  type: string;
-  id: number;
-  sequenceNumber: number;
-  samples: unknown[];
-  length: number;
-  [key: string]: unknown;
-}
-
-interface TrackMetadata {
-  codec: string;
-  originalCodec?: string;
-  channelCount?: number;
-  audioSampleRate?: number;
-  refSampleDuration?: number;
-  duration?: number;
-  [key: string]: unknown;
-}
-
-interface InitSegment {
-  type: string;
-  data: ArrayBufferLike;
+export interface InitSegment {
+  data: ArrayBuffer;
   codec: string;
   container: string;
-  mediaDuration?: number;
 }
 
-interface MediaSegment {
-  type: string;
-  data: ArrayBufferLike;
+export interface MediaSegment {
+  data: ArrayBuffer;
+  /** Milliseconds */
   timestampOffset?: number;
 }
 
-interface MP4SampleFlags {
-  isLeading: number;
-  dependsOn: number;
-  isDependedOn: number;
-  hasRedundancy: number;
-  isNonSync?: number;
-}
+/** Output position of one track. All times are in milliseconds. */
+class TrackState<Sample> {
+  /** Where the next sample goes while playback is continuous. */
+  nextDts: number | undefined = undefined;
+  /** Last sample of the previous batch, held back until the next one. */
+  stashedSample: Sample | null = null;
+  /** Whether a media segment was emitted since the start, a discontinuity or a codec change. */
+  segmentEmitted = false;
+  lastOriginalDts: number | undefined = undefined;
+  lastOriginalEndDts: number | undefined = undefined;
+  lastOutputEndDts: number | undefined = undefined;
+  lastOutputDuration: number | undefined = undefined;
+  durationResidual = 0;
 
-interface MP4Sample {
-  dts: number;
-  pts: number;
-  cts: number;
-  unit?: Uint8Array;
-  units?: VideoUnit[];
-  size: number;
-  duration: number;
-  originalDts: number;
-  isKeyframe?: boolean;
-  flags: MP4SampleFlags;
-}
+  takeStashed(): Sample[] {
+    const sample = this.stashedSample;
+    this.stashedSample = null;
+    return sample ? [sample] : [];
+  }
 
-interface TrackTimingState {
-  lastOriginalDts: number | undefined;
-  lastOriginalEndDts: number | undefined;
-  lastOutputEndDts: number | undefined;
-  lastOutputDuration: number | undefined;
-  durationResidual: number;
+  advance(originalDts: number, dts: number, duration: number): void {
+    this.nextDts = dts + duration;
+    this.lastOriginalDts = originalDts;
+    this.lastOriginalEndDts = originalDts + duration;
+    this.lastOutputEndDts = dts + duration;
+  }
 }
 
 interface Mp2Payload {
@@ -113,15 +82,7 @@ const MAX_QUEUED_MP2_PAYLOADS = 4096;
 /** Default for `maxAudioLagMs`: well above the multiplexing delay of a continuous stream. */
 const DEFAULT_MAX_AUDIO_LAG_MS = 3000;
 
-type InitSegmentCallback = (type: string, segment: InitSegment) => void;
-type MediaSegmentCallback = (type: string, segment: MediaSegment) => void;
-
-interface DataProducer {
-  onDataAvailable: (...args: unknown[]) => void;
-  onTrackMetadata: (...args: unknown[]) => void;
-}
-
-export interface MP4RemuxerOptions {
+interface MP4RemuxerOptions {
   mediaSegmentBatchDurationMs?: number;
   mediaSegmentBatchMaxBytes?: number;
   /**
@@ -132,105 +93,52 @@ export interface MP4RemuxerOptions {
   maxAudioLagMs?: number;
 }
 
-function writeUint32(data: Uint8Array, offset: number, value: number): void {
-  data[offset] = (value >>> 24) & 0xff;
-  data[offset + 1] = (value >>> 16) & 0xff;
-  data[offset + 2] = (value >>> 8) & 0xff;
-  data[offset + 3] = value & 0xff;
-}
-
 // Fragmented mp4 remuxer
 class MP4Remuxer {
-  TAG: string;
+  private readonly TAG = "MP4Remuxer";
 
-  private _dtsBase: number;
-  private _dtsBaseInited: boolean;
-  private _dtsBaseOffset: number;
-  private _audioDtsBase: number;
-  private _videoDtsBase: number;
-  private _audioNextDts: number | undefined;
-  private _videoNextDts: number | undefined;
-  private _audioStashedLastSample: AudioSample | null;
-  private _videoStashedLastSample: VideoSample | null;
-  private _audioTiming: TrackTimingState;
-  private _videoTiming: TrackTimingState;
-  private _videoPresentationOffset: number | undefined;
+  onInitSegment: ((type: TrackType, segment: InitSegment) => void) | null = null;
+  onMediaSegment: ((type: TrackType, segment: MediaSegment) => void) | null = null;
+
+  /** Source time (ms) that is output at 0; undefined until the first sample arrives. */
+  private _dtsBase: number | undefined = undefined;
+  private _dtsBaseOffset = 0;
+  private readonly _audio = new TrackState<AudioSample>();
+  private readonly _video = new TrackState<VideoSample>();
+  private _videoPresentationOffset: number | undefined = undefined;
   /** Presentation offset in effect before the last discontinuity, reused when timestamps turn out continuous. */
-  private _videoPresentationOffsetBeforeDiscontinuity: number | undefined;
-  private _videoInitialOutputTime: number | undefined;
+  private _videoPresentationOffsetBeforeDiscontinuity: number | undefined = undefined;
+  private _videoInitialOutputTime: number | undefined = undefined;
   /** Keeps open-GOP / spliced H.264 decodable by strict decoders (null for other codecs). */
-  private _h264Guard: H264ReferenceGuard | null;
-  private _h264GuardAvcc: Uint8Array | undefined;
+  private _h264Guard: H264ReferenceGuard | null = null;
+  private _h264GuardAvcc: Uint8Array | undefined = undefined;
   /** Set by insertDiscontinuity(); resolved against the next video sample's timestamps. */
-  private _videoDiscontinuityPending: boolean;
+  private _videoDiscontinuityPending = false;
 
-  private _audioMeta: TrackMetadata | null;
-  private _videoMeta: TrackMetadata | null;
-
-  private _onInitSegment: InitSegmentCallback | null;
-  private _onMediaSegment: MediaSegmentCallback | null;
-
-  private _mp3UseMpegAudio: boolean;
+  private _audioMeta: AudioTrackMetadata | null = null;
+  private _videoMeta: VideoTrackMetadata | null = null;
 
   /** Null until the transcoder has loaded; MP2 payloads are queued meanwhile. */
-  private _transcoder: AudioTranscoder | null;
-  private _transcodedAudio: TranscodedAudioTrack | null;
+  private _transcoder: AudioTranscoder | null = null;
+  private _transcodedAudio: TranscodedAudioTrack | null = null;
   /** Format announced by the last FLAC initialization segment. */
-  private _flacInitFormat: TranscodedAudioFormat | null;
-  private _flacSequenceNumber: number;
-  private _mp2Queue: Array<Mp2Payload | "discontinuity">;
+  private _flacInitFormat: TranscodedAudioFormat | null = null;
+  private _flacSequenceNumber = 0;
+  /** The transcoder may still hold decoder state from a previous timeline. */
+  private _mp2Queue: Array<Mp2Payload | "discontinuity"> = ["discontinuity"];
   /** Source minus output presentation time (ms) of current video; undefined until video sets it. */
-  private _videoTimelineShift: number | undefined;
+  private _videoTimelineShift: number | undefined = undefined;
   /** Source timestamp (ms) up to which MP2 audio has been output. */
   private _mp2SourceEndMs = Number.NEGATIVE_INFINITY;
   /** At the start of a spliced input, audio up to this source timestamp has been output before. */
   private _mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
-  private _tsSegmentContinuityNormalization: boolean;
-  private readonly _mediaSegmentBatchDurationMs: number;
+  private _tsSegmentContinuityNormalization = false;
   private _mediaBatching = true;
-  private _mediaSegmentBatchMaxBytes: number;
-  private _maxAudioLagMs: number;
-  private _audioMediaSegmentEmitted: boolean;
-  private _videoMediaSegmentEmitted: boolean;
+  private readonly _mediaSegmentBatchDurationMs: number;
+  private readonly _mediaSegmentBatchMaxBytes: number;
+  private readonly _maxAudioLagMs: number;
 
   constructor(options: MP4RemuxerOptions = {}) {
-    this.TAG = "MP4Remuxer";
-
-    this._dtsBase = -1;
-    this._dtsBaseInited = false;
-    this._dtsBaseOffset = 0;
-    this._audioDtsBase = Infinity;
-    this._videoDtsBase = Infinity;
-    this._audioNextDts = undefined;
-    this._videoNextDts = undefined;
-    this._audioStashedLastSample = null;
-    this._videoStashedLastSample = null;
-    this._audioTiming = this._createTrackTimingState();
-    this._videoTiming = this._createTrackTimingState();
-    this._videoPresentationOffset = undefined;
-    this._videoPresentationOffsetBeforeDiscontinuity = undefined;
-    this._videoInitialOutputTime = undefined;
-    this._h264Guard = null;
-    this._h264GuardAvcc = undefined;
-    this._videoDiscontinuityPending = false;
-
-    this._audioMeta = null;
-    this._videoMeta = null;
-
-    this._onInitSegment = null;
-    this._onMediaSegment = null;
-
-    // While only FireFox supports 'audio/mp4, codecs="mp3"', use 'audio/mpeg' for chrome, safari, ...
-    this._mp3UseMpegAudio = !isFirefox;
-
-    this._transcoder = null;
-    this._transcodedAudio = null;
-    this._flacInitFormat = null;
-    this._flacSequenceNumber = 0;
-    // The transcoder may still hold decoder state from a previous timeline.
-    this._mp2Queue = ["discontinuity"];
-    this._videoTimelineShift = undefined;
-    this._tsSegmentContinuityNormalization = false;
     this._mediaSegmentBatchDurationMs = normalizeMediaBatchLimit(
       options.mediaSegmentBatchDurationMs,
       DEFAULT_MEDIA_SEGMENT_BATCH_DURATION_MS,
@@ -240,68 +148,18 @@ class MP4Remuxer {
       DEFAULT_MEDIA_SEGMENT_BATCH_MAX_BYTES,
     );
     this._maxAudioLagMs = options.maxAudioLagMs ?? DEFAULT_MAX_AUDIO_LAG_MS;
-    this._audioMediaSegmentEmitted = false;
-    this._videoMediaSegmentEmitted = false;
   }
 
   destroy(): void {
-    this._dtsBase = -1;
-    this._dtsBaseInited = false;
+    this.onInitSegment = null;
+    this.onMediaSegment = null;
     this._transcoder = null;
     this._transcodedAudio = null;
-    this._flacInitFormat = null;
     this._mp2Queue = [];
-    this._videoTimelineShift = undefined;
-    this._tsSegmentContinuityNormalization = false;
-    this._audioMediaSegmentEmitted = false;
-    this._videoMediaSegmentEmitted = false;
-    this._audioTiming = this._createTrackTimingState();
-    this._videoTiming = this._createTrackTimingState();
-    this._videoPresentationOffset = undefined;
-    this._videoPresentationOffsetBeforeDiscontinuity = undefined;
-    this._videoInitialOutputTime = undefined;
-    this._h264Guard = null;
-    this._h264GuardAvcc = undefined;
-    this._videoDiscontinuityPending = false;
-    this._audioMeta = null;
-    this._videoMeta = null;
-    this._onInitSegment = null;
-    this._onMediaSegment = null;
-  }
-
-  bindDataSource(producer: DataProducer): this {
-    producer.onDataAvailable = this.remux.bind(this) as (...args: unknown[]) => void;
-    producer.onTrackMetadata = this._onTrackMetadataReceived.bind(this) as (...args: unknown[]) => void;
-    return this;
-  }
-
-  /* prototype: function onInitSegment(type: string, initSegment: ArrayBuffer): void
-       InitSegment: {
-           type: string,
-           data: ArrayBuffer,
-           codec: string,
-           container: string
-       }
-    */
-  get onInitSegment(): InitSegmentCallback | null {
-    return this._onInitSegment;
-  }
-
-  set onInitSegment(callback: InitSegmentCallback | null) {
-    this._onInitSegment = callback;
-  }
-
-  /* prototype: function onMediaSegment(type: string, mediaSegment: MediaSegment): void */
-  get onMediaSegment(): MediaSegmentCallback | null {
-    return this._onMediaSegment;
-  }
-
-  set onMediaSegment(callback: MediaSegmentCallback | null) {
-    this._onMediaSegment = callback;
   }
 
   insertDiscontinuity(): void {
-    this._audioNextDts = this._videoNextDts = undefined;
+    this._audio.nextDts = this._video.nextDts = undefined;
     this._videoTimelineShift = undefined;
     this.resetTranscodedAudioInput();
     if (this._videoPresentationOffset !== undefined) {
@@ -311,8 +169,8 @@ class MP4Remuxer {
     this._videoDiscontinuityPending = true;
     // Resume quickly after a seek or stream discontinuity instead of waiting
     // for a complete steady-state batch.
-    this._audioMediaSegmentEmitted = false;
-    this._videoMediaSegmentEmitted = false;
+    this._audio.segmentEmitted = false;
+    this._video.segmentEmitted = false;
   }
 
   /**
@@ -332,42 +190,31 @@ class MP4Remuxer {
     }
   }
 
-  private _createTrackTimingState(): TrackTimingState {
-    return {
-      lastOriginalDts: undefined,
-      lastOriginalEndDts: undefined,
-      lastOutputEndDts: undefined,
-      lastOutputDuration: undefined,
-      durationResidual: 0,
-    };
-  }
-
   /**
    * Map upstream timestamps onto a continuous output timeline.
-   * When `_nextDts` is set (continuous playback), always splice to it.
+   * When `nextDts` is set (continuous playback), always splice to it.
    * After a discontinuity, preserve the last timeline correction and bridge
    * forward holes so MSE stays on a continuous output timeline.
    */
   private _computeDtsCorrection(
     type: "audio" | "video",
     firstSampleOriginalDts: number,
-    nextDts: number | undefined,
-    timing: TrackTimingState,
+    track: TrackState<unknown>,
   ): number {
-    if (nextDts !== undefined) {
-      return firstSampleOriginalDts - nextDts;
+    if (track.nextDts !== undefined) {
+      return firstSampleOriginalDts - track.nextDts;
     }
 
-    if (timing.lastOriginalEndDts === undefined || timing.lastOutputEndDts === undefined) {
+    if (track.lastOriginalEndDts === undefined || track.lastOutputEndDts === undefined) {
       return firstSampleOriginalDts - this._dtsBaseOffset;
     }
 
-    const distance = firstSampleOriginalDts - timing.lastOriginalEndDts;
+    const distance = firstSampleOriginalDts - track.lastOriginalEndDts;
     const bridgedDistance = distance > 0 ? 0 : distance;
     if (bridgedDistance !== distance) {
       Log.v(this.TAG, `${type}: bridging ${Math.round(distance)}ms timestamp hole after discontinuity`);
     }
-    const expectedDts = timing.lastOutputEndDts + bridgedDistance;
+    const expectedDts = track.lastOutputEndDts + bridgedDistance;
     return firstSampleOriginalDts - expectedDts;
   }
 
@@ -377,56 +224,27 @@ class MP4Remuxer {
    * timeline break: keep the presentation mapping so open-GOP leading pictures
    * stay where they belong instead of overlapping the previous segment.
    */
-  private _continuesTrackTimeline(firstSampleOriginalDts: number, timing: TrackTimingState): boolean {
-    if (timing.lastOriginalEndDts === undefined) {
+  private _continuesTrackTimeline(firstSampleOriginalDts: number, track: TrackState<unknown>): boolean {
+    if (track.lastOriginalEndDts === undefined) {
       return false;
     }
-    const tolerance = Math.max(100, 2 * (timing.lastOutputDuration ?? 40));
-    return Math.abs(firstSampleOriginalDts - timing.lastOriginalEndDts) <= tolerance;
+    const tolerance = Math.max(100, 2 * (track.lastOutputDuration ?? 40));
+    return Math.abs(firstSampleOriginalDts - track.lastOriginalEndDts) <= tolerance;
   }
 
-  private _recordTrackTiming(timing: TrackTimingState, sample: MP4Sample): void {
-    timing.lastOriginalDts = sample.originalDts;
-    timing.lastOriginalEndDts = sample.originalDts + sample.duration;
-    timing.lastOutputEndDts = sample.dts + sample.duration;
-  }
-
-  private _dropOverlappingTrackSamples<T extends { dts: number; length: number }>(
-    samples: T[],
-    timing: TrackTimingState,
-    mdatBytes: number,
+  private _nextSampleDuration(
+    track: TrackState<unknown>,
+    refSampleDuration: number | undefined,
+    fallbackDuration: number,
   ): number {
-    if (!this._tsSegmentContinuityNormalization) {
-      return mdatBytes;
-    }
-
-    const lastOriginalDts = timing.lastOriginalDts;
-    if (lastOriginalDts === undefined) {
-      return mdatBytes;
-    }
-
-    while (samples.length > 0) {
-      const originalDts = samples[0].dts - this._dtsBase;
-      if (originalDts > lastOriginalDts) {
-        break;
-      }
-
-      const sample = samples.shift() as T;
-      mdatBytes -= sample.length;
-    }
-
-    return mdatBytes;
-  }
-
-  private _nextSampleDuration(timing: TrackTimingState, refSampleDuration: unknown, fallbackDuration: number): number {
     const reference =
-      typeof refSampleDuration === "number" && Number.isFinite(refSampleDuration) && refSampleDuration > 0
+      refSampleDuration !== undefined && Number.isFinite(refSampleDuration) && refSampleDuration > 0
         ? refSampleDuration
-        : (timing.lastOutputDuration ?? fallbackDuration);
-    const withResidual = reference + timing.durationResidual;
+        : (track.lastOutputDuration ?? fallbackDuration);
+    const withResidual = reference + track.durationResidual;
     const duration = Math.max(1, Math.round(withResidual));
-    timing.durationResidual = withResidual - duration;
-    timing.lastOutputDuration = duration;
+    track.durationResidual = withResidual - duration;
+    track.lastOutputDuration = duration;
     return duration;
   }
 
@@ -438,12 +256,13 @@ class MP4Remuxer {
     this._dtsBaseOffset = offsetMs;
   }
 
-  remux(audioTrack: DemuxTrack | null | undefined, videoTrack: DemuxTrack | null | undefined, force = false): void {
-    if (!this._onMediaSegment) {
-      throw new IllegalStateException("MP4Remuxer: onMediaSegment callback must be specificed!");
-    }
-    if (!this._dtsBaseInited) {
-      this._calculateDtsBase(audioTrack, videoTrack);
+  remux(audioTrack: AudioTrack | null, videoTrack: VideoTrack | null, force = false): void {
+    // With video present, the output timeline starts at the first emitted
+    // keyframe. Audio before that point is discarded/compressed onto this same
+    // video anchor so MSE never starts at an audio-only offset.
+    const first = videoTrack?.samples[0] ?? audioTrack?.samples[0];
+    if (first) {
+      this._dtsBase ??= first.dts - this._dtsBaseOffset;
     }
 
     const batchReady =
@@ -463,10 +282,10 @@ class MP4Remuxer {
 
     // Preserve the existing startup behavior: each track gets its first
     // fragment as soon as enough samples exist to determine a duration.
-    if (videoTrack?.samples.length && !this._videoMediaSegmentEmitted) {
+    if (videoTrack?.samples.length && !this._video.segmentEmitted) {
       this._remuxVideo(videoTrack);
     }
-    if (audioTrack?.samples.length && !this._audioMediaSegmentEmitted) {
+    if (audioTrack?.samples.length && !this._audio.segmentEmitted) {
       this._remuxAudio(audioTrack);
     }
   }
@@ -480,8 +299,8 @@ class MP4Remuxer {
   setAudioTranscoder(transcoder: AudioTranscoder): void {
     this._transcoder = transcoder;
     this._processMp2Queue();
-    if (this._videoNextDts !== undefined) {
-      this._padTranscodedAudio(this._videoNextDts);
+    if (this._video.nextDts !== undefined) {
+      this._padTranscodedAudio(this._video.nextDts);
     }
     this._emitTranscodedAudio();
   }
@@ -560,12 +379,11 @@ class MP4Remuxer {
     if (this._videoMeta) {
       return this._videoTimelineShift;
     }
-    if (!this._dtsBaseInited && ptsMs !== undefined) {
+    if (ptsMs !== undefined) {
       // Audio-only stream: the first audio starts the output timeline.
-      this._dtsBase = ptsMs - this._dtsBaseOffset;
-      this._dtsBaseInited = true;
+      this._dtsBase ??= ptsMs - this._dtsBaseOffset;
     }
-    return this._dtsBaseInited ? this._dtsBase : undefined;
+    return this._dtsBase;
   }
 
   private _ensureTranscodedAudio(format: TranscodedAudioFormat): TranscodedAudioTrack {
@@ -587,7 +405,7 @@ class MP4Remuxer {
 
   private _getTranscodedAudioStart(): number {
     // Follow audio of another codec on this track, or start together with video.
-    return this._audioTiming.lastOutputEndDts ?? this._videoInitialOutputTime ?? this._dtsBaseOffset;
+    return this._audio.lastOutputEndDts ?? this._videoInitialOutputTime ?? this._dtsBaseOffset;
   }
 
   private _padTranscodedAudio(videoEndMs: number): void {
@@ -612,23 +430,32 @@ class MP4Remuxer {
       return;
     }
     this._flacInitFormat = format;
-    const initSegment = MP4.generateInitSegment({
-      type: "audio",
-      id: 2,
-      codec: "flac",
+    this._emitInitSegment(
+      {
+        type: "audio",
+        codec: "flac",
+        originalCodec: "mp2",
+        audioSampleRate: sampleRate,
+        channelCount: channels,
+        config: flacStreamInfo(sampleRate, channels, FLAC_BLOCK_SIZE),
+      },
       // One tick per sample: block durations are exact at every sample rate.
-      timescale: sampleRate,
-      duration: 0,
-      audioSampleRate: sampleRate,
-      channelCount: channels,
-      config: MP4.flacStreamInfo(sampleRate, channels, FLAC_BLOCK_SIZE),
+      sampleRate,
+    );
+  }
+
+  private _emitInitSegment(meta: TrackMetadata, timescale = 1000): void {
+    const id = meta.type === "audio" ? AUDIO_TRACK_ID : VIDEO_TRACK_ID;
+    this.onInitSegment?.(meta.type, {
+      data: generateInitSegment({ ...meta, id, timescale }).buffer,
+      codec: meta.codec,
+      container: `${meta.type}/mp4`,
     });
-    this._onInitSegment?.("audio", {
-      type: "audio",
-      data: initSegment.buffer,
-      codec: "flac",
-      container: "audio/mp4",
-    });
+  }
+
+  private _emitMediaSegment(type: TrackType, data: Uint8Array<ArrayBuffer>, timestampOffset?: number): void {
+    this.onMediaSegment?.(type, { data: data.buffer, timestampOffset });
+    this[type === "audio" ? "_audio" : "_video"].segmentEmitted = true;
   }
 
   private _emitTranscodedAudio(force = false): void {
@@ -639,421 +466,181 @@ class MP4Remuxer {
     if (
       !force &&
       this._mediaBatching &&
-      this._audioMediaSegmentEmitted &&
+      this._audio.segmentEmitted &&
       track.pendingDurationMs < this._mediaSegmentBatchDurationMs
     ) {
       return;
     }
 
     const { frames, startSample } = track.take();
-    const samples = frames.map((unit, i) => {
-      const dts = startSample + i * FLAC_BLOCK_SIZE;
-      return {
-        dts,
-        pts: dts,
-        cts: 0,
-        unit,
-        size: unit.byteLength,
+    const samples = frames.map(
+      (frame): MP4Sample => ({
+        size: frame.byteLength,
         duration: FLAC_BLOCK_SIZE,
-        originalDts: dts,
-        flags: { isLeading: 0, dependsOn: 2, isDependedOn: 0, hasRedundancy: 0 },
-      };
-    });
-    const moof = MP4.moof({ id: 2, sequenceNumber: this._flacSequenceNumber++, samples, length: 0 }, startSample);
-    const segment = this._mergeBoxes(moof, MP4.box(MP4.types.mdat, ...frames));
+        cts: 0,
+        dependsOn: 2,
+        isDependedOn: 0,
+        isNonSync: 0,
+      }),
+    );
+    const fragment = { id: AUDIO_TRACK_ID, sequenceNumber: this._flacSequenceNumber++ };
 
     // Lets another codec on this track continue after the transcoded audio.
-    this._audioNextDts = Math.round(track.endMs);
-
-    this._onMediaSegment?.("audio", { type: "audio", data: segment.buffer });
-    this._audioMediaSegmentEmitted = true;
+    this._audio.nextDts = Math.round(track.endMs);
+    this._emitMediaSegment("audio", generateMediaSegment(fragment, startSample, samples, frames));
   }
 
-  private _configureH264Guard(metadata: TrackMetadata): void {
-    const avcc = metadata.avcc instanceof Uint8Array ? metadata.avcc : undefined;
-    if (!avcc || !metadata.codec.startsWith("avc")) {
-      this._h264Guard = null;
-      this._h264GuardAvcc = undefined;
-      return;
-    }
+  private _configureH264Guard(avcc: Uint8Array | undefined): void {
     const previous = this._h264GuardAvcc;
-    if (
-      this._h264Guard &&
-      previous &&
-      previous.byteLength === avcc.byteLength &&
-      previous.every((b, i) => b === avcc[i])
-    ) {
+    if (avcc && previous?.byteLength === avcc.byteLength && previous.every((b, i) => b === avcc[i])) {
       return;
     }
     // New codec configuration: the decoder is reinitialised, so output must
     // restart at a random access point.
-    this._h264Guard = new H264ReferenceGuard(avcc);
+    this._h264Guard = avcc ? new H264ReferenceGuard(avcc) : null;
     this._h264GuardAvcc = avcc;
   }
 
-  private _onTrackMetadataReceived(type: string, metadata: TrackMetadata): void {
-    let metabox: Uint8Array | null = null;
-
-    let container = "mp4";
-    let codec = metadata.codec;
-
-    if (type === "audio") {
-      const wasMp2 = this._audioMeta?.codec === "mp2";
-      this._audioMeta = metadata;
-      if (metadata.codec === "mp2") {
-        // The PES header announces the format so that the audio track is created
-        // together with the video track. Later changes follow the decoded audio.
-        if (!wasMp2) {
-          this._audioMediaSegmentEmitted = false;
-          this._emitFlacInitSegment({
-            sampleRate: metadata.audioSampleRate as number,
-            channels: metadata.channelCount as number,
-          });
-        }
-        return;
-      }
-      if (wasMp2) {
-        this.finishTranscodedAudio();
-        if (this._transcodedAudio) {
-          // The new codec continues here even if a discontinuity cleared the position.
-          this._audioNextDts = Math.round(this._transcodedAudio.endMs);
-        }
-        this._transcodedAudio = null;
-        this._flacInitFormat = null;
-        this.resetTranscodedAudioInput();
-      }
-      this._audioMediaSegmentEmitted = false;
-      if (metadata.codec === "mp3" && this._mp3UseMpegAudio) {
-        // 'audio/mpeg' for MP3 audio track
-        container = "mpeg";
-        codec = "";
-        metabox = new Uint8Array();
-      } else {
-        // 'audio/mp4, codecs="codec"'
-        metabox = MP4.generateInitSegment(metadata as unknown as import("./mp4-generator").MP4Meta);
-      }
-    } else if (type === "video") {
+  /** Set the format of the samples that follow. */
+  setTrackMetadata(metadata: TrackMetadata): void {
+    if (metadata.type === "video") {
       this._videoMeta = metadata;
-      this._videoMediaSegmentEmitted = false;
-      this._configureH264Guard(metadata);
-      metabox = MP4.generateInitSegment(metadata as unknown as import("./mp4-generator").MP4Meta);
-    } else {
+      this._video.segmentEmitted = false;
+      this._configureH264Guard(metadata.avcc);
+      this._emitInitSegment(metadata);
       return;
     }
 
-    // dispatch metabox (Initialization Segment)
-    if (!this._onInitSegment) {
-      throw new IllegalStateException("MP4Remuxer: onInitSegment callback must be specified!");
+    const wasMp2 = this._audioMeta?.codec === "mp2";
+    this._audioMeta = metadata;
+    if (metadata.codec === "mp2") {
+      // The PES header announces the format so that the audio track is created
+      // together with the video track. Later changes follow the decoded audio.
+      if (!wasMp2) {
+        this._audio.segmentEmitted = false;
+        this._emitFlacInitSegment({ sampleRate: metadata.audioSampleRate, channels: metadata.channelCount });
+      }
+      return;
     }
-    this._onInitSegment(type, {
-      type: type,
-      data: (metabox as Uint8Array).buffer,
-      codec: codec,
-      container: `${type}/${container}`,
-      mediaDuration: metadata.duration, // in timescale 1000 (milliseconds)
-    });
+    if (wasMp2) {
+      this.finishTranscodedAudio();
+      if (this._transcodedAudio) {
+        // The new codec continues here even if a discontinuity cleared the position.
+        this._audio.nextDts = Math.round(this._transcodedAudio.endMs);
+      }
+      this._transcodedAudio = null;
+      this._flacInitFormat = null;
+      this.resetTranscodedAudioInput();
+    }
+    this._audio.segmentEmitted = false;
+    if (this._isRawMpegAudio()) {
+      this.onInitSegment?.("audio", { data: new ArrayBuffer(0), codec: "", container: "audio/mpeg" });
+    } else {
+      this._emitInitSegment(metadata);
+    }
   }
 
-  private _calculateDtsBase(
-    audioTrack: DemuxTrack | null | undefined,
-    videoTrack: DemuxTrack | null | undefined,
-  ): void {
-    if (this._dtsBaseInited) {
-      return;
-    }
-
-    if (audioTrack?.samples?.length) {
-      this._audioDtsBase = (audioTrack.samples[0] as AudioSample).dts;
-    }
-    if (videoTrack?.samples?.length) {
-      this._videoDtsBase = (videoTrack.samples[0] as VideoSample).dts;
-    }
-
-    // With video present, the output timeline starts at the first emitted
-    // keyframe. Audio before that point is discarded/compressed onto this same
-    // video anchor so MSE never starts at an audio-only offset.
-    if (this._videoDtsBase !== Infinity) {
-      this._dtsBase = this._videoDtsBase;
-    } else {
-      this._dtsBase = this._audioDtsBase;
-    }
-    this._dtsBase -= this._dtsBaseOffset;
-    this._dtsBaseInited = true;
+  /** Only Firefox supports MP3 in MP4. Other browsers get the plain MP3 stream. */
+  private _isRawMpegAudio(): boolean {
+    return this._audioMeta?.codec === "mp3" && !isFirefox;
   }
 
   /** End of the last emitted video sample on the upstream DTS clock (ms), if any. */
   getVideoUpstreamEndDts(): number | undefined {
-    if (!this._dtsBaseInited || this._videoTiming.lastOriginalEndDts === undefined) {
-      return undefined;
-    }
-    return this._videoTiming.lastOriginalEndDts + this._dtsBase;
+    const end = this._video.lastOriginalEndDts;
+    return this._dtsBase === undefined || end === undefined ? undefined : end + this._dtsBase;
   }
 
   flushStashedSamples(): void {
-    const videoSample = this._videoStashedLastSample;
-    const audioSample = this._audioStashedLastSample;
-
-    const videoTrack: DemuxTrack = {
-      type: "video",
-      id: 1,
-      sequenceNumber: 0,
-      samples: [],
-      length: 0,
-    };
-
-    if (videoSample != null) {
-      videoTrack.samples.push(videoSample);
-      videoTrack.length = videoSample.length;
-    }
-
-    const audioTrack: DemuxTrack = {
-      type: "audio",
-      id: 2,
-      sequenceNumber: 0,
-      samples: [],
-      length: 0,
-    };
-
-    if (audioSample != null) {
-      audioTrack.samples.push(audioSample);
-      audioTrack.length = audioSample.length;
-    }
-
-    this._videoStashedLastSample = null;
-    this._audioStashedLastSample = null;
-
+    const videoTrack = createTrack(VIDEO_TRACK_ID, ...this._video.takeStashed());
+    const audioTrack = createTrack(AUDIO_TRACK_ID, ...this._audio.takeStashed());
     this._remuxVideo(videoTrack, true);
     this._remuxAudio(audioTrack, true);
     this._emitTranscodedAudio(true);
   }
 
-  private _remuxAudio(audioTrack: DemuxTrack, force?: boolean): void {
-    if (this._audioMeta == null) {
-      return;
+  /**
+   * Take the samples to output next. Unless forced, the last one stays behind,
+   * so that every batch ends with a sample that has a successor.
+   */
+  private _takeSamples<Sample extends { dts: number; length: number }>(
+    track: DemuxTrack<Sample>,
+    state: TrackState<Sample>,
+    dtsBase: number,
+    force: boolean,
+  ): Sample[] {
+    const { samples } = track;
+    if (samples.length < (force ? 1 : 2)) {
+      return [];
     }
+    clearTrack(track);
+    const last = force ? null : (samples.pop() ?? null);
+    samples.unshift(...state.takeStashed());
+    state.stashedSample = last;
 
-    const track = audioTrack;
-    const samples = track.samples as AudioSample[];
-    let firstDts = -1;
-    const refSampleDuration = this._audioMeta.refSampleDuration;
-
-    const mpegRawTrack = this._audioMeta.codec === "mp3" && this._mp3UseMpegAudio;
-    const firstSegmentAfterSeek = this._dtsBaseInited && this._audioNextDts === undefined;
-
-    if (!samples || samples.length === 0) {
-      return;
-    }
-    if (samples.length === 1 && !force) {
-      // If [sample count in current batch] === 1 && (force != true)
-      // Ignore and keep in demuxer's queue
-      return;
-    } // else if (force === true) do remux
-
-    let offset = 0;
-    let mdatbox: Uint8Array | null = null;
-    let mdatBytes = 0;
-
-    // calculate initial mdat size
-    if (mpegRawTrack) {
-      // for raw mpeg buffer
-      offset = 0;
-      mdatBytes = track.length;
-    } else {
-      // for fmp4 mdat box
-      offset = 8; // size + type
-      mdatBytes = 8 + track.length;
-    }
-
-    let lastSample: AudioSample | null = null;
-
-    // Pop the lastSample and waiting for stash
-    if (samples.length > 1 && !force) {
-      lastSample = samples.pop() as AudioSample;
-      mdatBytes -= lastSample.length;
-    }
-
-    // Insert [stashed lastSample in the previous batch] to the front
-    if (this._audioStashedLastSample != null) {
-      const sample = this._audioStashedLastSample;
-      this._audioStashedLastSample = null;
-      samples.unshift(sample);
-      mdatBytes += sample.length;
-    }
-
-    // Stash the lastSample of current batch, waiting for next batch
-    if (lastSample != null) {
-      this._audioStashedLastSample = lastSample;
-    }
-
-    mdatBytes = this._dropOverlappingTrackSamples(samples, this._audioTiming, mdatBytes);
-    if (samples.length === 0) {
-      track.samples = [];
-      track.length = 0;
-      return;
-    }
-
-    const firstSampleOriginalDts = (samples[0] as AudioSample).dts - this._dtsBase;
-
-    const dtsCorrection = this._computeDtsCorrection(
-      "audio",
-      firstSampleOriginalDts,
-      this._audioNextDts,
-      this._audioTiming,
-    );
-
-    const mp4Samples: MP4Sample[] = [];
-    let nextOutputDts = firstSampleOriginalDts - dtsCorrection;
-
-    // Correct dts for each sample, and calculate sample duration. Then output to mp4Samples
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i] as AudioSample;
-      const originalDts = sample.dts - this._dtsBase;
-
-      if (originalDts < -0.001) {
-        mdatBytes -= sample.length;
-        continue; //pass the first sample with the invalid dts
+    const { lastOriginalDts } = state;
+    if (this._tsSegmentContinuityNormalization && lastOriginalDts !== undefined) {
+      // Drop samples that the previous input had already.
+      while (samples.length > 0 && samples[0].dts - dtsBase <= lastOriginalDts) {
+        samples.shift();
       }
-
-      const dts = nextOutputDts;
-      const sampleDuration = this._nextSampleDuration(this._audioTiming, refSampleDuration, 26);
-      nextOutputDts += sampleDuration;
-
-      if (firstDts === -1) {
-        firstDts = dts;
-      }
-      mp4Samples.push({
-        dts: dts,
-        pts: dts,
-        cts: 0,
-        unit: sample.unit,
-        size: sample.unit.byteLength,
-        duration: sampleDuration,
-        originalDts: originalDts,
-        flags: {
-          isLeading: 0,
-          dependsOn: 1,
-          isDependedOn: 0,
-          hasRedundancy: 0,
-        },
-      });
     }
-
-    if (mp4Samples.length === 0) {
-      //no samples need to remux
-      track.samples = [];
-      track.length = 0;
-      return;
-    }
-
-    // allocate mdatbox
-    if (mpegRawTrack) {
-      // allocate for raw mpeg buffer
-      mdatbox = new Uint8Array(mdatBytes);
-    } else {
-      // allocate for fmp4 mdat box
-      mdatbox = new Uint8Array(mdatBytes);
-      // size field
-      mdatbox[0] = (mdatBytes >>> 24) & 0xff;
-      mdatbox[1] = (mdatBytes >>> 16) & 0xff;
-      mdatbox[2] = (mdatBytes >>> 8) & 0xff;
-      mdatbox[3] = mdatBytes & 0xff;
-      // type field (fourCC)
-      mdatbox.set(MP4.types.mdat, 4);
-    }
-
-    // Write samples into mdatbox
-    for (let i = 0; i < mp4Samples.length; i++) {
-      const unit = mp4Samples[i].unit as Uint8Array;
-      mdatbox.set(unit, offset);
-      offset += unit.byteLength;
-    }
-
-    track.samples = mp4Samples;
-    track.sequenceNumber++;
-    const latest = mp4Samples[mp4Samples.length - 1];
-    this._audioNextDts = latest.dts + latest.duration;
-    this._recordTrackTiming(this._audioTiming, latest);
-
-    let moofbox: Uint8Array;
-
-    if (mpegRawTrack) {
-      // Generate empty buffer, because useless for raw mpeg
-      moofbox = new Uint8Array();
-    } else {
-      // Generate moof for fmp4 segment
-      moofbox = MP4.moof(track as unknown as import("./mp4-generator").MP4Track, firstDts);
-    }
-
-    track.samples = [];
-    track.length = 0;
-
-    const segment: MediaSegment = {
-      type: "audio",
-      data: this._mergeBoxes(moofbox, mdatbox).buffer,
-    };
-
-    if (mpegRawTrack && firstSegmentAfterSeek) {
-      // For MPEG audio stream in MSE, if seeking occurred, before appending new buffer
-      // We need explicitly set timestampOffset to the desired point in timeline for mpeg SourceBuffer.
-      segment.timestampOffset = firstDts;
-    }
-
-    this._onMediaSegment?.("audio", segment);
-    this._audioMediaSegmentEmitted = true;
+    return samples;
   }
 
-  private _remuxVideo(videoTrack: DemuxTrack, force?: boolean): void {
-    if (this._videoMeta == null) {
+  private _remuxAudio(track: AudioTrack, force = false): void {
+    const dtsBase = this._dtsBase;
+    if (!this._audioMeta || dtsBase === undefined) {
       return;
     }
-
-    const track = videoTrack;
-    const samples = track.samples as VideoSample[];
-    let firstDts = -1;
-
-    if (!samples || samples.length === 0) {
-      return;
-    }
-    if (samples.length === 1 && !force) {
-      // If [sample count in current batch] === 1 && (force != true)
-      // Ignore and keep in demuxer's queue
-      return;
-    } // else if (force === true) do remux
-
-    let mdatBytes = 8 + videoTrack.length;
-
-    let lastSample: VideoSample | null = null;
-
-    // Pop the lastSample and waiting for stash
-    if (samples.length > 1 && !force) {
-      lastSample = samples.pop() as VideoSample;
-      mdatBytes -= lastSample.length;
-    }
-
-    // Insert [stashed lastSample in the previous batch] to the front
-    if (this._videoStashedLastSample != null) {
-      const sample = this._videoStashedLastSample;
-      this._videoStashedLastSample = null;
-      samples.unshift(sample);
-      mdatBytes += sample.length;
-    }
-
-    // Stash the lastSample of current batch, waiting for next batch
-    if (lastSample != null) {
-      this._videoStashedLastSample = lastSample;
-    }
-
-    mdatBytes = this._dropOverlappingTrackSamples(samples, this._videoTiming, mdatBytes);
+    const isFirstAfterSeek = this._audio.nextDts === undefined;
+    const samples = this._takeSamples(track, this._audio, dtsBase, force);
     if (samples.length === 0) {
-      track.samples = [];
-      track.length = 0;
+      return;
+    }
+
+    const firstOriginalDts = samples[0].dts - dtsBase;
+    const startDts = firstOriginalDts - this._computeDtsCorrection("audio", firstOriginalDts, this._audio);
+    let dts = startDts;
+    const mp4Samples: MP4Sample[] = [];
+    const units: Uint8Array[] = [];
+    for (const { unit, dts: sourceDts } of samples) {
+      const originalDts = sourceDts - dtsBase;
+      if (originalDts < -0.001) {
+        continue; // before the start of the timeline
+      }
+      const duration = this._nextSampleDuration(this._audio, this._audioMeta.refSampleDuration, 26);
+      units.push(unit);
+      mp4Samples.push({ size: unit.byteLength, duration, cts: 0, dependsOn: 1, isDependedOn: 0, isNonSync: 0 });
+      this._audio.advance(originalDts, dts, duration);
+      dts += duration;
+    }
+    if (mp4Samples.length === 0) {
+      return;
+    }
+
+    track.sequenceNumber++;
+    if (this._isRawMpegAudio()) {
+      // Plain MP3 has no timestamps: position it explicitly after a seek.
+      this._emitMediaSegment("audio", concatBytes(units), isFirstAfterSeek ? startDts : undefined);
+    } else {
+      this._emitMediaSegment("audio", generateMediaSegment(track, startDts, mp4Samples, units));
+    }
+  }
+
+  private _remuxVideo(track: VideoTrack, force = false): void {
+    const dtsBase = this._dtsBase;
+    if (!this._videoMeta || dtsBase === undefined) {
+      return;
+    }
+    const samples = this._takeSamples(track, this._video, dtsBase, force);
+    if (samples.length === 0) {
       return;
     }
 
     if (this._videoDiscontinuityPending) {
       this._videoDiscontinuityPending = false;
-      const originalDts = (samples[0] as VideoSample).dts - this._dtsBase;
-      if (!this._continuesTrackTimeline(originalDts, this._videoTiming)) {
+      if (!this._continuesTrackTimeline(samples[0].dts - dtsBase, this._video)) {
         // Real break in the coded stream: references from before it are gone.
         this._h264Guard?.requireRandomAccess();
       }
@@ -1061,157 +648,76 @@ class MP4Remuxer {
     if (this._h264Guard?.awaitingRandomAccess) {
       // Nothing before the next random access point is decodable; drop it before
       // the timeline is anchored so the random access point anchors it instead.
-      while (samples.length > 0 && !(samples[0] as VideoSample).isKeyframe) {
-        mdatBytes -= (samples.shift() as VideoSample).length;
+      while (samples.length > 0 && !samples[0].isKeyframe) {
+        samples.shift();
       }
       if (samples.length === 0) {
-        track.samples = [];
-        track.length = 0;
         return;
       }
     }
 
-    const firstSampleOriginalDts = (samples[0] as VideoSample).dts - this._dtsBase;
-    const reusePresentationOffset =
-      this._videoPresentationOffset === undefined &&
-      this._videoNextDts === undefined &&
-      this._videoPresentationOffsetBeforeDiscontinuity !== undefined &&
-      this._continuesTrackTimeline(firstSampleOriginalDts, this._videoTiming);
-
-    const dtsCorrection = this._computeDtsCorrection(
-      "video",
-      firstSampleOriginalDts,
-      this._videoNextDts,
-      this._videoTiming,
-    );
-
-    const mp4Samples: MP4Sample[] = [];
-    let nextOutputDts = firstSampleOriginalDts - dtsCorrection;
+    const firstOriginalDts = samples[0].dts - dtsBase;
+    const presentationOffsetToReuse =
+      this._video.nextDts === undefined && this._continuesTrackTimeline(firstOriginalDts, this._video)
+        ? this._videoPresentationOffsetBeforeDiscontinuity
+        : undefined;
+    const dtsCorrection = this._computeDtsCorrection("video", firstOriginalDts, this._video);
     const presentationFloor = this._videoInitialOutputTime ?? this._dtsBaseOffset;
 
-    // Correct dts for each sample, and calculate sample duration. Then output to mp4Samples
-    for (let i = 0; i < samples.length; i++) {
-      const sample = samples[i] as VideoSample;
-      const originalDts = sample.dts - this._dtsBase;
-      let isKeyframe = sample.isKeyframe;
-      let units = sample.units;
-      let size = sample.length;
-
-      const dts = nextOutputDts;
+    let dts = firstOriginalDts - dtsCorrection;
+    let startDts: number | undefined;
+    const mp4Samples: MP4Sample[] = [];
+    const outputUnits: Uint8Array[] = [];
+    for (const sample of samples) {
+      const originalDts = sample.dts - dtsBase;
       const originalPts = originalDts + sample.cts;
-      const correctedPtsBase = this._tsSegmentContinuityNormalization ? originalPts - dtsCorrection : originalPts;
-      if (this._videoPresentationOffset === undefined) {
-        this._videoPresentationOffset =
-          reusePresentationOffset && this._videoPresentationOffsetBeforeDiscontinuity !== undefined
-            ? this._videoPresentationOffsetBeforeDiscontinuity
-            : correctedPtsBase - dts;
-      }
-
-      const pts = correctedPtsBase - this._videoPresentationOffset;
+      const correctedPts = this._tsSegmentContinuityNormalization ? originalPts - dtsCorrection : originalPts;
+      this._videoPresentationOffset ??= presentationOffsetToReuse ?? correctedPts - dts;
+      const pts = correctedPts - this._videoPresentationOffset;
       if (pts < presentationFloor - 0.001) {
-        mdatBytes -= sample.length;
         continue;
       }
 
+      let { units, length, isKeyframe } = sample;
       if (this._h264Guard) {
         const guarded = this._h264Guard.process({ units, isKeyframe, pts: originalPts });
         if (!guarded) {
-          mdatBytes -= sample.length;
           continue;
         }
-        mdatBytes += guarded.length - sample.length;
-        units = guarded.units;
-        size = guarded.length;
-        isKeyframe = guarded.isKeyframe;
+        ({ units, length, isKeyframe } = guarded);
       }
 
-      if (firstDts === -1) {
-        firstDts = dts;
+      startDts ??= dts;
+      this._videoInitialOutputTime ??= dts;
+      const duration = this._nextSampleDuration(this._video, this._videoMeta.refSampleDuration, 40);
+      for (const unit of units) {
+        outputUnits.push(unit.data);
       }
-      if (this._videoInitialOutputTime === undefined) {
-        this._videoInitialOutputTime = dts;
-      }
-
-      const sampleDuration = this._nextSampleDuration(this._videoTiming, this._videoMeta?.refSampleDuration, 40);
-      nextOutputDts += sampleDuration;
-      const cts = pts - dts;
-
       mp4Samples.push({
-        dts: dts,
-        pts: pts,
-        cts: cts,
-        units: units,
-        size: size,
-        isKeyframe: isKeyframe,
-        duration: sampleDuration,
-        originalDts: originalDts,
-        flags: {
-          isLeading: 0,
-          dependsOn: isKeyframe ? 2 : 1,
-          isDependedOn: isKeyframe ? 1 : 0,
-          hasRedundancy: 0,
-          isNonSync: isKeyframe ? 0 : 1,
-        },
+        size: length,
+        duration,
+        cts: pts - dts,
+        dependsOn: isKeyframe ? 2 : 1,
+        isDependedOn: isKeyframe ? 1 : 0,
+        isNonSync: isKeyframe ? 0 : 1,
       });
+      this._video.advance(originalDts, dts, duration);
+      dts += duration;
     }
-
-    if (mp4Samples.length === 0) {
-      track.samples = [];
-      track.length = 0;
+    if (startDts === undefined) {
       return;
     }
 
-    const latest = mp4Samples[mp4Samples.length - 1];
-    this._videoNextDts = latest.dts + latest.duration;
-    this._recordTrackTiming(this._videoTiming, latest);
-
-    track.samples = mp4Samples;
     track.sequenceNumber++;
-
-    const moofbox = MP4.moof(track as unknown as import("./mp4-generator").MP4Track, firstDts);
-    track.samples = [];
-    track.length = 0;
-
-    const segment = new Uint8Array(moofbox.byteLength + mdatBytes);
-    segment.set(moofbox, 0);
-    let offset = moofbox.byteLength;
-    writeUint32(segment, offset, mdatBytes);
-    segment.set(MP4.types.mdat, offset + 4);
-    offset += 8;
-
-    for (const sample of mp4Samples) {
-      const units = sample.units as VideoUnit[];
-      for (const unit of units) {
-        const data = unit.data;
-        if (unit.lengthPrefixed === false) {
-          writeUint32(segment, offset, data.byteLength);
-          offset += 4;
-        }
-        segment.set(data, offset);
-        offset += data.byteLength;
-      }
-    }
-
-    this._onMediaSegment?.("video", {
-      type: "video",
-      data: segment.buffer,
-    });
-    this._videoMediaSegmentEmitted = true;
+    this._emitMediaSegment("video", generateMediaSegment(track, startDts, mp4Samples, outputUnits, true));
 
     if (this._videoPresentationOffset !== undefined) {
       this._videoTimelineShift =
-        this._dtsBase + this._videoPresentationOffset + (this._tsSegmentContinuityNormalization ? dtsCorrection : 0);
+        dtsBase + this._videoPresentationOffset + (this._tsSegmentContinuityNormalization ? dtsCorrection : 0);
     }
     this._processMp2Queue();
-    this._padTranscodedAudio(this._videoNextDts);
+    this._padTranscodedAudio(dts);
     this._emitTranscodedAudio();
-  }
-
-  private _mergeBoxes(moof: Uint8Array, mdat: Uint8Array): Uint8Array {
-    const result = new Uint8Array(moof.byteLength + mdat.byteLength);
-    result.set(moof, 0);
-    result.set(mdat, moof.byteLength);
-    return result;
   }
 }
 

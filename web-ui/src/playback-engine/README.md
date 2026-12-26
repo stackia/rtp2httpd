@@ -6,7 +6,7 @@ This directory contains the media playback engine used by the web player. Its pu
 
 - `backends/`: public MSE and Native backend implementations behind the shared `PlaybackBackend` contract.
 - `mse/`: private MSE playback controller, MediaSource integration, and live-sync policy.
-- `timeline/`: wall-clock mapping shared by the engine and player UI.
+- `timeline/`: wall-clock mapping shared by the engine and player UI, and buffered-range helpers.
 - `worker/`: transmux worker protocol, source scheduling, and pipeline orchestration.
 - `demux/`, `remux/`, `hls/`, and `io/`: transport and container processing used by the MSE backend.
 - `transcode/`: MP2 transcoding to FLAC, for audio that browsers cannot decode.

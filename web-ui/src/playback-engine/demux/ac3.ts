@@ -1,24 +1,14 @@
-import Log from "../utils/logger";
-import ExpGolomb from "./exp-golomb";
+import type { AudioFrame, AudioFrameFormat } from "./audio-frame";
 
-export class AC3Frame {
-  sampling_frequency!: number;
-  sampling_rate_code!: number;
-  bit_stream_identification!: number;
-  bit_stream_mode!: number;
-  low_frequency_effects_channel_on!: number;
-  frame_size_code!: number;
-  frame_size!: number;
-  bitrate!: number;
-  channel_count!: number;
-  channel_mode!: number;
+const SAMPLING_FREQUENCIES = [48000, 44100, 32000];
+const HALF_SAMPLING_FREQUENCIES = [24000, 22050, 16000];
+const EAC3_BLOCKS_PER_FRAME = [1, 2, 3, 6];
+const SAMPLES_PER_BLOCK = 256;
+/** Full-bandwidth channels by channel mode (acmod). */
+const CHANNEL_COUNTS = [2, 1, 2, 3, 3, 4, 4, 5];
 
-  data!: Uint8Array;
-}
-
-const AC3_SAMPLING_FREQUENCIES = [48000, 44100, 32000] as const;
-
-const frame_size_code_table = [
+/** Frame sizes in 16-bit words by sampling rate code and frame size code. */
+const FRAME_SIZE_WORDS = [
   [
     64, 64, 80, 80, 96, 96, 112, 112, 128, 128, 160, 160, 192, 192, 224, 224, 256, 256, 320, 320, 384, 384, 448, 448,
     512, 512, 640, 640, 768, 768, 896, 896, 1024, 1024, 1152, 1152, 1280, 1280,
@@ -33,333 +23,112 @@ const frame_size_code_table = [
   ],
 ];
 
-export class AC3Parser {
-  private readonly TAG: string = "AC3Parser";
-
-  private data_!: Uint8Array;
-  private current_syncword_offset_!: number;
-  private eof_flag_ = false;
-  private has_last_incomplete_data = false;
-
-  public constructor(data: Uint8Array) {
-    this.data_ = data;
-    this.current_syncword_offset_ = this.findNextSyncwordOffset(0);
-    if (this.eof_flag_) {
-      Log.e(this.TAG, `Could not found AC3 syncword until payload end`);
-    }
-  }
-
-  private findNextSyncwordOffset(syncword_offset: number): number {
-    let i = syncword_offset;
-    const data = this.data_;
-
-    while (true) {
-      if (i + 7 >= data.byteLength) {
-        this.eof_flag_ = true;
-        return data.byteLength;
-      }
-
-      // search 16-bit 0x0B77 syncword
-      const syncword = (data[i + 0] << 8) | (data[i + 1] << 0);
-      if (syncword === 0x0b77) {
-        return i;
-      } else {
-        i++;
-      }
-    }
-  }
-
-  public readNextAC3Frame(): AC3Frame | null {
-    const data = this.data_;
-    let ac3_frame: AC3Frame | null = null;
-
-    while (ac3_frame == null) {
-      if (this.eof_flag_) {
-        break;
-      }
-
-      const syncword_offset = this.current_syncword_offset_;
-      const offset = syncword_offset;
-
-      const sampling_rate_code = data[offset + 4] >> 6;
-      const sampling_frequency = AC3_SAMPLING_FREQUENCIES[sampling_rate_code];
-      const frame_size_code = data[offset + 4] & 0x3f;
-      const frame_size_words = frame_size_code_table[sampling_rate_code]?.[frame_size_code];
-      const frame_size = frame_size_words !== undefined ? frame_size_words * 2 : NaN;
-
-      if (sampling_frequency === undefined || !Number.isFinite(frame_size)) {
-        this.current_syncword_offset_ = this.findNextSyncwordOffset(offset + 2);
-        continue;
-      }
-
-      if (Number.isNaN(frame_size) || offset + frame_size > this.data_.byteLength) {
-        // data not enough for extracting last sample
-        this.eof_flag_ = true;
-        this.has_last_incomplete_data = true;
-        break;
-      }
-
-      const next_syncword_offset = this.findNextSyncwordOffset(offset + frame_size);
-      this.current_syncword_offset_ = next_syncword_offset;
-
-      const bit_stream_identification = data[offset + 5] >> 3;
-      const bit_stream_mode = data[offset + 5] & 0x07;
-
-      const channel_mode = data[offset + 6] >> 5;
-
-      let lfe_skip = 0;
-      if ((channel_mode & 0x01) !== 0 && channel_mode !== 1) {
-        lfe_skip += 2;
-      }
-      if ((channel_mode & 0x04) !== 0) {
-        lfe_skip += 2;
-      }
-      if (channel_mode === 0x02) {
-        lfe_skip += 2;
-      }
-
-      const low_frequency_effects_channel_on =
-        (((data[offset + 6] << 8) | (data[offset + 7] << 0)) >> (12 - lfe_skip)) & 0x01;
-
-      const channel_count = [2, 1, 2, 3, 3, 4, 4, 5][channel_mode] + low_frequency_effects_channel_on;
-
-      ac3_frame = new AC3Frame();
-      ac3_frame.sampling_frequency = sampling_frequency;
-      ac3_frame.sampling_rate_code = sampling_rate_code;
-      ac3_frame.channel_count = channel_count;
-      ac3_frame.channel_mode = channel_mode;
-      ac3_frame.bit_stream_identification = bit_stream_identification;
-      ac3_frame.low_frequency_effects_channel_on = low_frequency_effects_channel_on;
-      ac3_frame.bit_stream_mode = bit_stream_mode;
-      ac3_frame.frame_size_code = frame_size_code;
-      ac3_frame.frame_size = frame_size;
-      ac3_frame.bitrate = Math.round((frame_size * 8 * sampling_frequency) / 1536);
-      ac3_frame.data = data.subarray(offset, offset + frame_size);
-    }
-
-    return ac3_frame;
-  }
-
-  public hasIncompleteData(): boolean {
-    return this.has_last_incomplete_data;
-  }
-
-  public getIncompleteData(): Uint8Array | null {
-    if (!this.has_last_incomplete_data) {
-      return null;
-    }
-
-    return this.data_.subarray(this.current_syncword_offset_);
-  }
-}
-export class AC3Config {
-  public config!: Array<number>;
-  public sampling_rate!: number;
-  public bit_stream_identification!: number;
-  public bit_stream_mode!: number;
-  public low_frequency_effects_channel_on!: number;
-  public channel_count!: number;
-  public channel_mode!: number;
-  public bitrate!: number;
-  public codec_mimetype!: string;
-  public original_codec_mimetype!: string;
-
-  public constructor(frame: AC3Frame) {
-    const config = [
-      (frame.sampling_rate_code << 6) | (frame.bit_stream_identification << 1) | (frame.bit_stream_mode >> 2),
-      ((frame.bit_stream_mode & 0x03) << 6) |
-        (frame.channel_mode << 3) |
-        (frame.low_frequency_effects_channel_on << 2) |
-        (frame.frame_size_code >> 4),
-      (frame.frame_size_code << 4) & 0xe0,
-    ];
-
-    this.config = config;
-    this.sampling_rate = frame.sampling_frequency;
-    this.bit_stream_identification = frame.bit_stream_identification;
-    this.bit_stream_mode = frame.bit_stream_mode;
-    this.low_frequency_effects_channel_on = frame.low_frequency_effects_channel_on;
-    this.channel_count = frame.channel_count;
-    this.channel_mode = frame.channel_mode;
-    this.bitrate = frame.bitrate;
-    this.codec_mimetype = "ac-3";
-    this.original_codec_mimetype = "ac-3";
-  }
+interface DolbyFrame extends AudioFrame {
+  channelCount: number;
+  bitrate: number;
+  /** Payload of the dac3 / dec3 box. */
+  config: number[];
 }
 
-const EAC3_SAMPLING_FREQUENCIES = [48000, 44100, 32000] as const;
-const EAC3_HALF_SAMPLING_FREQUENCIES = [24000, 22050, 16000] as const;
-const EAC3_BLOCKS_PER_SYNCFRAME = [1, 2, 3, 6] as const;
+const isSyncWord = (data: Uint8Array, offset: number) => data[offset] === 0x0b && data[offset + 1] === 0x77;
 
-export class EAC3Frame {
-  sampling_frequency!: number;
-  sampling_rate_code!: number;
-  bit_stream_identification!: number;
-  low_frequency_effects_channel_on!: number;
-  num_blks!: number;
-  frame_size!: number;
-  bitrate!: number;
-  channel_count!: number;
-  channel_mode!: number;
-
-  data!: Uint8Array;
+function createConfig(codec: string) {
+  return ({ sampleRate, channelCount, config, bitrate }: DolbyFrame) => ({
+    codec,
+    originalCodec: codec,
+    audioSampleRate: sampleRate,
+    channelCount,
+    config,
+    bitrate,
+  });
 }
-export class EAC3Parser {
-  private readonly TAG: string = "EAC3Parser";
 
-  private data_!: Uint8Array;
-  private current_syncword_offset_!: number;
-  private eof_flag_ = false;
-  private has_last_incomplete_data = false;
-
-  public constructor(data: Uint8Array) {
-    this.data_ = data;
-    this.current_syncword_offset_ = this.findNextSyncwordOffset(0);
-    if (this.eof_flag_) {
-      Log.e(this.TAG, `Could not found AC3 syncword until payload end`);
+export const AC3: AudioFrameFormat<DolbyFrame> = {
+  name: "AC-3",
+  minBytes: 7,
+  isSyncWord,
+  parseFrame(data, offset) {
+    const rateCode = data[offset + 4] >> 6;
+    const sizeCode = data[offset + 4] & 0x3f;
+    const sizeWords = FRAME_SIZE_WORDS[rateCode]?.[sizeCode];
+    if (sizeWords === undefined) {
+      return { size: 2 };
     }
-  }
-
-  private findNextSyncwordOffset(syncword_offset: number): number {
-    let i = syncword_offset;
-    const data = this.data_;
-
-    while (true) {
-      if (i + 7 >= data.byteLength) {
-        this.eof_flag_ = true;
-        return data.byteLength;
-      }
-
-      // search 16-bit 0x0B77 syncword
-      const syncword = (data[i + 0] << 8) | (data[i + 1] << 0);
-      if (syncword === 0x0b77) {
-        return i;
-      } else {
-        i++;
-      }
-    }
-  }
-
-  public readNextEAC3Frame(): EAC3Frame | null {
-    const data = this.data_;
-    let eac3_frame: EAC3Frame | null = null;
-
-    while (eac3_frame == null) {
-      if (this.eof_flag_) {
-        break;
-      }
-
-      const syncword_offset = this.current_syncword_offset_;
-      const offset = syncword_offset;
-
-      const gb = new ExpGolomb(data.subarray(offset + 2));
-
-      gb.readBits(2); // stream_type
-      gb.readBits(3); // sub_stream_id
-      const frame_size = (gb.readBits(11) + 1) << 1;
-      const sampling_rate_code = gb.readBits(2);
-      let sampling_frequency: number | null = null;
-      let num_blocks_code: number | null = null;
-      if (sampling_rate_code === 0x03) {
-        const half_sampling_rate_code = gb.readBits(2);
-        sampling_frequency = EAC3_HALF_SAMPLING_FREQUENCIES[half_sampling_rate_code] ?? null;
-        num_blocks_code = 3;
-      } else {
-        sampling_frequency = EAC3_SAMPLING_FREQUENCIES[sampling_rate_code] ?? null;
-        num_blocks_code = gb.readBits(2);
-      }
-
-      if (
-        sampling_frequency === null ||
-        num_blocks_code === null ||
-        EAC3_BLOCKS_PER_SYNCFRAME[num_blocks_code] === undefined
-      ) {
-        gb.destroy();
-        this.current_syncword_offset_ = this.findNextSyncwordOffset(offset + 2);
-        continue;
-      }
-
-      const channel_mode = gb.readBits(3);
-      const low_frequency_effects_channel_on = gb.readBits(1);
-      const bit_stream_identification = gb.readBits(5);
-
-      if (offset + frame_size > this.data_.byteLength) {
-        // data not enough for extracting last sample
-        this.eof_flag_ = true;
-        this.has_last_incomplete_data = true;
-        break;
-      }
-
-      const next_syncword_offset = this.findNextSyncwordOffset(offset + frame_size);
-      this.current_syncword_offset_ = next_syncword_offset;
-
-      const channel_count = [2, 1, 2, 3, 3, 4, 4, 5][channel_mode] + low_frequency_effects_channel_on;
-
-      gb.destroy();
-
-      eac3_frame = new EAC3Frame();
-      eac3_frame.sampling_frequency = sampling_frequency;
-      eac3_frame.channel_count = channel_count;
-      eac3_frame.channel_mode = channel_mode;
-      eac3_frame.bit_stream_identification = bit_stream_identification;
-      eac3_frame.low_frequency_effects_channel_on = low_frequency_effects_channel_on;
-      eac3_frame.frame_size = frame_size;
-      eac3_frame.sampling_rate_code = sampling_rate_code;
-      eac3_frame.num_blks = EAC3_BLOCKS_PER_SYNCFRAME[num_blocks_code];
-      eac3_frame.bitrate = Math.round((frame_size * 8 * sampling_frequency) / (256 * eac3_frame.num_blks));
-      eac3_frame.data = data.subarray(offset, offset + frame_size);
+    const size = sizeWords * 2;
+    if (offset + size > data.byteLength) {
+      return "incomplete";
     }
 
-    return eac3_frame;
-  }
+    const sampleRate = SAMPLING_FREQUENCIES[rateCode];
+    const sampleCount = 6 * SAMPLES_PER_BLOCK;
+    const streamId = data[offset + 5] >> 3;
+    const streamMode = data[offset + 5] & 0x07;
+    const channelMode = data[offset + 6] >> 5;
+    // The LFE flag follows optional 2-bit mix levels.
+    let mixLevelBits = 0;
+    if (channelMode & 0x01 && channelMode !== 1) mixLevelBits += 2;
+    if (channelMode & 0x04) mixLevelBits += 2;
+    if (channelMode === 2) mixLevelBits += 2;
+    const lfe = (((data[offset + 6] << 8) | data[offset + 7]) >> (12 - mixLevelBits)) & 0x01;
 
-  public hasIncompleteData(): boolean {
-    return this.has_last_incomplete_data;
-  }
+    return {
+      size,
+      frame: {
+        data: data.subarray(offset, offset + size),
+        sampleRate,
+        sampleCount,
+        configKey: `ac-3,${rateCode},${streamId},${streamMode},${channelMode},${lfe}`,
+        channelCount: CHANNEL_COUNTS[channelMode] + lfe,
+        bitrate: Math.round((size * 8 * sampleRate) / sampleCount),
+        config: [
+          (rateCode << 6) | (streamId << 1) | (streamMode >> 2),
+          ((streamMode & 0x03) << 6) | (channelMode << 3) | (lfe << 2) | (sizeCode >> 4),
+          (sizeCode << 4) & 0xe0,
+        ],
+      },
+    };
+  },
+  createConfig: createConfig("ac-3"),
+};
 
-  public getIncompleteData(): Uint8Array | null {
-    if (!this.has_last_incomplete_data) {
-      return null;
+export const EAC3: AudioFrameFormat<DolbyFrame> = {
+  name: "E-AC-3",
+  minBytes: 7,
+  isSyncWord,
+  parseFrame(data, offset) {
+    const size = ((((data[offset + 2] & 0x07) << 8) | data[offset + 3]) + 1) * 2;
+    const rateCode = data[offset + 4] >> 6;
+    // Half sampling rates use the field of the block count, which is then 6.
+    const secondCode = (data[offset + 4] >> 4) & 0x03;
+    const halfRate = rateCode === 3;
+    const sampleRate = halfRate ? HALF_SAMPLING_FREQUENCIES[secondCode] : SAMPLING_FREQUENCIES[rateCode];
+    if (sampleRate === undefined) {
+      return { size: 2 };
+    }
+    if (offset + size > data.byteLength) {
+      return "incomplete";
     }
 
-    return this.data_.subarray(this.current_syncword_offset_);
-  }
-}
-export class EAC3Config {
-  public config!: Array<number>;
-  public sampling_rate!: number;
-  public bit_stream_identification!: number;
-  public num_blks!: number;
-  public low_frequency_effects_channel_on!: number;
-  public channel_count!: number;
-  public channel_mode!: number;
-  public bitrate!: number;
-  public codec_mimetype!: string;
-  public original_codec_mimetype!: string;
+    const blocks = halfRate ? 6 : EAC3_BLOCKS_PER_FRAME[secondCode];
+    const sampleCount = blocks * SAMPLES_PER_BLOCK;
+    const channelMode = (data[offset + 4] >> 1) & 0x07;
+    const lfe = data[offset + 4] & 0x01;
+    const streamId = data[offset + 5] >> 3;
+    const dataRate = Math.min(0x1fff, Math.ceil((size * 8 * sampleRate) / (sampleCount * 1000)));
 
-  public constructor(frame: EAC3Frame) {
-    const data_rate = Math.min(
-      0x1fff,
-      Math.ceil((frame.frame_size * 8 * frame.sampling_frequency) / (frame.num_blks * 256 * 1000)),
-    );
-
-    const config = [
-      (data_rate >> 5) & 0xff,
-      (data_rate & 0x1f) << 3, // num_ind_sub = zero
-      (frame.sampling_rate_code << 6) | (frame.bit_stream_identification << 1) | (0 << 0),
-      (0 << 7) | (0 << 4) | (frame.channel_mode << 1) | (frame.low_frequency_effects_channel_on << 0),
-      (0 << 5) | (0 << 1) | (0 << 0),
-    ];
-
-    this.config = config;
-    this.sampling_rate = frame.sampling_frequency;
-    this.bit_stream_identification = frame.bit_stream_identification;
-    this.num_blks = frame.num_blks;
-    this.low_frequency_effects_channel_on = frame.low_frequency_effects_channel_on;
-    this.channel_count = frame.channel_count;
-    this.channel_mode = frame.channel_mode;
-    this.bitrate = frame.bitrate;
-    this.codec_mimetype = "ec-3";
-    this.original_codec_mimetype = "ec-3";
-  }
-}
+    return {
+      size,
+      frame: {
+        data: data.subarray(offset, offset + size),
+        sampleRate,
+        sampleCount,
+        configKey: `ec-3,${sampleRate},${streamId},${blocks},${channelMode},${lfe}`,
+        channelCount: CHANNEL_COUNTS[channelMode] + lfe,
+        bitrate: Math.round((size * 8 * sampleRate) / sampleCount),
+        // One independent substream without dependent ones
+        config: [dataRate >> 5, (dataRate & 0x1f) << 3, (rateCode << 6) | (streamId << 1), (channelMode << 1) | lfe, 0],
+      },
+    };
+  },
+  createConfig: createConfig("ec-3"),
+};

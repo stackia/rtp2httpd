@@ -4,11 +4,8 @@ import { createNativePlaybackBackend } from "./backends/native-playback-backend"
 import type { PlayerConfig } from "./config";
 import type { PlaybackBackend } from "./types";
 
-export { createMSEPlaybackBackend, isMSEPlaybackSupported } from "./backends/mse-playback-backend";
-export { createNativePlaybackBackend } from "./backends/native-playback-backend";
-export type { PlayerConfig } from "./config";
+export { isMSEPlaybackSupported } from "./backends/mse-playback-backend";
 export { defaultConfig } from "./config";
-export type { PlayerErrorDetail } from "./errors";
 export { PlayerErrors } from "./errors";
 export {
   createVideoRenderPipeline,
@@ -17,13 +14,8 @@ export {
   type VideoRenderPipeline,
 } from "./render";
 export type {
-  LiveSessionAnchor,
   PlaybackBackend,
-  PlaybackBackendKind,
-  PlaybackBackendState,
-  PlayerDynamicRange,
   PlayerError,
-  PlayerEventMap,
   PlayerMediaInfo,
   PlayerRenderState,
   PlayerSegment,

@@ -8,8 +8,6 @@
  */
 
 export interface RenderParams {
-  /** Source frame width in pixels. */
-  width: number;
   /** Source frame height in pixels. */
   height: number;
   /** Which field to keep: 0 = top field (even lines), 1 = bottom field (odd lines). */
@@ -27,12 +25,6 @@ export interface RenderParams {
    * interpolation of the current frame.
    */
   spatialOnly: boolean;
-  /**
-   * Whether `textures[0]` is a raw DOM video upload (needs a Y-flip to match
-   * WebGL's bottom-left origin). Framebuffer-backed inputs (bwdif output,
-   * earlier enhancement passes) are already in native orientation.
-   */
-  flipY: boolean;
 }
 
 export interface VideoFilter {
@@ -54,7 +46,7 @@ export interface VideoFilter {
   destroy(gl: WebGL2RenderingContext): void;
 }
 
-export type FilterFactory = () => VideoFilter;
+type FilterFactory = () => VideoFilter;
 
 const registry = new Map<string, FilterFactory>();
 

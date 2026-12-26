@@ -1,6 +1,6 @@
 import { BitReader, escapeRbsp, findRbspStopBit, unescapeRbsp } from "./bitstream";
 
-export const SEI_RECOVERY_POINT = 6;
+const SEI_RECOVERY_POINT = 6;
 
 interface SeiMessage {
   type: number;

@@ -9,10 +9,10 @@ import {
 } from "./bitstream";
 import type { H264Pps, H264Sps } from "./params";
 
-export const SLICE_P = 0;
-export const SLICE_B = 1;
+const SLICE_P = 0;
+const SLICE_B = 1;
 export const SLICE_I = 2;
-export const SLICE_SP = 3;
+const SLICE_SP = 3;
 export const SLICE_SI = 4;
 
 export const NAL_SLICE = 1;
@@ -49,8 +49,6 @@ export interface H264SliceHeader {
   redundantPicCnt: number;
   numRefIdxActive: [number, number];
   rplm: [RplmOp[] | null, RplmOp[] | null];
-  hasPredWeightTable: boolean;
-  noOutputOfPriorPics: boolean;
   longTermReference: boolean;
   adaptiveRefPicMarking: boolean;
   mmco: MmcoOp[];
@@ -58,7 +56,6 @@ export interface H264SliceHeader {
   pos: {
     frameNum: number;
     afterFieldFlags: number;
-    afterIdrPicId: number;
     pocLsb: number;
     afterPoc: number;
     rplmStart: number;
@@ -69,7 +66,7 @@ export interface H264SliceHeader {
   };
 }
 
-export type ParamLookup = {
+type ParamLookup = {
   sps: (id: number) => H264Sps | undefined;
   pps: (id: number) => H264Pps | undefined;
 };
@@ -162,7 +159,6 @@ export function parseSliceHeader(
     if (nalType === NAL_IDR) {
       idrPicId = br.ue();
     }
-    const afterIdrPicId = br.pos;
     let pocLsb: number | undefined;
     const pocLsbPos = br.pos;
     if (sps.pocType === 0) {
@@ -214,23 +210,20 @@ export function parseSliceHeader(
       }
     }
     const rplmEnd = br.pos;
-    let hasPredWeightTable = false;
     if (
       (pps.weightedPred && (sliceType === SLICE_P || sliceType === SLICE_SP)) ||
       (pps.weightedBipredIdc === 1 && sliceType === SLICE_B)
     ) {
       skipPredWeightTable(br, sps, sliceType, l0, l1);
-      hasPredWeightTable = true;
     }
     const nalRefIdc = (nal[0] >> 5) & 3;
     const drpmStart = br.pos;
-    let noOutputOfPriorPics = false;
     let longTermReference = false;
     let adaptiveRefPicMarking = false;
     const mmco: MmcoOp[] = [];
     if (nalRefIdc !== 0) {
       if (nalType === NAL_IDR) {
-        noOutputOfPriorPics = br.u1() === 1;
+        br.u1(); // no_output_of_prior_pics_flag
         longTermReference = br.u1() === 1;
       } else {
         adaptiveRefPicMarking = br.u1() === 1;
@@ -306,15 +299,12 @@ export function parseSliceHeader(
       redundantPicCnt,
       numRefIdxActive: [l0, l1],
       rplm: [rplm0, rplm1],
-      hasPredWeightTable,
-      noOutputOfPriorPics,
       longTermReference,
       adaptiveRefPicMarking,
       mmco,
       pos: {
         frameNum: frameNumPos,
         afterFieldFlags,
-        afterIdrPicId,
         pocLsb: pocLsbPos,
         afterPoc,
         rplmStart,

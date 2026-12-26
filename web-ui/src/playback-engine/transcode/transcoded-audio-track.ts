@@ -27,7 +27,7 @@ export interface TranscodedAudioFormat {
   channels: number;
 }
 
-export interface TranscodedAudioFrames {
+interface TranscodedAudioFrames {
   frames: Uint8Array[];
   /** Output position of the first frame, in samples. */
   startSample: number;

@@ -97,7 +97,6 @@ describe("parseSliceHeader", () => {
         slice({ sliceType, frameNum: 5, pocLsb: 10, mmco: [{ op: 1, diffMinus1: 2 }] }),
         params,
       );
-      expect(h?.hasPredWeightTable).toBe(true);
       expect(h?.mmco).toEqual([{ op: 1, diffMinus1: 2 }]);
     }
   });
@@ -226,7 +225,6 @@ describe("rewriteSliceHeader", () => {
           bottomField: false,
           idrPicId: 3,
           pocLsb: 0,
-          noOutputOfPriorPics: false,
           longTermReference: false,
           mmco: [],
         });

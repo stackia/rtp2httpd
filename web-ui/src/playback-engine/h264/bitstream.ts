@@ -109,6 +109,24 @@ export class BitReader {
     return v;
   }
 
+  /** Read `n` whole bytes, which need not be aligned. */
+  bytes(n: number): Uint8Array {
+    if (this.pos + n * 8 > this.totalBits) {
+      throw new BitstreamError("read past end of RBSP");
+    }
+    const start = this.pos >> 3;
+    const shift = this.pos & 7;
+    this.pos += n * 8;
+    if (shift === 0) {
+      return this.data.subarray(start, start + n);
+    }
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      out[i] = (this.data[start + i] << shift) | (this.data[start + i + 1] >> (8 - shift));
+    }
+    return out;
+  }
+
   ue(): number {
     let zeros = 0;
     while (this.u1() === 0) {

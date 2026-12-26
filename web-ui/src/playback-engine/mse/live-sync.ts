@@ -1,4 +1,5 @@
 import type { PlayerConfig } from "../config";
+import { forwardBufferAhead } from "../timeline/time-ranges";
 import Log from "../utils/logger";
 
 const TAG = "LiveSync";
@@ -7,18 +8,6 @@ const TAG = "LiveSync";
 const UNDERRUN_BACKOFF_STEP = 1;
 /** Upper bound for the adaptive latency increase (seconds). */
 const UNDERRUN_BACKOFF_MAX = 6;
-
-/** Forward buffer seconds ahead of currentTime within the containing range. */
-function forwardBufferAhead(video: HTMLMediaElement): number {
-  const t = video.currentTime;
-  const buffered = video.buffered;
-  for (let i = 0; i < buffered.length; i++) {
-    if (t >= buffered.start(i) && t <= buffered.end(i)) {
-      return buffered.end(i) - t;
-    }
-  }
-  return 0;
-}
 
 /** Sets up live latency synchronization by adjusting playbackRate on timeupdate events. */
 export function setupLiveSync(

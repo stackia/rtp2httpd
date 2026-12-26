@@ -10,7 +10,7 @@ interface TimedSample {
   dts: number;
 }
 
-export interface PendingMediaTrack {
+interface PendingMediaTrack {
   samples: unknown[];
   length: number;
 }

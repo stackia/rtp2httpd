@@ -1,9 +1,11 @@
+import { frameTiming, parseVuiPrefix, presentWidth, type VideoStreamInfo } from "../demux/video-info";
 import { BitReader, unescapeRbsp } from "./bitstream";
 
-/** SPS fields needed to parse slice headers and model the reference picture buffer. */
 export interface H264Sps {
   id: number;
-  profileIdc: number;
+  chromaFormatIdc: number;
+  bitDepthLuma: number;
+  bitDepthChroma: number;
   chromaArrayType: number;
   separateColourPlane: boolean;
   log2MaxFrameNum: number;
@@ -12,8 +14,8 @@ export interface H264Sps {
   deltaPicOrderAlwaysZero: boolean;
   offsetForTopToBottomField: number;
   maxNumRefFrames: number;
-  gapsInFrameNumAllowed: boolean;
   frameMbsOnly: boolean;
+  video: VideoStreamInfo;
 }
 
 export interface H264Pps {
@@ -43,6 +45,19 @@ function skipScalingList(br: BitReader, size: number): void {
   }
 }
 
+/** Read the VUI parameters up to the timing information. Damaged ones are ignored. */
+function parseVui(br: BitReader): { sar: number; transferCharacteristics?: number; tick: number; timeScale: number } {
+  const none = { sar: 1, tick: 0, timeScale: 0 };
+  try {
+    if (!br.u1()) return none;
+    const prefix = parseVuiPrefix(br);
+    // Two ticks (fields) make a frame.
+    return br.u1() ? { ...prefix, tick: br.u(32) * 2, timeScale: br.u(32) } : { ...none, ...prefix };
+  } catch {
+    return none;
+  }
+}
+
 /** Parse an SPS NAL unit (escaped, including the NAL header byte). */
 export function parseSps(nal: Uint8Array): H264Sps | null {
   try {
@@ -53,13 +68,15 @@ export function parseSps(nal: Uint8Array): H264Sps | null {
     const id = br.ue();
     let chromaFormatIdc = 1;
     let separateColourPlane = false;
+    let bitDepthLuma = 8;
+    let bitDepthChroma = 8;
     if (HIGH_PROFILES.has(profileIdc)) {
       chromaFormatIdc = br.ue();
       if (chromaFormatIdc === 3) {
         separateColourPlane = br.u1() === 1;
       }
-      br.ue(); // bit_depth_luma_minus8
-      br.ue(); // bit_depth_chroma_minus8
+      bitDepthLuma = br.ue() + 8;
+      bitDepthChroma = br.ue() + 8;
       br.u1(); // qpprime_y_zero_transform_bypass_flag
       if (br.u1()) {
         const count = chromaFormatIdc !== 3 ? 8 : 12;
@@ -87,16 +104,35 @@ export function parseSps(nal: Uint8Array): H264Sps | null {
       }
     }
     const maxNumRefFrames = br.ue();
-    const gapsInFrameNumAllowed = br.u1() === 1;
-    br.ue(); // pic_width_in_mbs_minus1
-    br.ue(); // pic_height_in_map_units_minus1
+    br.u1(); // gaps_in_frame_num_value_allowed_flag
+    const widthInMbs = br.ue() + 1;
+    const heightInMapUnits = br.ue() + 1;
     const frameMbsOnly = br.u1() === 1;
     if (id > 31 || log2MaxFrameNum > 16 || pocType > 2 || log2MaxPocLsb > 16) {
       return null;
     }
+    if (!frameMbsOnly) {
+      br.u1(); // mb_adaptive_frame_field_flag
+    }
+    br.u1(); // direct_8x8_inference_flag
+
+    const fieldFactor = frameMbsOnly ? 1 : 2;
+    let codecWidth = widthInMbs * 16;
+    let codecHeight = heightInMapUnits * 16 * fieldFactor;
+    if (br.u1()) {
+      // Cropping counts in chroma samples.
+      const cropUnitX = chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
+      const cropUnitY = (chromaFormatIdc === 1 ? 2 : 1) * fieldFactor;
+      codecWidth -= (br.ue() + br.ue()) * cropUnitX;
+      codecHeight -= (br.ue() + br.ue()) * cropUnitY;
+    }
+    const { sar, transferCharacteristics, tick, timeScale } = parseVui(br);
+
     return {
       id,
-      profileIdc,
+      chromaFormatIdc,
+      bitDepthLuma,
+      bitDepthChroma,
       chromaArrayType: separateColourPlane ? 0 : chromaFormatIdc,
       separateColourPlane,
       log2MaxFrameNum,
@@ -105,8 +141,17 @@ export function parseSps(nal: Uint8Array): H264Sps | null {
       deltaPicOrderAlwaysZero,
       offsetForTopToBottomField,
       maxNumRefFrames,
-      gapsInFrameNumAllowed,
       frameMbsOnly,
+      video: {
+        codec: `avc1.${Array.from(nal.subarray(1, 4), (byte) => byte.toString(16).padStart(2, "0")).join("")}`,
+        codecWidth,
+        codecHeight,
+        presentWidth: presentWidth(codecWidth, sar),
+        presentHeight: codecHeight,
+        ...frameTiming(tick, timeScale),
+        transferCharacteristics,
+        mayBeInterlaced: !frameMbsOnly,
+      },
     };
   } catch {
     return null;

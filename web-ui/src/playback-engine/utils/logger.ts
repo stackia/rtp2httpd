@@ -1,79 +1,33 @@
 import { getRuntimeLogLevel } from "../../lib/runtime-config";
 
-let GLOBAL_TAG = "mpegts.js";
-let FORCE_GLOBAL_TAG = false;
-let LOG_LEVEL = normalizeLogLevel(getRuntimeLogLevel());
+const MAX_LOG_LEVEL = 4;
 
-function normalizeLogLevel(value: unknown): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    return 4;
-  }
-  return Math.max(0, Math.min(4, Math.trunc(value)));
+function normalizeLogLevel(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value)
+    ? Math.max(0, Math.min(MAX_LOG_LEVEL, Math.trunc(value)))
+    : MAX_LOG_LEVEL;
 }
 
-function setLogLevel(value: unknown): void {
-  LOG_LEVEL = normalizeLogLevel(value);
-}
+let logLevel = normalizeLogLevel(getRuntimeLogLevel());
 
-function shouldLog(level: number): boolean {
-  return LOG_LEVEL >= level;
-}
-
-function e(tag: string, ...args: unknown[]): void {
-  if (!shouldLog(1)) return;
-  if (!tag || FORCE_GLOBAL_TAG) tag = GLOBAL_TAG;
-  (console.error || console.log)(`[${tag}] >`, ...args);
-}
-
-function i(tag: string, ...args: unknown[]): void {
-  if (!shouldLog(3)) return;
-  if (!tag || FORCE_GLOBAL_TAG) tag = GLOBAL_TAG;
-  (console.info || console.log)(`[${tag}] >`, ...args);
-}
-
-function w(tag: string, ...args: unknown[]): void {
-  if (!shouldLog(2)) return;
-  if (!tag || FORCE_GLOBAL_TAG) tag = GLOBAL_TAG;
-  (console.warn || console.log)(`[${tag}] >`, ...args);
-}
-
-function d(tag: string, ...args: unknown[]): void {
-  if (!shouldLog(4)) return;
-  if (!tag || FORCE_GLOBAL_TAG) tag = GLOBAL_TAG;
-  (console.debug || console.log)(`[${tag}] >`, ...args);
-}
-
-function v(tag: string, ...args: unknown[]): void {
-  if (!shouldLog(4)) return;
-  if (!tag || FORCE_GLOBAL_TAG) tag = GLOBAL_TAG;
-  console.log(`[${tag}] >`, ...args);
+function createLogFunction(level: number, method: "error" | "warn" | "info" | "log") {
+  return (tag: string, ...args: unknown[]): void => {
+    if (logLevel >= level) {
+      console[method](`[${tag}] >`, ...args);
+    }
+  };
 }
 
 const Log = {
-  get GLOBAL_TAG(): string {
-    return GLOBAL_TAG;
+  /** Returns the level that is in effect, which is always valid. */
+  setLogLevel(value: number | undefined): number {
+    logLevel = normalizeLogLevel(value);
+    return logLevel;
   },
-  set GLOBAL_TAG(value: string) {
-    GLOBAL_TAG = value;
-  },
-  get FORCE_GLOBAL_TAG(): boolean {
-    return FORCE_GLOBAL_TAG;
-  },
-  set FORCE_GLOBAL_TAG(value: boolean) {
-    FORCE_GLOBAL_TAG = value;
-  },
-  get LOG_LEVEL(): number {
-    return LOG_LEVEL;
-  },
-  set LOG_LEVEL(value: number) {
-    setLogLevel(value);
-  },
-  setLogLevel,
-  e,
-  i,
-  w,
-  d,
-  v,
+  e: createLogFunction(1, "error"),
+  w: createLogFunction(2, "warn"),
+  i: createLogFunction(3, "info"),
+  v: createLogFunction(4, "log"),
 };
 
 export default Log;

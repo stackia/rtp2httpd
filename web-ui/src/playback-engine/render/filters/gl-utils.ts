@@ -1,6 +1,64 @@
-/** Small WebGL2 helpers shared by video filters. */
+/** Small WebGL2 helpers shared by the renderer and its passes. */
 
-export function compileShader(gl: WebGL2RenderingContext, type: GLenum, source: string): WebGLShader {
+export interface RenderTarget {
+  fbo: WebGLFramebuffer;
+  texture: WebGLTexture;
+  width: number;
+  height: number;
+}
+
+/** Texture with immutable storage, bound to the active unit. */
+export function createTexture(
+  gl: WebGL2RenderingContext,
+  format: GLenum,
+  width: number,
+  height: number,
+  filter: GLenum = gl.LINEAR,
+): WebGLTexture | null {
+  const texture = gl.createTexture();
+  if (!texture) return null;
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return texture;
+}
+
+/** Texture that can be drawn to, or null if it cannot be allocated. */
+export function createRenderTarget(
+  gl: WebGL2RenderingContext,
+  format: GLenum,
+  width: number,
+  height: number,
+  filter?: GLenum,
+): RenderTarget | null {
+  const texture = createTexture(gl, format, width, height, filter);
+  if (!texture) return null;
+  const fbo = gl.createFramebuffer();
+  if (!fbo) {
+    gl.deleteTexture(texture);
+    return null;
+  }
+  const target = { fbo, texture, width, height };
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+  const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  if (status !== gl.FRAMEBUFFER_COMPLETE) {
+    deleteRenderTarget(gl, target);
+    return null;
+  }
+  return target;
+}
+
+export function deleteRenderTarget(gl: WebGL2RenderingContext, target: RenderTarget): void {
+  gl.deleteFramebuffer(target.fbo);
+  gl.deleteTexture(target.texture);
+}
+
+function compileShader(gl: WebGL2RenderingContext, type: GLenum, source: string): WebGLShader {
   const shader = gl.createShader(type);
   if (!shader) {
     throw new Error("Failed to create shader");

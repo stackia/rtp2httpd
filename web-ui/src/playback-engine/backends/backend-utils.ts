@@ -35,7 +35,6 @@ export function createPlaybackEventEmitter() {
 
   return {
     emit,
-    getHandlers,
     on<EventName extends keyof PlayerEventMap>(event: EventName, handler: PlayerEventMap[EventName]) {
       getHandlers(event).add(handler);
     },

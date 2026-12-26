@@ -1,6 +1,7 @@
 import type { PlayerVideoFieldOrder } from "../types";
 import Log from "../utils/logger";
 import { TemporalDenoiser } from "./denoise";
+import { createRenderTarget, createTexture, deleteRenderTarget, type RenderTarget } from "./filters/gl-utils";
 import { createFilter, type RenderParams, type VideoFilter } from "./filters/types";
 import { FrameTimeline } from "./frame-timeline";
 import { FsrPresenter } from "./fsr";
@@ -30,13 +31,6 @@ const MAX_UPSCALE_HEIGHT = 2160;
 
 /** What a source's latest frame callback reported. */
 export type SourceFrame = Pick<VideoFrameCallbackMetadata, "width" | "height" | "mediaTime">;
-
-interface RenderTarget {
-  fbo: WebGLFramebuffer;
-  texture: WebGLTexture;
-  width: number;
-  height: number;
-}
 
 interface PendingField {
   /** `frameSerial` of the frame this field belongs to. */
@@ -480,6 +474,10 @@ export class VideoRenderer {
     this.releaseStageTarget();
     this.releaseEnhancementTargets();
     this.clearTextureRing();
+    this.resetTiming();
+  }
+
+  private resetTiming(): void {
     this.lastMediaTime = -1;
     this.frameDurationEstimateMs = 40;
     this.lastPresentClockTs = -1;
@@ -496,6 +494,10 @@ export class VideoRenderer {
       this.denoiser?.destroy(gl);
       this.upscalePresenter?.destroy(gl);
     }
+    this.forgetPrograms();
+  }
+
+  private forgetPrograms(): void {
     this.stageFilterCache.clear();
     this.stageFilterInitFailures.clear();
     this.stageFilter = null;
@@ -515,23 +517,12 @@ export class VideoRenderer {
     this.uploadedHeight = 0;
     this.stageTarget = null;
     this.pendingFields = [];
-    this.stageFilter = null;
-    this.stageFilterCache.clear();
-    this.stageFilterInitFailures.clear();
-    this.passthroughPresenter = null;
-    this.passthroughInitFailed = false;
-    this.denoiser = null;
-    this.upscalePresenter = null;
-    this.enhancementInitFailed = false;
-    this.lastMediaTime = -1;
-    this.frameDurationEstimateMs = 40;
-    this.lastPresentClockTs = -1;
-    this.refreshDeltasMs = [];
-    this.refreshIntervalMs = 1000 / 60;
+    this.forgetPrograms();
+    this.resetTiming();
   }
 
   private releaseStageTarget(): void {
-    this.deleteRenderTarget(this.stageTarget);
+    if (this.stageTarget && this.gl && !this.contextLost) deleteRenderTarget(this.gl, this.stageTarget);
     this.stageTarget = null;
   }
 
@@ -721,21 +712,6 @@ export class VideoRenderer {
     return this.frameDurationEstimateMs;
   }
 
-  private createFrameTexture(gl: WebGL2RenderingContext, width: number, height: number): WebGLTexture | null {
-    const texture = gl.createTexture();
-    if (!texture) return null;
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    // Own the storage before importing video pixels. A texImage2D(video)
-    // texture can alias a decoder surface that rejects texSubImage2D when
-    // the next decoded frame arrives (Chromium/ANGLE Metal).
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB8, width, height);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    return texture;
-  }
-
   /** Upload the current video frame into the texture ring. Returns false on failure. */
   private uploadFrame(gl: WebGL2RenderingContext, width: number, height: number): boolean {
     if (!width || !height || !this.video) return false;
@@ -752,7 +728,10 @@ export class VideoRenderer {
     this.trimTextureRing(ringSize);
     if (!this.stageFilter) this.releaseStageTarget();
     const isNew = this.textures.length < ringSize;
-    const target = isNew ? this.createFrameTexture(gl, width, height) : this.textures[this.textures.length - 1];
+    // Own the storage before importing video pixels. A texImage2D(video)
+    // texture can alias a decoder surface that rejects texSubImage2D when
+    // the next decoded frame arrives (Chromium/ANGLE Metal).
+    const target = isNew ? createTexture(gl, gl.RGB8, width, height) : this.textures[this.textures.length - 1];
     if (!target) return false;
 
     gl.activeTexture(gl.TEXTURE0);
@@ -805,12 +784,10 @@ export class VideoRenderer {
     // video upload sampled directly (no stage filter) needs a Y-flip.
     const sourceFlipY = !stageFilter;
     const params: RenderParams = {
-      width,
       height,
       keepField: this.fieldOrder === "tff" ? field : field === 0 ? 1 : 0,
       isSecondField: field === 1,
       spatialOnly,
-      flipY: sourceFlipY,
     };
 
     // No stage filter (plain passthrough) means the uploaded frame texture is already the
@@ -951,42 +928,8 @@ export class VideoRenderer {
 
   private ensureStageTarget(gl: WebGL2RenderingContext, width: number, height: number): RenderTarget | null {
     if (this.stageTarget?.width === width && this.stageTarget.height === height) return this.stageTarget;
-    this.deleteRenderTarget(this.stageTarget);
-    this.stageTarget = this.createRenderTarget(gl, width, height);
+    this.releaseStageTarget();
+    this.stageTarget = createRenderTarget(gl, gl.RGBA8, width, height);
     return this.stageTarget;
-  }
-
-  private createRenderTarget(gl: WebGL2RenderingContext, width: number, height: number): RenderTarget | null {
-    const texture = gl.createTexture();
-    if (!texture) return null;
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    const fbo = gl.createFramebuffer();
-    if (!fbo) {
-      gl.deleteTexture(texture);
-      return null;
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(texture);
-      return null;
-    }
-
-    return { fbo, texture, width, height };
-  }
-
-  private deleteRenderTarget(target: RenderTarget | null): void {
-    if (!target || !this.gl || this.contextLost) return;
-    this.gl.deleteFramebuffer(target.fbo);
-    this.gl.deleteTexture(target.texture);
   }
 }

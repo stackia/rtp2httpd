@@ -2,6 +2,7 @@ import type { PlayerConfig } from "../config";
 import Log from "../utils/logger";
 
 type Track = "video" | "audio";
+const TRACKS: Track[] = ["video", "audio"];
 
 interface RemoveRange {
   start: number;
@@ -13,27 +14,25 @@ interface PendingSegment {
   timestampOffset?: number;
 }
 
-interface InitSegmentRecord {
+export interface TrackInitSegment {
+  track: Track;
   data: ArrayBuffer;
   codec: string;
   container: string;
 }
 
-interface MSEMediaSource {
+interface MSEMediaSource extends EventTarget {
   readyState: string;
   duration: number;
   streaming?: boolean;
-  handle?: unknown;
   addSourceBuffer(mimeType: string): SourceBuffer;
   removeSourceBuffer(sb: SourceBuffer): void;
   endOfStream(): void;
-  addEventListener(type: string, listener: unknown): void;
-  removeEventListener(type: string, listener: unknown): void;
 }
 
 export interface MediaSourceController {
   open(onOpen: () => void): void;
-  appendInit(track: Track, data: ArrayBuffer, codec: string, container: string): void;
+  appendInit(segment: TrackInitSegment): void;
   appendMedia(track: Track, data: ArrayBuffer, timestampOffset?: number): void;
   /** Set the MediaSource duration (e.g. from an HLS VOD playlist) so seeks beyond buffered data are not clamped. */
   setDuration(seconds: number): void;
@@ -46,8 +45,6 @@ export interface MediaSourceController {
   onBufferUpdated: (() => void) | null;
   /** ManagedMediaSource: UA wants more media data appended (streaming → true). */
   onStartStreaming: (() => void) | null;
-  /** ManagedMediaSource: UA has enough buffered data (streaming → false). */
-  onEndStreaming: (() => void) | null;
   /** Fired when the MediaSource is closed by the UA (not by destroy), e.g. iOS reclaiming the media pipeline in background. */
   onSourceClose: (() => void) | null;
   onError: ((info: { code: number; msg: string; name?: string; track?: Track; codec?: string }) => void) | null;
@@ -84,13 +81,11 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
 
   let mediaSource: MSEMediaSource | null = null;
   let objectURL: string | null = null;
-  let destroying = false;
 
   const sourceBuffers: Record<Track, SourceBuffer | null> = { video: null, audio: null };
   const pendingSegments: Record<Track, PendingSegment[]> = { video: [], audio: [] };
   const pendingRemoveRanges: Record<Track, RemoveRange[]> = { video: [], audio: [] };
   const mimeTypes: Record<Track, string | null> = { video: null, audio: null };
-  const lastInitSegments: Record<Track, InitSegmentRecord | null> = { video: null, audio: null };
   const disabledTracks = new Set<Track>();
 
   let isBufferFull = false;
@@ -98,17 +93,11 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
   let pendingDuration: number | null = null;
 
   // Deferred init segments: queued before sourceopen fires
-  let pendingSourceBufferInit: { track: Track; data: ArrayBuffer; codec: string; container: string }[] = [];
+  let pendingSourceBufferInit: TrackInitSegment[] = [];
 
-  let sourceOpenCallback: (() => void) | null = null;
-
-  // Event handler references for cleanup
-  let onSourceOpenHandler: (() => void) | null = null;
-  let onSourceEndedHandler: (() => void) | null = null;
-  let onSourceCloseHandler: (() => void) | null = null;
-  let onStartStreamingHandler: (() => void) | null = null;
-  let onEndStreamingHandler: (() => void) | null = null;
-  let onQualityChangeHandler: (() => void) | null = null;
+  /** Removes all event listeners. */
+  const listeners = new AbortController();
+  const { signal } = listeners;
 
   // Once a SourceBuffer is full, only playback frees space in it. New input may
   // be paused or finished by then, so retry as the playhead advances.
@@ -117,10 +106,6 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
       tryAppendPending();
     }
   };
-
-  // Per-track event handler references for cleanup
-  const sbErrorHandlers: Record<Track, ((e: Event) => void) | null> = { video: null, audio: null };
-  const sbUpdateEndHandlers: Record<Track, (() => void) | null> = { video: null, audio: null };
 
   // --- Internal helpers ---
 
@@ -137,12 +122,10 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
     pendingSegments[track] = [];
     pendingRemoveRanges[track] = [];
     pendingSourceBufferInit = pendingSourceBufferInit.filter((pending) => pending.track !== track);
-    lastInitSegments[track] = null;
   }
 
   function doRemoveRanges(): void {
-    const tracks: Track[] = ["video", "audio"];
-    for (const track of tracks) {
+    for (const track of TRACKS) {
       const sb = sourceBuffers[track];
       if (!sb || sb.updating) {
         continue;
@@ -190,15 +173,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
     const pendings = pendingSourceBufferInit;
     pendingSourceBufferInit = [];
     for (const pending of pendings) {
-      createSourceBuffer(pending.track, pending.codec, pending.container);
-      if (disabledTracks.has(pending.track)) {
-        continue;
-      }
-      lastInitSegments[pending.track] = {
-        data: pending.data,
-        codec: pending.codec,
-        container: pending.container,
-      };
+      createSourceBuffer(pending);
     }
   }
 
@@ -216,8 +191,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
   }
 
   function doAppendSegments(): void {
-    const tracks: Track[] = ["video", "audio"];
-    for (const track of tracks) {
+    for (const track of TRACKS) {
       const sb = sourceBuffers[track];
       if (!sb || sb.updating) {
         continue;
@@ -264,8 +238,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
 
   function needCleanupSourceBuffer(): boolean {
     const currentTime = video.currentTime;
-    const tracks: Track[] = ["video", "audio"];
-    for (const track of tracks) {
+    for (const track of TRACKS) {
       const sb = sourceBuffers[track];
       if (sb) {
         const buffered = sb.buffered;
@@ -281,8 +254,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
 
   function doCleanupSourceBuffer(): void {
     const currentTime = video.currentTime;
-    const tracks: Track[] = ["video", "audio"];
-    for (const track of tracks) {
+    for (const track of TRACKS) {
       const sb = sourceBuffers[track];
       if (sb) {
         const buffered = sb.buffered;
@@ -348,11 +320,12 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
     }
   }
 
-  function onSourceBufferError(e: Event): void {
-    Log.e(TAG, `SourceBuffer Error:`, e);
+  function reportTrackError(error: DOMException, { track, codec }: TrackInitSegment): void {
+    mse.onError?.({ code: error.code, msg: error.message, name: error.name, track, codec });
   }
 
-  function createSourceBuffer(track: Track, codec: string, container: string): void {
+  function createSourceBuffer(init: TrackInitSegment): void {
+    const { track, codec, container } = init;
     if (disabledTracks.has(track)) {
       return;
     }
@@ -375,13 +348,7 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
           if ((error as DOMException).name === "NotSupportedError") {
             disableTrack(track);
           }
-          mse.onError?.({
-            code: (error as DOMException).code,
-            msg: (error as Error).message,
-            name: (error as DOMException).name,
-            track,
-            codec,
-          });
+          reportTrackError(error as DOMException, init);
         }
         return;
       }
@@ -389,25 +356,14 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         const sb = mediaSource.addSourceBuffer(mimeType);
         sourceBuffers[track] = sb;
 
-        const errorHandler = (e: Event) => onSourceBufferError(e);
-        const updateEndHandler = () => onSourceBufferUpdateEnd();
-        sbErrorHandlers[track] = errorHandler;
-        sbUpdateEndHandlers[track] = updateEndHandler;
-
-        sb.addEventListener("error", errorHandler);
-        sb.addEventListener("updateend", updateEndHandler);
+        sb.addEventListener("error", (e) => Log.e(TAG, "SourceBuffer Error:", e), { signal });
+        sb.addEventListener("updateend", onSourceBufferUpdateEnd, { signal });
       } catch (error: unknown) {
         Log.e(TAG, (error as Error).message);
         // Without a SourceBuffer nothing on this track can ever be appended, and
         // segments kept for it would hold back the end of the stream.
         disableTrack(track);
-        mse.onError?.({
-          code: (error as DOMException).code,
-          msg: (error as Error).message,
-          name: (error as DOMException).name,
-          track,
-          codec,
-        });
+        reportTrackError(error as DOMException, init);
         return;
       }
       mimeTypes[track] = mimeType;
@@ -421,7 +377,6 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
     onBufferAvailable: null,
     onBufferUpdated: null,
     onStartStreaming: null,
-    onEndStreaming: null,
     onSourceClose: null,
     onError: null,
 
@@ -435,77 +390,57 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
         Log.v(TAG, "Using ManagedMediaSource");
       }
 
-      sourceOpenCallback = onOpen;
-
       const ms = new MSEConstructor();
       mediaSource = ms;
 
-      onSourceOpenHandler = () => {
-        Log.v(TAG, "MediaSource onSourceOpen");
-        ms.removeEventListener("sourceopen", onSourceOpenHandler);
-
-        flushPendingSourceBufferInit();
-        tryAppendPending();
-
-        sourceOpenCallback?.();
-        sourceOpenCallback = null;
-      };
-
-      onSourceEndedHandler = () => {
-        Log.v(TAG, "MediaSource onSourceEnded");
-      };
-
-      onSourceCloseHandler = () => {
-        Log.v(TAG, "MediaSource onSourceClose");
-        if (mediaSource) {
-          mediaSource.removeEventListener("sourceopen", onSourceOpenHandler);
-          mediaSource.removeEventListener("sourceended", onSourceEndedHandler);
-          mediaSource.removeEventListener("sourceclose", onSourceCloseHandler);
-          if (useManagedMediaSource) {
-            mediaSource.removeEventListener("startstreaming", onStartStreamingHandler);
-            mediaSource.removeEventListener("endstreaming", onEndStreamingHandler);
-            mediaSource.removeEventListener("qualitychange", onQualityChangeHandler);
-          }
-        }
-        // The SourceBuffers are detached now; accessing them (even .buffered)
-        // throws InvalidStateError. Drop the refs so queued appends become no-ops.
-        sourceBuffers.video = null;
-        sourceBuffers.audio = null;
-        mimeTypes.video = null;
-        mimeTypes.audio = null;
-        if (!destroying) {
-          Log.w(TAG, "MediaSource closed unexpectedly (e.g. reclaimed by the OS in background)");
-          mse.onSourceClose?.();
-        }
-      };
-
-      video.addEventListener("timeupdate", onTimeUpdate);
-      ms.addEventListener("sourceopen", onSourceOpenHandler);
-      ms.addEventListener("sourceended", onSourceEndedHandler);
-      ms.addEventListener("sourceclose", onSourceCloseHandler);
-
-      if (useManagedMediaSource) {
-        onStartStreamingHandler = () => {
-          appendGateLogged = false;
-          Log.v(
-            TAG,
-            `ManagedMediaSource onStartStreaming, pending video:${pendingSegments.video.length} audio:${pendingSegments.audio.length}, buffered: ${bufferedSummary()}`,
-          );
+      video.addEventListener("timeupdate", onTimeUpdate, { signal });
+      ms.addEventListener(
+        "sourceopen",
+        () => {
+          Log.v(TAG, "MediaSource onSourceOpen");
           flushPendingSourceBufferInit();
           tryAppendPending();
-          mse.onStartStreaming?.();
-        };
-        onEndStreamingHandler = () => {
-          Log.v(TAG, `ManagedMediaSource onEndStreaming, buffered: ${bufferedSummary()}`);
-          mse.onEndStreaming?.();
-        };
-        onQualityChangeHandler = () => {
-          Log.v(TAG, "ManagedMediaSource onQualityChange");
-        };
+          onOpen();
+        },
+        { signal, once: true },
+      );
+      ms.addEventListener("sourceended", () => Log.v(TAG, "MediaSource onSourceEnded"), { signal });
+      ms.addEventListener(
+        "sourceclose",
+        () => {
+          Log.w(TAG, "MediaSource closed unexpectedly (e.g. reclaimed by the OS in background)");
+          listeners.abort();
+          // The SourceBuffers are detached now; accessing them (even .buffered)
+          // throws InvalidStateError. Drop the refs so queued appends become no-ops.
+          for (const track of TRACKS) {
+            sourceBuffers[track] = null;
+            mimeTypes[track] = null;
+          }
+          mse.onSourceClose?.();
+        },
+        { signal },
+      );
 
-        ms.addEventListener("startstreaming", onStartStreamingHandler);
-        ms.addEventListener("endstreaming", onEndStreamingHandler);
-        ms.addEventListener("qualitychange", onQualityChangeHandler);
+      if (useManagedMediaSource) {
+        ms.addEventListener(
+          "startstreaming",
+          () => {
+            appendGateLogged = false;
+            Log.v(
+              TAG,
+              `ManagedMediaSource onStartStreaming, pending video:${pendingSegments.video.length} audio:${pendingSegments.audio.length}, buffered: ${bufferedSummary()}`,
+            );
+            flushPendingSourceBufferInit();
+            tryAppendPending();
+            mse.onStartStreaming?.();
+          },
+          { signal },
+        );
+        ms.addEventListener(
+          "endstreaming",
+          () => Log.v(TAG, `ManagedMediaSource onEndStreaming, buffered: ${bufferedSummary()}`),
+          { signal },
+        );
       }
 
       // Attach MediaSource to video element (blob URL for both MSE and MMS per spec examples)
@@ -516,20 +451,19 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
       video.src = objectURL;
     },
 
-    appendInit(track: Track, data: ArrayBuffer, codec: string, container: string): void {
+    appendInit(init: TrackInitSegment): void {
+      const { track, data, codec, container } = init;
       if (disabledTracks.has(track)) {
         return;
       }
       if (mediaSource?.readyState !== "open" || mediaSource.streaming === false) {
-        pendingSourceBufferInit.push({ track, data, codec, container });
+        pendingSourceBufferInit.push(init);
         pendingSegments[track].push({ data });
         return;
       }
 
       Log.v(TAG, `Received Initialization Segment: ${container} ${codec}`);
-      lastInitSegments[track] = { data, codec, container };
-
-      createSourceBuffer(track, codec, container);
+      createSourceBuffer(init);
       if (disabledTracks.has(track)) {
         return;
       }
@@ -579,64 +513,27 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
     },
 
     destroy(): void {
-      destroying = true;
-      if (mediaSource) {
-        const ms = mediaSource;
-        const tracks: Track[] = ["video", "audio"];
-
-        for (const track of tracks) {
-          pendingSegments[track].splice(0, pendingSegments[track].length);
-          pendingRemoveRanges[track].splice(0, pendingRemoveRanges[track].length);
-          lastInitSegments[track] = null;
-
+      listeners.abort();
+      const ms = mediaSource;
+      if (ms) {
+        for (const track of TRACKS) {
+          pendingSegments[track] = [];
+          pendingRemoveRanges[track] = [];
+          mimeTypes[track] = null;
           const sb = sourceBuffers[track];
-          if (sb) {
-            if (ms.readyState !== "closed") {
-              try {
-                ms.removeSourceBuffer(sb);
-              } catch (error: unknown) {
-                Log.e(TAG, (error as Error).message);
-              }
-              if (sbErrorHandlers[track]) {
-                sb.removeEventListener("error", sbErrorHandlers[track] as EventListener);
-                sbErrorHandlers[track] = null;
-              }
-              if (sbUpdateEndHandlers[track]) {
-                sb.removeEventListener("updateend", sbUpdateEndHandlers[track] as EventListener);
-                sbUpdateEndHandlers[track] = null;
-              }
-            }
-            mimeTypes[track] = null;
-            sourceBuffers[track] = null;
+          sourceBuffers[track] = null;
+          if (!sb || ms.readyState === "closed") continue;
+          try {
+            ms.removeSourceBuffer(sb);
+          } catch (error: unknown) {
+            Log.e(TAG, (error as Error).message);
           }
         }
-
-        video.removeEventListener("timeupdate", onTimeUpdate);
-        ms.removeEventListener("sourceopen", onSourceOpenHandler);
-        ms.removeEventListener("sourceended", onSourceEndedHandler);
-        ms.removeEventListener("sourceclose", onSourceCloseHandler);
-        if (useManagedMediaSource) {
-          ms.removeEventListener("startstreaming", onStartStreamingHandler);
-          ms.removeEventListener("endstreaming", onEndStreamingHandler);
-          ms.removeEventListener("qualitychange", onQualityChangeHandler);
-        }
+        mediaSource = null;
+        pendingSourceBufferInit = [];
 
         video.removeAttribute("src");
         video.load();
-
-        onSourceOpenHandler = null;
-        onSourceEndedHandler = null;
-        onSourceCloseHandler = null;
-        onStartStreamingHandler = null;
-        onEndStreamingHandler = null;
-        onQualityChangeHandler = null;
-
-        pendingSourceBufferInit = [];
-        disabledTracks.clear();
-        isBufferFull = false;
-        hasPendingEos = false;
-        pendingDuration = null;
-        mediaSource = null;
       }
 
       if (objectURL) {
@@ -648,10 +545,8 @@ export function createMediaSourceController(video: HTMLVideoElement, config: Pla
       mse.onBufferAvailable = null;
       mse.onBufferUpdated = null;
       mse.onStartStreaming = null;
-      mse.onEndStreaming = null;
       mse.onSourceClose = null;
       mse.onError = null;
-      sourceOpenCallback = null;
     },
   };
 
