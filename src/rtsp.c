@@ -341,7 +341,7 @@ static void rtsp_session_set_state(rtsp_session_t *session, rtsp_state_t new_sta
 }
 
 static int rtsp_decode_credential(char *encoded, char *out, size_t out_size) {
-  if (http_url_decode(encoded) != 0 || strlen(encoded) >= out_size)
+  if (http_url_decode_text(encoded) != 0 || strlen(encoded) >= out_size)
     return -1;
   snprintf(out, out_size, "%s", encoded);
   return 0;
@@ -1620,9 +1620,13 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
                                                 strncmp((char *)session->response_buffer, "OPTIONS", 7) == 0 ||
                                                 strncmp((char *)session->response_buffer, "SET_PARAMETER", 13) == 0)) {
         /* Find end of RTSP message (double CRLF) */
-        char *end_marker = strstr((char *)session->response_buffer, "\r\n\r\n");
+        char *end_marker = memmem(session->response_buffer, session->response_buffer_pos, "\r\n\r\n", 4);
         if (end_marker) {
           size_t msg_len = (end_marker - (char *)session->response_buffer) + 4;
+
+          /* The buffer is not NUL-terminated here; keep the string functions
+           * below inside this message */
+          *end_marker = '\0';
 
           logger(LOG_INFO, "RTSP: Received server request: %.32s", session->response_buffer);
 
@@ -1631,7 +1635,7 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
           /* Extract CSeq if present for response */
           char cseq_buf[32] = "0";
           char *cseq_line = strstr((char *)session->response_buffer, "CSeq:");
-          if (cseq_line && cseq_line < end_marker) {
+          if (cseq_line) {
             sscanf(cseq_line, "CSeq: %31s", cseq_buf);
           }
 

@@ -355,3 +355,61 @@ class TestEPGAuth:
         text = body.decode()
         assert "x-tvg-url=" in text
         assert "r2h-token=" in text
+
+
+# ---------------------------------------------------------------------------
+# EPG URL named by the external M3U
+# ---------------------------------------------------------------------------
+
+
+class TestEPGURLSource:
+    """Only playlists that are local files themselves may name a local EPG file."""
+
+    @staticmethod
+    def _start(r2h_binary, m3u_url):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-M", m3u_url], capture_log=True)
+        r2h.start()
+        return r2h, port
+
+    @staticmethod
+    def _wait_for_log(r2h, text):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and text not in r2h.read_log():
+            time.sleep(0.05)
+        assert text in r2h.read_log()
+
+    @pytest.mark.parametrize("scheme", ["file://", "FILE://", "--output=", ""])
+    def test_remote_playlist_is_limited_to_http(self, r2h_binary, scheme):
+        epg_path = write_temp_file(SAMPLE_EPG_XML.encode(), suffix=".xml")
+        upstream = MockHTTPUpstream(
+            routes={"/m3u": {"body": f'#EXTM3U x-tvg-url="{scheme}{epg_path}"\n#EXTINF:-1,A\nrtp://239.0.0.1:1234\n'}}
+        )
+        upstream.start()
+        r2h, port = self._start(r2h_binary, f"http://127.0.0.1:{upstream.port}/m3u")
+        try:
+            self._wait_for_log(r2h, "External M3U reloaded successfully")
+            assert "Starting async EPG fetch" not in r2h.read_log()
+            assert http_get("127.0.0.1", port, "/epg.xml")[0] == 404
+            assert b"/A" in http_get("127.0.0.1", port, "/playlist.m3u")[2]
+        finally:
+            r2h.stop()
+            upstream.stop()
+            os.unlink(epg_path)
+
+    def test_local_playlist_may_use_a_local_file(self, r2h_binary):
+        epg_path = write_temp_file(SAMPLE_EPG_XML.encode(), suffix=".xml")
+        m3u = f'#EXTM3U x-tvg-url="file://{epg_path}"\n#EXTINF:-1,A\nrtp://239.0.0.1:1234\n'
+        m3u_path = write_temp_file(m3u.encode(), suffix=".m3u")
+        r2h, port = self._start(r2h_binary, f"file://{m3u_path}")
+        try:
+            self._wait_for_log(r2h, "External M3U reloaded successfully")
+            deadline = time.monotonic() + 5
+            while (response := http_get("127.0.0.1", port, "/epg.xml"))[0] != 200 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert response[0] == 200
+            assert b"Test Programme" in response[2]
+        finally:
+            r2h.stop()
+            os.unlink(m3u_path)
+            os.unlink(epg_path)

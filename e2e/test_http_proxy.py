@@ -202,6 +202,22 @@ class TestProxyQueryParams:
         finally:
             upstream.stop()
 
+    def test_seek_time_with_line_break_rejected(self, shared_r2h):
+        """A percent-encoded line break must not add lines to the upstream request."""
+        upstream = MockHTTPUpstream(routes={"/search": {"status": 200, "body": b"found"}})
+        upstream.start()
+        try:
+            status, _, _ = http_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/http/127.0.0.1:{upstream.port}/search?playseek=%0D%0AX-Added:%20yes",
+                timeout=5.0,
+            )
+            assert status == 404
+            assert upstream.requests_log == []
+        finally:
+            upstream.stop()
+
     def test_r2h_filename_not_forwarded(self, shared_r2h):
         """r2h-filename is local download metadata and should be stripped before upstream HTTP."""
         upstream = MockHTTPUpstream(

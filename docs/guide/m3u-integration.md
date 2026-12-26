@@ -98,7 +98,7 @@ http://192.168.1.1:5140/内网HLS源
 ```
 
 > [!NOTE]
-> - EPG 的 URL 已转换为 rtp2httpd 代理地址
+> - EPG 的 URL 已转换为 rtp2httpd 代理地址。通过 HTTP/HTTPS 获取的外部 M3U 只能使用 `http://` 或 `https://` 的 EPG 地址；内联 M3U 和本地 M3U 文件还可以使用 `file://`
 > - CCTV-1 和 CCTV-2 的 URL 已转换为 rtp2httpd 代理地址
 > - CCTV-1 的 catchup-source 也已转换，并保留动态占位符
 > - HLS 源的 HTTP URL 也会被转换为 rtp2httpd 代理地址，便于通过 rtp2httpd 为内网 HLS 源提供外网访问

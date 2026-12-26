@@ -391,7 +391,7 @@ int service_extract_query_param(char **query_start_ptr, const char *param_name, 
     remove_query_param(query_start_ptr, dup, dup_value_end);
   }
 
-  if (rc == 1 && http_url_decode(out_value) != 0) {
+  if (rc == 1 && http_url_decode_text(out_value) != 0) {
     logger(LOG_ERROR, "Failed to decode query param '%s'", param_name);
     out_value[0] = '\0';
     return -1;
@@ -412,7 +412,7 @@ static int extract_seek_value(char **query, seek_config_t *seek) {
     char *end = start + strcspn(start, "&");
     char *value = strndup(start, (size_t)(end - start));
 
-    if (!value || http_url_decode(value) != 0) {
+    if (!value || http_url_decode_text(value) != 0) {
       logger(LOG_ERROR, "Failed to decode %s parameter value", seek->param_name);
       free(value);
       return -1;

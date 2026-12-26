@@ -123,6 +123,12 @@ int http_send_file_body(connection_t *c, int file_fd, size_t file_size);
 int http_url_decode(char *str);
 
 /**
+ * Same as http_url_decode() for values that are passed on in upstream requests:
+ * decoded control characters, which could add lines to them, are an error.
+ */
+int http_url_decode_text(char *str);
+
+/**
  * URL encode a string (RFC 3986)
  * Allocates and returns a new string with encoded characters.
  * Unreserved characters (alphanumeric, -, _, ., ~, /) are not encoded.

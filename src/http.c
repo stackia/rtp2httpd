@@ -144,6 +144,17 @@ int http_url_decode(char *str) {
   return 0;
 }
 
+int http_url_decode_text(char *str) {
+  if (http_url_decode(str) != 0)
+    return -1;
+
+  for (const char *p = str; *p; p++) {
+    if (iscntrl((unsigned char)*p))
+      return -1;
+  }
+  return 0;
+}
+
 char *http_url_encode(const char *str) {
   static const char hex_chars[] = "0123456789ABCDEF";
   size_t len;

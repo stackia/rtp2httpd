@@ -105,6 +105,10 @@ static int extract_tvg_url(const char *line, char *url, size_t url_size) {
   return -1;
 }
 
+static int is_http_url(const char *url) {
+  return strncasecmp(url, "http://", 7) == 0 || strncasecmp(url, "https://", 8) == 0;
+}
+
 /* Check if an IPv4 address is private (RFC 1918, RFC 6598)
  * Returns: 1 if private, 0 if public
  */
@@ -949,6 +953,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
 int m3u_parse_and_create_services(const char *content, const char *source_url) {
   service_source_t source =
       (!source_url || strcmp(source_url, "inline") == 0) ? SERVICE_SOURCE_INLINE : SERVICE_SOURCE_EXTERNAL;
+  int is_remote = source == SERVICE_SOURCE_EXTERNAL && strncmp(source_url, "file://", 7) != 0;
   char line[MAX_M3U_LINE];
   m3u_entry_t entry = {0};
   /* Blank separator owed after the current entry. Writing it only before the
@@ -975,8 +980,13 @@ int m3u_parse_and_create_services(const char *content, const char *source_url) {
         /* The header is generated per request, see m3u_generate_playlist() */
         char tvg_url[MAX_URL_LENGTH];
         if (extract_tvg_url(line, tvg_url, sizeof(tvg_url)) == 0) {
-          logger(LOG_INFO, "Found EPG URL in M3U header: %s", tvg_url);
-          epg_set_url(tvg_url);
+          /* Only the administrator's own playlists may name local files */
+          if (is_remote && !is_http_url(tvg_url)) {
+            logger(LOG_WARN, "Ignoring EPG URL of remote M3U, only http:// and https:// are allowed: %s", tvg_url);
+          } else {
+            logger(LOG_INFO, "Found EPG URL in M3U header: %s", tvg_url);
+            epg_set_url(tvg_url);
+          }
         }
       } else if (strncmp(line, "#EXTINF:", 8) == 0) {
         parse_extinf(line, &entry);
