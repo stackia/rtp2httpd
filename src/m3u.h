@@ -14,8 +14,6 @@ typedef struct {
   size_t transformed_m3u_size;       /* Total allocated size */
   size_t transformed_m3u_used;       /* Used size (content length) */
   size_t transformed_m3u_inline_end; /* Marks end of inline content */
-  int transformed_m3u_has_header;    /* 1 if #EXTM3U header was added, 0 otherwise
-                                      */
 
   /* MD5 of the transformed M3U buffer, recomputed only when the buffer changes */
   uint8_t transformed_m3u_digest[16];
@@ -34,11 +32,6 @@ int m3u_parse_and_create_services(const char *content, const char *source_url);
  * Returns: 1 if line is #EXTM3U, 0 otherwise
  */
 int m3u_is_header(const char *line);
-
-/* Get the transformed M3U playlist
- * Returns: transformed M3U content (static buffer, valid until next parse)
- */
-const char *m3u_get_transformed_playlist(void);
 
 /* Generate complete M3U playlist for a request
  * base_url: base URL from build_proxy_base_url() for this request
@@ -60,11 +53,6 @@ int m3u_get_etag(const char *base_url, char *etag, size_t etag_size);
  * Called when configuration is reloaded
  */
 void m3u_reset_transformed_playlist(void);
-
-/* Reset only the external M3U playlist buffer
- * Called when external M3U is reloaded (keeps inline content)
- */
-void m3u_reset_external_playlist(void);
 
 /* Create a restorable snapshot of the M3U cache.
  * Returns 0 on success, -1 on allocation failure.

@@ -9,6 +9,7 @@
 #include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,201 +30,109 @@ struct rtp_url_components {
   char fcc_port[HTTP_PORT_COMPONENT_SIZE];
   int has_source;
   int has_fcc;
-  fcc_type_t fcc_type;   /* FCC protocol type */
-  int fcc_type_explicit; /* 1 if fcc-type was explicitly set via query param */
-  uint16_t fec_port;     /* FEC multicast port (0 if not configured) */
+  fcc_type_t fcc_type; /* FCC protocol type */
+  uint16_t fec_port;   /* FEC multicast port (0 if not configured) */
 };
 
 /* Service lookup hashmap for O(1) service lookup by URL */
 static struct hashmap *service_map = NULL;
 
-static int parse_ipv6_address(const char *input, char *addr, size_t addr_size, const char **remainder) {
-  const char *end = strchr(input + 1, ']');
-  if (!end) {
-    return -1; /* No closing bracket */
-  }
+static void service_hashmap_free(void);
+static void service_hashmap_remove(service_t *service);
 
-  size_t addr_len = end - input - 1;
-  if (addr_len >= addr_size) {
-    return -1; /* Address too long */
-  }
-
-  strncpy(addr, input + 1, addr_len);
-  addr[addr_len] = '\0';
-  *remainder = end + 1;
-  return 0;
-}
-
+/* Split "addr[:port]" or "[ipv6][:port]"; port is empty when absent. */
 static int parse_address_port(const char *input, char *addr, size_t addr_size, char *port, size_t port_size) {
-  const char *port_start;
-  size_t addr_len;
+  const char *port_start = NULL;
+  const char *addr_end;
 
   if (input[0] == '[') {
-    /* IPv6 address */
-    if (parse_ipv6_address(input, addr, addr_size, &port_start) != 0) {
+    input++;
+    addr_end = strchr(input, ']');
+    if (!addr_end)
       return -1;
-    }
-    if (*port_start == ':') {
-      port_start++;
-    } else if (*port_start != '\0') {
-      return -1; /* Invalid format after IPv6 address */
-    }
+    if (addr_end[1] == ':')
+      port_start = addr_end + 2;
+    else if (addr_end[1] != '\0')
+      return -1;
   } else {
-    /* IPv4 address or hostname */
-    port_start = strrchr(input, ':');
-    if (port_start) {
-      addr_len = port_start - input;
-      port_start++;
-    } else {
-      addr_len = strlen(input);
-    }
-
-    if (addr_len >= addr_size) {
-      return -1; /* Address too long */
-    }
-
-    memcpy(addr, input, addr_len);
-    addr[addr_len] = '\0';
+    addr_end = strrchr(input, ':');
+    if (addr_end)
+      port_start = addr_end + 1;
+    else
+      addr_end = input + strlen(input);
   }
 
-  /* Copy port if present */
-  if (port_start && *port_start) {
-    if (strlen(port_start) >= port_size) {
-      return -1; /* Port too long */
-    }
-    strncpy(port, port_start, port_size - 1);
-    port[port_size - 1] = '\0';
-  } else {
-    port[0] = '\0';
-  }
+  if ((size_t)(addr_end - input) >= addr_size || (port_start && strlen(port_start) >= port_size))
+    return -1;
 
+  memcpy(addr, input, (size_t)(addr_end - input));
+  addr[addr_end - input] = '\0';
+  snprintf(port, port_size, "%s", port_start ? port_start : "");
   return 0;
 }
 
+/* Parse "[source@]multicast[:port][/][?query]". url_part is modified. */
 static int parse_rtp_url_components(char *url_part, struct rtp_url_components *components) {
-  char *query_start, *at_pos;
-  char main_part[HTTP_URL_MAIN_PART_SIZE];
-  char fcc_value[HTTP_URL_FCC_VALUE_SIZE];
-  char fcc_type_value[32];
+  char *query, *at_pos;
+  const char *multicast = url_part;
+  size_t len;
 
-  /* Initialize components */
   memset(components, 0, sizeof(*components));
-  components->fcc_type = FCC_TYPE_TELECOM; /* Default to Telecom */
-  components->fcc_type_explicit = 0;
+  components->fcc_type = FCC_TYPE_TELECOM;
 
-  /* URL decode the input */
-  if (http_url_decode(url_part) != 0) {
+  if (http_url_decode(url_part) != 0)
     return -1;
-  }
 
-  /* Split URL and query string */
-  query_start = strchr(url_part, '?');
-  if (query_start) {
-    *query_start = '\0'; /* Terminate main part */
-    query_start++;       /* Point to query string */
+  query = strchr(url_part, '?');
+  if (query) {
+    char fcc_value[HTTP_ADDR_COMPONENT_SIZE + HTTP_PORT_COMPONENT_SIZE];
+    char fcc_type_value[32];
+    char fec_port_value[16];
 
-    /* Parse FCC parameter from query string */
-    if (http_parse_query_param(query_start, "fcc", fcc_value, sizeof(fcc_value)) == 0) {
-      /* Check for empty FCC value */
-      if (fcc_value[0] == '\0') {
-        return -1; /* Empty FCC parameter */
-      }
-      if (parse_address_port(fcc_value, components->fcc_addr, sizeof(components->fcc_addr), components->fcc_port,
-                             sizeof(components->fcc_port)) != 0) {
+    *query++ = '\0';
+
+    if (http_parse_query_param(query, "fcc", fcc_value, sizeof(fcc_value)) == 0) {
+      if (fcc_value[0] == '\0' || parse_address_port(fcc_value, components->fcc_addr, sizeof(components->fcc_addr),
+                                                     components->fcc_port, sizeof(components->fcc_port)) != 0)
         return -1;
-      }
       components->has_fcc = 1;
     }
 
-    /* Parse fcc-type parameter from query string */
-    if (http_parse_query_param(query_start, "fcc-type", fcc_type_value, sizeof(fcc_type_value)) == 0) {
-      /* Check for empty fcc-type value */
-      if (fcc_type_value[0] != '\0') {
-        /* Parse fcc-type value (case-insensitive) */
-        if (strcasecmp(fcc_type_value, "telecom") == 0) {
-          components->fcc_type = FCC_TYPE_TELECOM;
-          components->fcc_type_explicit = 1;
-        } else if (strcasecmp(fcc_type_value, "huawei") == 0) {
-          components->fcc_type = FCC_TYPE_HUAWEI;
-          components->fcc_type_explicit = 1;
-        }
-        /* Unrecognized values are ignored (use port-based detection) */
-      }
-    }
+    /* Unrecognized fcc-type and fec values keep the defaults */
+    if (http_parse_query_param(query, "fcc-type", fcc_type_value, sizeof(fcc_type_value)) == 0 &&
+        strcasecmp(fcc_type_value, "huawei") == 0)
+      components->fcc_type = FCC_TYPE_HUAWEI;
 
-    /* Parse FEC port parameter from query string */
-    char fec_port_value[16];
-    if (http_parse_query_param(query_start, "fec", fec_port_value, sizeof(fec_port_value)) == 0) {
-      if (fec_port_value[0] != '\0') {
-        char *endptr;
-        long port = strtol(fec_port_value, &endptr, 10);
-        if (*endptr == '\0' && port > 0 && port <= 65535) {
-          components->fec_port = (uint16_t)port;
-        }
-      }
+    if (http_parse_query_param(query, "fec", fec_port_value, sizeof(fec_port_value)) == 0) {
+      char *endptr;
+      long port = strtol(fec_port_value, &endptr, 10);
+      if (*endptr == '\0' && port > 0 && port <= 65535)
+        components->fec_port = (uint16_t)port;
     }
   }
 
-  /* Remove trailing slash from main part if present (e.g.,
-   * "239.253.64.120:5140/") */
-  {
-    size_t len = strlen(url_part);
-    if (len > 0 && url_part[len - 1] == '/') {
-      url_part[len - 1] = '\0';
-    }
-  }
+  /* Accept a trailing slash, e.g. "239.253.64.120:5140/" */
+  len = strlen(url_part);
+  if (len > 0 && url_part[len - 1] == '/')
+    url_part[len - 1] = '\0';
 
-  /* Copy main part for parsing */
-  if (strlen(url_part) >= sizeof(main_part)) {
-    return -1; /* URL too long */
-  }
-  strncpy(main_part, url_part, sizeof(main_part) - 1);
-  main_part[sizeof(main_part) - 1] = '\0';
-
-  /* Check if main part is empty (missing address) */
-  if (main_part[0] == '\0') {
-    return -1; /* Missing address */
-  }
-
-  /* Check for source address (format: source@multicast) */
-  at_pos = strrchr(main_part, '@');
+  at_pos = strrchr(url_part, '@');
   if (at_pos) {
-    *at_pos = '\0'; /* Split at @ */
-
-    /* Check for empty source (malformed source) */
-    if (main_part[0] == '\0') {
-      return -1; /* Empty source address */
-    }
-
-    /* Check for empty multicast (malformed multicast) */
-    if (*(at_pos + 1) == '\0') {
-      return -1; /* Empty multicast address */
-    }
-
-    /* Parse source address */
-    if (parse_address_port(main_part, components->source_addr, sizeof(components->source_addr), components->source_port,
-                           sizeof(components->source_port)) != 0) {
+    *at_pos = '\0';
+    multicast = at_pos + 1;
+    if (url_part[0] == '\0' || parse_address_port(url_part, components->source_addr, sizeof(components->source_addr),
+                                                  components->source_port, sizeof(components->source_port)) != 0)
       return -1;
-    }
     components->has_source = 1;
-
-    /* Parse multicast address */
-    if (parse_address_port(at_pos + 1, components->multicast_addr, sizeof(components->multicast_addr),
-                           components->multicast_port, sizeof(components->multicast_port)) != 0) {
-      return -1;
-    }
-  } else {
-    /* No source, only multicast address */
-    if (parse_address_port(main_part, components->multicast_addr, sizeof(components->multicast_addr),
-                           components->multicast_port, sizeof(components->multicast_port)) != 0) {
-      return -1;
-    }
   }
 
-  /* Set default port if not specified */
-  if (components->multicast_port[0] == '\0') {
-    strcpy(components->multicast_port, "1234");
-  }
+  if (multicast[0] == '\0' ||
+      parse_address_port(multicast, components->multicast_addr, sizeof(components->multicast_addr),
+                         components->multicast_port, sizeof(components->multicast_port)) != 0)
+    return -1;
+
+  if (components->multicast_port[0] == '\0')
+    snprintf(components->multicast_port, sizeof(components->multicast_port), "1234");
 
   return 0;
 }
@@ -260,6 +169,10 @@ static void remove_query_param(char **query_start, char *param_start, char *valu
  * way throughout the request path. */
 static char *find_query_param(char *qs, const char *param_name, size_t name_len) {
   char *p = qs;
+
+  if (name_len == 0)
+    return NULL;
+
   while ((p = strcasestr(p, param_name)) != NULL) {
     int leading_ok = (p == qs + 1) || (p > qs && *(p - 1) == '&');
     int trailing_ok = (p[name_len] == '=');
@@ -271,12 +184,11 @@ static char *find_query_param(char *qs, const char *param_name, size_t name_len)
   return NULL;
 }
 
-/* Convenience: does the request query string contain `param_name=...`? */
-static int request_query_has(char *request_query_start, const char *param_name) {
-  if (!request_query_start || *request_query_start != '?') {
-    return 0;
-  }
-  return find_query_param(request_query_start, param_name, strlen(param_name)) != NULL;
+/* Parse a complete "UTC", "UTC+N" or "UTC-N" value */
+static int parse_exact_utc_offset(const char *value, int *offset_seconds) {
+  const char *end = NULL;
+
+  return timezone_parse_utc_offset(value, offset_seconds, &end) == 0 && *end == '\0' ? 0 : -1;
 }
 
 /**
@@ -289,30 +201,20 @@ static int request_query_has(char *request_query_start, const char *param_name) 
  *     SEEK_MODE_DEFAULT_WINDOW_SECONDS).
  * Anything unrecognized maps to SEEK_MODE_PASSTHROUGH with a warn log.
  */
-static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *out_tz_explicit,
-                                 int *out_tz_offset_seconds, int *out_window_seconds) {
-  if (!out_mode || !out_tz_explicit || !out_tz_offset_seconds || !out_window_seconds) {
-    return -1;
-  }
-
-  *out_mode = SEEK_MODE_PASSTHROUGH;
-  *out_tz_explicit = 0;
-  *out_tz_offset_seconds = 0;
-  *out_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
-
-  if (!value || value[0] == '\0' || strcasecmp(value, "passthrough") == 0) {
-    return 0;
+static void parse_seek_mode_value(const char *value, seek_config_t *seek) {
+  if (value[0] == '\0' || strcasecmp(value, "passthrough") == 0) {
+    return;
   }
 
   if (strncasecmp(value, "range", 5) != 0) {
     logger(LOG_WARN, "Unrecognized r2h-seek-mode value '%s', falling back to passthrough", value);
-    return 0;
+    return;
   }
 
   const char *rest = value + 5;
   if (rest[0] == '\0') {
-    *out_mode = SEEK_MODE_RANGE;
-    return 0;
+    seek->mode = SEEK_MODE_RANGE;
+    return;
   }
 
   if (rest[0] != '(') {
@@ -320,7 +222,7 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
            "Invalid r2h-seek-mode value '%s' (expected 'range(...)' or 'range'), "
            "falling back to passthrough",
            value);
-    return 0;
+    return;
   }
 
   rest++;
@@ -328,7 +230,7 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
   const char *close = strchr(rest, ')');
   if (!close) {
     logger(LOG_WARN, "Invalid r2h-seek-mode value '%s' (missing ')'), falling back to passthrough", value);
-    return 0;
+    return;
   }
 
   if (close[1] != '\0') {
@@ -336,13 +238,13 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
            "Invalid r2h-seek-mode value '%s' (trailing characters after ')'), "
            "falling back to passthrough",
            value);
-    return 0;
+    return;
   }
 
   size_t inner_len = (size_t)(close - rest);
   if (inner_len >= 64) {
     logger(LOG_WARN, "r2h-seek-mode '%s' too long, falling back to passthrough", value);
-    return 0;
+    return;
   }
 
   char inner[64];
@@ -350,10 +252,13 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
   inner[inner_len] = '\0';
 
   if (inner[0] == '\0') {
-    *out_mode = SEEK_MODE_RANGE;
-    return 0;
+    seek->mode = SEEK_MODE_RANGE;
+    return;
   }
 
+  int tz_explicit = 0;
+  int tz_seconds = 0;
+  int window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
   char *slash = strchr(inner, '/');
   char *tz_part;
   char *secs_part;
@@ -374,14 +279,11 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
   }
 
   if (tz_part && tz_part[0] != '\0') {
-    int tz_seconds = 0;
-    const char *tz_endptr = NULL;
-    if (timezone_parse_utc_offset(tz_part, &tz_seconds, &tz_endptr) != 0 || !tz_endptr || *tz_endptr != '\0') {
+    if (parse_exact_utc_offset(tz_part, &tz_seconds) != 0) {
       logger(LOG_WARN, "Invalid TZ '%s' in r2h-seek-mode, falling back to passthrough", tz_part);
-      return 0;
+      return;
     }
-    *out_tz_offset_seconds = tz_seconds;
-    *out_tz_explicit = 1;
+    tz_explicit = 1;
   }
 
   if (secs_part && secs_part[0] != '\0') {
@@ -390,15 +292,15 @@ static int parse_seek_mode_value(const char *value, seek_mode_t *out_mode, int *
     if (*endptr != '\0' || window <= 0 || window > SEEK_MODE_MAX_WINDOW_SECONDS) {
       logger(LOG_WARN, "Invalid window seconds '%s' in r2h-seek-mode (must be 1-%d), falling back to passthrough",
              secs_part, SEEK_MODE_MAX_WINDOW_SECONDS);
-      *out_tz_explicit = 0;
-      *out_tz_offset_seconds = 0;
-      return 0;
+      return;
     }
-    *out_window_seconds = (int)window;
+    window_seconds = (int)window;
   }
 
-  *out_mode = SEEK_MODE_RANGE;
-  return 0;
+  seek->mode = SEEK_MODE_RANGE;
+  seek->mode_tz_explicit = tz_explicit;
+  seek->mode_tz_offset_seconds = tz_seconds;
+  seek->mode_window_seconds = window_seconds;
 }
 
 static int parse_seek_offset_component(const char *value, int *out_offset_seconds) {
@@ -448,20 +350,7 @@ static int parse_seek_offset_value(char *value, int *out_begin_offset_seconds, i
   return 0;
 }
 
-/**
- * Find a query parameter, copy its URL-decoded value into the caller's buffer,
- * and remove the parameter from the query string in place. If the parameter is
- * present multiple times, only the first occurrence's value is returned and
- * every subsequent duplicate is also stripped to prevent the leftover copies
- * from leaking into the upstream URI (where they could even override the value
- * we just extracted).
- *
- * @return  1 if the param was present and decoded successfully,
- *          0 if the param was absent,
- *         -1 on decode failure or value too long for the buffer (param is
- *            still removed from the query in those cases).
- */
-static int extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size) {
+int service_extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size) {
   if (!query_start_ptr || !*query_start_ptr || !param_name || !out_value || out_size == 0)
     return 0;
 
@@ -511,300 +400,106 @@ static int extract_query_param(char **query_start_ptr, const char *param_name, c
   return rc;
 }
 
-int service_extract_seek_params(char *query_start, char **out_seek_param_name, char **out_seek_param_value,
-                                int *out_seek_begin_offset_seconds, int *out_seek_end_offset_seconds,
-                                seek_mode_t *out_seek_mode, int *out_seek_mode_tz_explicit,
-                                int *out_seek_mode_tz_offset_seconds, int *out_seek_mode_window_seconds) {
-  char r2h_seek_name_buf[128];
-  int has_seek_name = 0;
-  const char *seek_param_name = NULL;
-  char *seek_param_value = NULL;
-  int seek_begin_offset_seconds = 0;
-  int seek_end_offset_seconds = 0;
-  seek_mode_t seek_mode = SEEK_MODE_PASSTHROUGH;
-  int seek_mode_tz_explicit = 0;
-  int seek_mode_tz_offset_seconds = 0;
-  int seek_mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
-  char heuristic_seek_name[16];
+/* Take the seek time out of the query: every occurrence of the parameter is
+ * removed, and the first value that is not an unfilled {placeholder} wins, or
+ * the first one if all are. */
+static int extract_seek_value(char **query, seek_config_t *seek) {
+  size_t name_len = strlen(seek->param_name);
+  char *match;
 
-  if (!query_start || *query_start != '?' || !out_seek_param_name || !out_seek_param_value ||
-      !out_seek_begin_offset_seconds || !out_seek_end_offset_seconds || !out_seek_mode || !out_seek_mode_tz_explicit ||
-      !out_seek_mode_tz_offset_seconds || !out_seek_mode_window_seconds) {
-    return -1;
-  }
+  while (*query && (match = find_query_param(*query, seek->param_name, name_len)) != NULL) {
+    char *start = match + name_len + 1;
+    char *end = start + strcspn(start, "&");
+    char *value = strndup(start, (size_t)(end - start));
 
-  *out_seek_param_name = NULL;
-  *out_seek_param_value = NULL;
-  *out_seek_begin_offset_seconds = 0;
-  *out_seek_end_offset_seconds = 0;
-  *out_seek_mode = SEEK_MODE_PASSTHROUGH;
-  *out_seek_mode_tz_explicit = 0;
-  *out_seek_mode_tz_offset_seconds = 0;
-  *out_seek_mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
+    if (!value || http_url_decode(value) != 0) {
+      logger(LOG_ERROR, "Failed to decode %s parameter value", seek->param_name);
+      free(value);
+      return -1;
+    }
+    remove_query_param(query, match, end);
 
-  if (extract_query_param(&query_start, "r2h-seek-name", r2h_seek_name_buf, sizeof(r2h_seek_name_buf)) == 1) {
-    has_seek_name = 1;
-    logger(LOG_DEBUG, "Found r2h-seek-name parameter: %s", r2h_seek_name_buf);
-  }
-
-  char offset_buf[32];
-  if (extract_query_param(&query_start, "r2h-seek-offset", offset_buf, sizeof(offset_buf)) == 1) {
-    char offset_log_buf[sizeof(offset_buf)];
-    strncpy(offset_log_buf, offset_buf, sizeof(offset_log_buf) - 1);
-    offset_log_buf[sizeof(offset_log_buf) - 1] = '\0';
-    if (parse_seek_offset_value(offset_buf, &seek_begin_offset_seconds, &seek_end_offset_seconds) == 0) {
-      if (seek_begin_offset_seconds == seek_end_offset_seconds) {
-        logger(LOG_DEBUG, "Found r2h-seek-offset parameter: %d seconds", seek_begin_offset_seconds);
-      } else {
-        logger(LOG_DEBUG, "Found r2h-seek-offset parameter: begin %+d seconds, end %+d seconds",
-               seek_begin_offset_seconds, seek_end_offset_seconds);
-      }
+    if (!seek->param_value || (strpbrk(seek->param_value, "{}") && !strpbrk(value, "{}"))) {
+      free(seek->param_value);
+      seek->param_value = value;
     } else {
-      logger(LOG_WARN, "Invalid r2h-seek-offset value: %s", offset_log_buf);
+      free(value);
     }
   }
-
-  char mode_buf[96];
-  if (extract_query_param(&query_start, "r2h-seek-mode", mode_buf, sizeof(mode_buf)) == 1) {
-    parse_seek_mode_value(mode_buf, &seek_mode, &seek_mode_tz_explicit, &seek_mode_tz_offset_seconds,
-                          &seek_mode_window_seconds);
-    if (seek_mode == SEEK_MODE_RANGE) {
-      if (seek_mode_tz_explicit) {
-        logger(LOG_DEBUG, "Found r2h-seek-mode: range (TZ %+d sec, window %d sec)", seek_mode_tz_offset_seconds,
-               seek_mode_window_seconds);
-      } else {
-        logger(LOG_DEBUG, "Found r2h-seek-mode: range (TZ from UA fallback, window %d sec)", seek_mode_window_seconds);
-      }
-    } else {
-      logger(LOG_DEBUG, "Found r2h-seek-mode: passthrough");
-    }
-  }
-
-  /* Step 2: Determine seek parameter name */
-  if (has_seek_name) {
-    seek_param_name = r2h_seek_name_buf;
-    logger(LOG_DEBUG, "Using explicitly specified seek parameter name: %s", seek_param_name);
-  } else if (query_start) {
-    /* Heuristic detection with fixed priority: playseek > tvdr
-     * Use case-insensitive matching and preserve original case */
-    char *playseek_check = strcasestr(query_start, "playseek=");
-    if (playseek_check && (playseek_check == query_start + 1 || *(playseek_check - 1) == '&')) {
-      memcpy(heuristic_seek_name, playseek_check, 8);
-      heuristic_seek_name[8] = '\0';
-      seek_param_name = heuristic_seek_name;
-      logger(LOG_DEBUG, "Heuristic: detected playseek parameter (%s)", seek_param_name);
-    } else {
-      char *tvdr_check = strcasestr(query_start, "tvdr=");
-      if (tvdr_check && (tvdr_check == query_start + 1 || *(tvdr_check - 1) == '&')) {
-        memcpy(heuristic_seek_name, tvdr_check, 4);
-        heuristic_seek_name[4] = '\0';
-        seek_param_name = heuristic_seek_name;
-        logger(LOG_DEBUG, "Heuristic: detected tvdr parameter (%s)", seek_param_name);
-      }
-    }
-  }
-
-  /* Step 3: Extract seek parameter value if name is determined */
-  if (query_start && seek_param_name) {
-    char search_pattern[128];
-    snprintf(search_pattern, sizeof(search_pattern), "%s=", seek_param_name);
-
-    char *first_value = NULL;
-    char *selected_value = NULL;
-    char *search_pos = query_start;
-    char *seek_start, *seek_end;
-
-    /* Iterate through all occurrences of the seek parameter (case-insensitive) */
-    while ((seek_start = strcasestr(search_pos, search_pattern)) != NULL) {
-      if (seek_start > query_start && *(seek_start - 1) != '?' && *(seek_start - 1) != '&') {
-        search_pos = seek_start + strlen(search_pattern);
-        continue;
-      }
-
-      seek_start += strlen(search_pattern);
-      seek_end = strchr(seek_start, '&');
-      if (!seek_end)
-        seek_end = seek_start + strlen(seek_start);
-
-      size_t param_len = seek_end - seek_start;
-      char *current_value = malloc(param_len + 1);
-      if (!current_value) {
-        logger(LOG_ERROR, "Failed to allocate memory for %s parameter", seek_param_name);
-        if (first_value)
-          free(first_value);
-        if (selected_value)
-          free(selected_value);
-        goto fail;
-      }
-
-      strncpy(current_value, seek_start, param_len);
-      current_value[param_len] = '\0';
-
-      if (http_url_decode(current_value) != 0) {
-        logger(LOG_ERROR, "Failed to decode %s parameter value", seek_param_name);
-        free(current_value);
-        if (first_value)
-          free(first_value);
-        if (selected_value)
-          free(selected_value);
-        goto fail;
-      }
-
-      if (!first_value)
-        first_value = strdup(current_value);
-
-      if (!selected_value && current_value && !strchr(current_value, '{') && !strchr(current_value, '}')) {
-        selected_value = strdup(current_value);
-        logger(LOG_DEBUG, "Found valid %s parameter: %s", seek_param_name, selected_value);
-      }
-
-      free(current_value);
-      search_pos = seek_end;
-    }
-
-    /* Determine which value to use */
-    if (selected_value) {
-      seek_param_value = selected_value;
-      if (first_value)
-        free(first_value);
-    } else if (first_value) {
-      seek_param_value = first_value;
-      logger(LOG_DEBUG, "No valid format found for %s, using first value as fallback: %s", seek_param_name,
-             seek_param_value);
-    }
-
-    /* Remove all seek parameters from URL (case-insensitive) */
-    if (seek_param_value) {
-      char *remove_pos = query_start;
-      while ((seek_start = strcasestr(remove_pos, search_pattern)) != NULL) {
-        if (seek_start > query_start && *(seek_start - 1) != '?' && *(seek_start - 1) != '&') {
-          remove_pos = seek_start + strlen(search_pattern);
-          continue;
-        }
-
-        char *param_to_remove_start = seek_start;
-        if (seek_start > query_start + 1)
-          param_to_remove_start = seek_start - 1;
-
-        char *param_value_end = strchr(seek_start, '&');
-        if (param_value_end) {
-          if (seek_start == query_start + 1) {
-            memmove(query_start + 1, param_value_end + 1, strlen(param_value_end + 1) + 1);
-          } else {
-            memmove(param_to_remove_start, param_value_end, strlen(param_value_end) + 1);
-          }
-          remove_pos = param_to_remove_start;
-        } else {
-          if (seek_start == query_start + 1) {
-            *query_start = '\0';
-          } else {
-            *param_to_remove_start = '\0';
-          }
-          break;
-        }
-      }
-    }
-  }
-
-  if (seek_param_name)
-    *out_seek_param_name = strdup(seek_param_name);
-  *out_seek_param_value = seek_param_value;
-  seek_param_value = NULL; /* Transfer ownership */
-  *out_seek_begin_offset_seconds = seek_begin_offset_seconds;
-  *out_seek_end_offset_seconds = seek_end_offset_seconds;
-  *out_seek_mode = seek_mode;
-  *out_seek_mode_tz_explicit = seek_mode_tz_explicit;
-  *out_seek_mode_tz_offset_seconds = seek_mode_tz_offset_seconds;
-  *out_seek_mode_window_seconds = seek_mode_window_seconds;
-
   return 0;
-
-fail:
-  if (seek_param_value)
-    free(seek_param_value);
-  return -1;
 }
 
-/**
- * Extract r2h-ifname and r2h-ifname-fcc from query string, removing them
- * in-place. Duplicate occurrences are stripped automatically by
- * extract_query_param so they never leak into the upstream URI.
- * @param query_start Pointer to '?' in URL (may be set to NULL if query becomes
- * empty)
- * @param out_ifname Output: malloc'd ifname string (caller frees), or NULL
- * @param out_ifname_fcc Output: malloc'd ifname_fcc string (caller frees), or
- * NULL
- */
-static void service_extract_ifname_params(char *query_start, char **out_ifname, char **out_ifname_fcc) {
-  if (!out_ifname || !out_ifname_fcc) {
-    return;
-  }
-  *out_ifname = NULL;
-  *out_ifname_fcc = NULL;
+/* Take the seek parameters (r2h-seek-* and the seek time itself) out of the
+ * query string that starts at the '?' in query. */
+static int extract_seek_config(char *query, seek_config_t *seek) {
+  char buf[128];
+  char name[128];
+  int has_name;
 
-  if (!query_start || *query_start != '?') {
-    return;
-  }
+  seek->mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
 
-  /* Extract r2h-ifname-fcc first (the trailing '=' check inside
-   * extract_query_param keeps it from matching r2h-ifname). */
-  char ifname_fcc_buf[IFNAMSIZ];
-  if (extract_query_param(&query_start, "r2h-ifname-fcc", ifname_fcc_buf, sizeof(ifname_fcc_buf)) == 1) {
-    *out_ifname_fcc = strdup(ifname_fcc_buf);
-    if (*out_ifname_fcc) {
-      logger(LOG_DEBUG, "Found r2h-ifname-fcc parameter: %s", *out_ifname_fcc);
+  has_name = service_extract_query_param(&query, "r2h-seek-name", name, sizeof(name)) == 1;
+
+  if (service_extract_query_param(&query, "r2h-seek-offset", buf, 32) == 1 &&
+      parse_seek_offset_value(buf, &seek->begin_offset_seconds, &seek->end_offset_seconds) != 0)
+    logger(LOG_WARN, "Invalid r2h-seek-offset value, ignoring");
+
+  if (service_extract_query_param(&query, "r2h-seek-mode", buf, 96) == 1)
+    parse_seek_mode_value(buf, seek);
+
+  /* Same syntax as the User-Agent TZ/ marker, which an invalid value leaves in
+   * charge */
+  if (service_extract_query_param(&query, "r2h-seek-tz", buf, 32) == 1) {
+    int offset_seconds;
+    if (parse_exact_utc_offset(buf, &offset_seconds) == 0) {
+      seek->tz_explicit = 1;
+      seek->tz_offset_seconds = offset_seconds;
+    } else {
+      logger(LOG_WARN, "Invalid r2h-seek-tz value '%s' (expected UTC, UTC+N or UTC-N), ignoring", buf);
     }
   }
 
-  char ifname_buf[IFNAMSIZ];
-  if (extract_query_param(&query_start, "r2h-ifname", ifname_buf, sizeof(ifname_buf)) == 1) {
-    *out_ifname = strdup(ifname_buf);
-    if (*out_ifname) {
-      logger(LOG_DEBUG, "Found r2h-ifname parameter: %s", *out_ifname);
+  /* Without r2h-seek-name use playseek, then tvdr, spelled as in the URL */
+  if (!has_name && query) {
+    static const char *const known_names[] = {"playseek", "tvdr"};
+    for (size_t i = 0; i < ARRAY_SIZE(known_names) && !has_name; i++) {
+      size_t len = strlen(known_names[i]);
+      const char *match = find_query_param(query, known_names[i], len);
+      if (match) {
+        snprintf(name, sizeof(name), "%.*s", (int)len, match);
+        has_name = 1;
+      }
     }
   }
+
+  if (!has_name)
+    return 0;
+
+  seek->param_name = strdup(name);
+  if (!seek->param_name || extract_seek_value(&query, seek) != 0)
+    return -1;
+
+  logger(LOG_DEBUG, "Seek parameter %s: %s (offset %+d,%+d s, mode %s)", name,
+         seek->param_value ? seek->param_value : "none", seek->begin_offset_seconds, seek->end_offset_seconds,
+         seek->mode == SEEK_MODE_RANGE ? "range" : "passthrough");
+  return 0;
 }
 
-static void service_strip_query_param(char *query_start, const char *param_name) {
-  char ignored_value[256];
+static void extract_ifname(char **query, const char *param_name, char **out_ifname) {
+  char ifname[IFNAMSIZ];
 
-  if (!query_start || *query_start != '?' || !param_name)
-    return;
-
-  if (extract_query_param(&query_start, param_name, ignored_value, sizeof(ignored_value)) == 1) {
-    logger(LOG_DEBUG, "Stripped %s from upstream URL", param_name);
-  }
+  if (service_extract_query_param(query, param_name, ifname, sizeof(ifname)) == 1)
+    *out_ifname = strdup(ifname);
 }
 
-/**
- * Extract r2h-seek-tz from a query string (removes it in place). The value uses
- * the same syntax as User-Agent TZ/ markers: UTC, UTC+N, or UTC-N. Invalid
- * values are logged and ignored so the request falls back to the User-Agent.
- */
-static void service_extract_seek_tz_param(char *query_start, int *out_explicit, int *out_offset_seconds) {
-  char tz_buf[32];
-  int tz_seconds = 0;
-  const char *tz_endptr = NULL;
+/* Take the parameters that every service type supports out of the query */
+static void extract_common_params(char *query, service_t *service) {
+  char ignored[256];
 
-  if (!out_explicit || !out_offset_seconds)
-    return;
-  *out_explicit = 0;
-  *out_offset_seconds = 0;
-
-  if (!query_start || *query_start != '?')
-    return;
-
-  if (extract_query_param(&query_start, "r2h-seek-tz", tz_buf, sizeof(tz_buf)) != 1)
-    return;
-
-  if (timezone_parse_utc_offset(tz_buf, &tz_seconds, &tz_endptr) != 0 || !tz_endptr || *tz_endptr != '\0') {
-    logger(LOG_WARN, "Invalid r2h-seek-tz value '%s' (expected UTC, UTC+N or UTC-N), ignoring", tz_buf);
-    return;
-  }
-
-  *out_explicit = 1;
-  *out_offset_seconds = tz_seconds;
-  logger(LOG_DEBUG, "Found r2h-seek-tz parameter: UTC%+d (%d seconds)", tz_seconds / 3600, tz_seconds);
+  extract_ifname(&query, "r2h-ifname", &service->ifname);
+  extract_ifname(&query, "r2h-ifname-fcc", &service->ifname_fcc);
+  service_extract_query_param(&query, "r2h-token", ignored, sizeof(ignored));
+  service_extract_query_param(&query, "r2h-filename", ignored, sizeof(ignored));
 }
 
 int service_append_seek_tz_utc(char *url, size_t url_size) {
@@ -897,175 +592,108 @@ static const char *find_seek_range_separator(const char *value) {
   return NULL;
 }
 
-int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
-                             const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
-                             seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
-                             int seek_mode_window_seconds, seek_parse_result_t *parse_result) {
-  const char *dash_pos;
+/* Convert a begin or end time. Returns 1 if it could be parsed, 0 if not. */
+static int parse_seek_time(const char *text, int tz_offset_seconds, int offset_seconds, time_t *utc, struct tm *tm_utc,
+                           struct tm *tm_local, int *tz_applied) {
+  time_t unshifted, local;
+  const struct tm *tm;
 
-  if (!parse_result)
-    return -1;
-
-  memset(parse_result, 0, sizeof(*parse_result));
-  parse_result->seek_begin_offset_seconds = seek_begin_offset_seconds;
-  parse_result->seek_end_offset_seconds = seek_end_offset_seconds;
-  parse_result->now_utc = time(NULL);
-
-  /* r2h-seek-tz takes precedence over the User-Agent TZ/ marker. */
-  if (seek_tz_explicit)
-    parse_result->tz_offset_seconds = seek_tz_offset_seconds;
-  else if (user_agent)
-    timezone_parse_from_user_agent(user_agent, &parse_result->tz_offset_seconds);
-
-  if (!seek_param_value || seek_param_value[0] == '\0')
+  if (text[0] == '\0' || timezone_parse_to_utc(text, tz_offset_seconds, offset_seconds, utc) != 0)
     return 0;
 
-  parse_result->has_seek = 1;
-  dash_pos = find_seek_range_separator(seek_param_value);
-  parse_result->has_range_separator = (dash_pos != NULL);
+  /* A time that states its own zone parses the same under any time zone, so a
+   * difference shows that the time zone was used. */
+  if (timezone_parse_to_utc(text, 0, offset_seconds, &unshifted) == 0 && unshifted != *utc)
+    *tz_applied = 1;
 
-  if (dash_pos) {
-    size_t begin_len = (size_t)(dash_pos - seek_param_value);
-    if (begin_len > 0 && begin_len < sizeof(parse_result->begin_str)) {
-      memcpy(parse_result->begin_str, seek_param_value, begin_len);
-      parse_result->begin_str[begin_len] = '\0';
-      parse_result->has_begin = 1;
-    }
+  tm = gmtime(utc);
+  if (!tm)
+    return 0;
+  *tm_utc = *tm;
 
-    strncpy(parse_result->end_str, dash_pos + 1, sizeof(parse_result->end_str) - 1);
-    parse_result->end_str[sizeof(parse_result->end_str) - 1] = '\0';
-    if (parse_result->end_str[0] != '\0')
-      parse_result->has_end = 1;
-  } else {
-    strncpy(parse_result->begin_str, seek_param_value, sizeof(parse_result->begin_str) - 1);
-    parse_result->begin_str[sizeof(parse_result->begin_str) - 1] = '\0';
-    if (parse_result->begin_str[0] != '\0')
-      parse_result->has_begin = 1;
-  }
-
-  if (parse_result->has_begin && timezone_parse_to_utc(parse_result->begin_str, parse_result->tz_offset_seconds,
-                                                       seek_begin_offset_seconds, &parse_result->begin_utc) == 0) {
-    parse_result->begin_parsed = 1;
-  }
-
-  if (parse_result->has_end && timezone_parse_to_utc(parse_result->end_str, parse_result->tz_offset_seconds,
-                                                     seek_end_offset_seconds, &parse_result->end_utc) == 0) {
-    parse_result->end_parsed = 1;
-  }
-
-  /* Record whether the time zone actually shifted a zone-less time. Formats
-   * carrying their own zone (timestamp, GMT, Z, +HH:MM) parse identically with
-   * any tz offset, so comparing against a UTC parse detects this without
-   * duplicating format classification. */
-  if (parse_result->tz_offset_seconds != 0) {
-    time_t utc_only;
-    if ((parse_result->begin_parsed &&
-         timezone_parse_to_utc(parse_result->begin_str, 0, seek_begin_offset_seconds, &utc_only) == 0 &&
-         utc_only != parse_result->begin_utc) ||
-        (parse_result->end_parsed &&
-         timezone_parse_to_utc(parse_result->end_str, 0, seek_end_offset_seconds, &utc_only) == 0 &&
-         utc_only != parse_result->end_utc)) {
-      parse_result->tz_applied = 1;
-    }
-  }
-
-  if (parse_result->begin_parsed) {
-    struct tm *tmp;
-    tmp = gmtime(&parse_result->begin_utc);
-    if (!tmp)
-      return -1;
-    parse_result->begin_tm_utc = *tmp;
-    time_t local_ts = parse_result->begin_utc + parse_result->tz_offset_seconds;
-    tmp = gmtime(&local_ts);
-    if (!tmp)
-      return -1;
-    parse_result->begin_tm_local = *tmp;
-  }
-
-  if (parse_result->end_parsed) {
-    struct tm *tmp;
-    tmp = gmtime(&parse_result->end_utc);
-    if (!tmp)
-      return -1;
-    parse_result->end_tm_utc = *tmp;
-    time_t local_ts = parse_result->end_utc + parse_result->tz_offset_seconds;
-    tmp = gmtime(&local_ts);
-    if (!tmp)
-      return -1;
-    parse_result->end_tm_local = *tmp;
-  }
-
-  /* Recent-clock optimization: opt-in via r2h-seek-mode=range(...). The TZ used
-   * for the recency comparison may differ from the passthrough TZ when range()
-   * supplies an explicit TZ that overrides the UA TZ. The begin r2h-seek-offset is baked
-   * into begin_utc via timezone_parse_to_utc above and propagates here.
-   *
-   * The recent-clock UTC time is stored separately in recent_clock_tm_utc so
-   * the RTSP `Range: clock=` formatter can use it without disturbing
-   * begin_tm_utc. begin_tm_utc is shared with the HTTP URL-template path,
-   * which would otherwise render placeholders in the explicit-TZ frame even
-   * though r2h-seek-mode is documented as RTSP-only. */
-  if (seek_mode == SEEK_MODE_RANGE && parse_result->begin_parsed && parse_result->now_utc != (time_t)-1) {
-    time_t begin_utc_for_recent;
-    int recompute = seek_mode_tz_explicit && seek_mode_tz_offset_seconds != parse_result->tz_offset_seconds;
-    if (recompute) {
-      if (timezone_parse_to_utc(parse_result->begin_str, seek_mode_tz_offset_seconds, seek_begin_offset_seconds,
-                                &begin_utc_for_recent) != 0) {
-        return 0;
-      }
-    } else {
-      begin_utc_for_recent = parse_result->begin_utc;
-    }
-    if (begin_utc_for_recent <= parse_result->now_utc &&
-        parse_result->now_utc - begin_utc_for_recent < (time_t)seek_mode_window_seconds) {
-      parse_result->is_recent = 1;
-      struct tm *tmp = gmtime(&begin_utc_for_recent);
-      if (tmp)
-        parse_result->recent_clock_tm_utc = *tmp;
-    }
-  }
-
-  return 0;
+  local = *utc + tz_offset_seconds;
+  tm = gmtime(&local);
+  if (!tm)
+    return 0;
+  *tm_local = *tm;
+  return 1;
 }
 
-int service_convert_seek_value(const seek_parse_result_t *parse_result, char *output, size_t output_size) {
-  char begin_utc[128] = {0};
-  char end_utc[128] = {0};
+void service_parse_seek_value(const seek_config_t *seek, const char *user_agent, seek_parse_result_t *result) {
+  const char *separator;
 
-  if (!parse_result || !output || output_size == 0)
-    return -1;
+  memset(result, 0, sizeof(*result));
+  result->seek_begin_offset_seconds = seek->begin_offset_seconds;
+  result->seek_end_offset_seconds = seek->end_offset_seconds;
+  result->now_utc = time(NULL);
 
-  if (!parse_result->has_seek)
-    return -1;
+  /* r2h-seek-tz takes precedence over the User-Agent TZ/ marker. */
+  if (seek->tz_explicit)
+    result->tz_offset_seconds = seek->tz_offset_seconds;
+  else if (user_agent)
+    timezone_parse_from_user_agent(user_agent, &result->tz_offset_seconds);
 
-  logger(LOG_DEBUG, "Parsed seek - begin='%s', end='%s'", parse_result->begin_str, parse_result->end_str);
+  if (!seek->param_value || seek->param_value[0] == '\0')
+    return;
 
-  if (parse_result->has_begin &&
-      timezone_convert_time_with_offset(parse_result->begin_str, parse_result->tz_offset_seconds,
-                                        parse_result->seek_begin_offset_seconds, begin_utc, sizeof(begin_utc)) == 0) {
-    logger(LOG_DEBUG, "Converted begin time '%s' to UTC '%s'", parse_result->begin_str, begin_utc);
+  result->has_seek = 1;
+  separator = find_seek_range_separator(seek->param_value);
+  if (separator) {
+    result->has_range_separator = 1;
+    snprintf(result->begin_str, sizeof(result->begin_str), "%.*s", (int)(separator - seek->param_value),
+             seek->param_value);
+    snprintf(result->end_str, sizeof(result->end_str), "%s", separator + 1);
   } else {
-    strncpy(begin_utc, parse_result->begin_str, sizeof(begin_utc) - 1);
-    begin_utc[sizeof(begin_utc) - 1] = '\0';
+    snprintf(result->begin_str, sizeof(result->begin_str), "%s", seek->param_value);
   }
+  result->has_begin = result->begin_str[0] != '\0';
+  result->has_end = result->end_str[0] != '\0';
 
-  if (parse_result->has_end) {
-    if (timezone_convert_time_with_offset(parse_result->end_str, parse_result->tz_offset_seconds,
-                                          parse_result->seek_end_offset_seconds, end_utc, sizeof(end_utc)) == 0) {
-      logger(LOG_DEBUG, "Converted end time '%s' to UTC '%s'", parse_result->end_str, end_utc);
-    } else {
-      strncpy(end_utc, parse_result->end_str, sizeof(end_utc) - 1);
-      end_utc[sizeof(end_utc) - 1] = '\0';
+  result->begin_parsed =
+      parse_seek_time(result->begin_str, result->tz_offset_seconds, seek->begin_offset_seconds, &result->begin_utc,
+                      &result->begin_tm_utc, &result->begin_tm_local, &result->tz_applied);
+  result->end_parsed =
+      parse_seek_time(result->end_str, result->tz_offset_seconds, seek->end_offset_seconds, &result->end_utc,
+                      &result->end_tm_utc, &result->end_tm_local, &result->tz_applied);
+
+  /* Recent-clock optimization: opt-in via r2h-seek-mode=range(...). An explicit
+   * TZ in range() applies only here; the result is stored apart from
+   * begin_tm_utc, which URL templates render and which must stay in the
+   * passthrough time zone. */
+  if (seek->mode == SEEK_MODE_RANGE && result->begin_parsed && result->now_utc != (time_t)-1) {
+    int tz_offset_seconds = seek->mode_tz_explicit ? seek->mode_tz_offset_seconds : result->tz_offset_seconds;
+    time_t begin_utc;
+    const struct tm *tm;
+
+    if (timezone_parse_to_utc(result->begin_str, tz_offset_seconds, seek->begin_offset_seconds, &begin_utc) == 0 &&
+        begin_utc <= result->now_utc && result->now_utc - begin_utc < (time_t)seek->mode_window_seconds &&
+        (tm = gmtime(&begin_utc)) != NULL) {
+      result->is_recent = 1;
+      result->recent_clock_tm_utc = *tm;
     }
-    snprintf(output, output_size, "%s-%s", begin_utc, end_utc);
-  } else if (parse_result->has_range_separator) {
-    snprintf(output, output_size, "%s-", begin_utc);
-  } else {
-    snprintf(output, output_size, "%s", begin_utc);
   }
+}
+
+/* Convert one seek time to UTC, or keep it as is if that is not possible */
+static void convert_seek_time(const char *text, int tz_offset_seconds, int offset_seconds, char *output,
+                              size_t output_size) {
+  if (text[0] == '\0' ||
+      timezone_convert_time_with_offset(text, tz_offset_seconds, offset_seconds, output, output_size) != 0)
+    snprintf(output, output_size, "%s", text);
+}
+
+/* Format the seek value for the upstream query, with its times in UTC */
+static void format_seek_value(const seek_parse_result_t *parse_result, char *output, size_t output_size) {
+  char begin_utc[128];
+  char end_utc[128];
+
+  convert_seek_time(parse_result->begin_str, parse_result->tz_offset_seconds, parse_result->seek_begin_offset_seconds,
+                    begin_utc, sizeof(begin_utc));
+  convert_seek_time(parse_result->end_str, parse_result->tz_offset_seconds, parse_result->seek_end_offset_seconds,
+                    end_utc, sizeof(end_utc));
+  snprintf(output, output_size, "%s%s%s", begin_utc, parse_result->has_range_separator ? "-" : "", end_utc);
 
   logger(LOG_DEBUG, "UTC seek parameter: '%s'", output);
-  return 0;
 }
 
 int service_format_recent_seek_range(const seek_parse_result_t *parse_result, char *output, size_t output_size) {
@@ -1088,1235 +716,510 @@ int service_format_recent_seek_range(const seek_parse_result_t *parse_result, ch
 
 int service_resolve_upstream_url(const char *url, const char *seek_param_name, const seek_parse_result_t *parse_result,
                                  char *output, size_t output_size) {
-  int has_template;
-  seek_parse_result_t empty_parse_result;
+  char value[256];
+  size_t len;
+  int failed;
 
-  if (!url || !output || output_size == 0)
+  if (url_template_has_placeholders(url))
+    return url_template_resolve(url, parse_result, output, output_size);
+
+  len = strlen(url);
+  if (len >= output_size) {
+    logger(LOG_ERROR, "Upstream URL too long");
     return -1;
-
-  has_template = url_template_has_placeholders(url);
-
-  if (!parse_result) {
-    memset(&empty_parse_result, 0, sizeof(empty_parse_result));
-    parse_result = &empty_parse_result;
   }
+  memcpy(output, url, len + 1);
 
-  if (!has_template) {
-    strncpy(output, url, output_size - 1);
-    output[output_size - 1] = '\0';
-
-    if (seek_param_name && parse_result->has_seek && strlen(seek_param_name) > 0) {
-      char converted[256];
-      if (service_convert_seek_value(parse_result, converted, sizeof(converted)) == 0) {
-        size_t current_len = strlen(output);
-        char *query_marker = strchr(output, '?');
-        size_t remain = output_size - current_len;
-        /* The value was URL-decoded on input; a raw space ("... +0800") would
-         * break the upstream request line. */
-        char escaped[sizeof(converted) * 3];
-        size_t escaped_len = 0;
-        for (const char *c = converted; *c; c++) {
-          if (*c == ' ') {
-            memcpy(escaped + escaped_len, "%20", 3);
-            escaped_len += 3;
-          } else {
-            escaped[escaped_len++] = *c;
-          }
-        }
-        escaped[escaped_len] = '\0';
-        int written =
-            snprintf(output + current_len, remain, "%c%s=%s", query_marker ? '&' : '?', seek_param_name, escaped);
-        if (written < 0 || (size_t)written >= remain) {
-          logger(LOG_ERROR, "URL too long to append seek parameter");
-          output[current_len] = '\0';
-          return -1;
-        }
-      }
-    }
+  if (!seek_param_name || seek_param_name[0] == '\0' || !parse_result->has_seek)
     return 0;
-  }
 
-  return url_template_resolve(url, parse_result, output, output_size);
-}
+  format_seek_value(parse_result, value, sizeof(value));
+  failed = str_appendf(output, output_size, &len, "%c%s=", strchr(url, '?') ? '&' : '?', seek_param_name);
 
-/* Merge query strings with override semantics:
- * - For each param name in base: if override has the same name, ALL override
- *   instances replace ALL base instances (emitted at the first base position).
- * - Override params whose name doesn't appear in base are appended.
- * - Multiple same-name params in override are all preserved.
- * base_query and override_query should not include the leading '?'. */
-static int merge_query_strings(const char *base_query, const char *override_query, char *output, size_t output_size) {
-  if (!output || output_size == 0)
+  /* The value was URL-decoded on input; a raw space ("... +0800") would break
+   * the upstream request line. */
+  for (const char *c = value; *c && !failed; c++)
+    failed =
+        *c == ' ' ? str_appendf(output, output_size, &len, "%%20") : str_appendf(output, output_size, &len, "%c", *c);
+
+  if (failed) {
+    logger(LOG_ERROR, "URL too long to append seek parameter");
     return -1;
-
-  output[0] = '\0';
-  size_t out_pos = 0;
-
-#define MERGE_APPEND_SEP()                                                                                             \
-  do {                                                                                                                 \
-    if (out_pos > 0) {                                                                                                 \
-      if (out_pos + 1 >= output_size)                                                                                  \
-        return -1;                                                                                                     \
-      output[out_pos++] = '&';                                                                                         \
-    }                                                                                                                  \
-  } while (0)
-
-#define MERGE_APPEND_PARAM(src, len)                                                                                   \
-  do {                                                                                                                 \
-    MERGE_APPEND_SEP();                                                                                                \
-    if (out_pos + (len) >= output_size)                                                                                \
-      return -1;                                                                                                       \
-    memcpy(output + out_pos, (src), (len));                                                                            \
-    out_pos += (len);                                                                                                  \
-  } while (0)
-
-  /* Pass 1: Walk base params. For each param name:
-   * - If override has params with the same name AND this is the first
-   *   occurrence of this name in base, emit ALL override params with that name.
-   * - If override has params with the same name but this is a duplicate
-   *   base occurrence, skip it (overrides already emitted).
-   * - If override has no param with this name, emit the base param. */
-  const char *bp = base_query;
-  while (bp && *bp) {
-    const char *bamp = strchr(bp, '&');
-    size_t bparam_len = bamp ? (size_t)(bamp - bp) : strlen(bp);
-    const char *beq = memchr(bp, '=', bparam_len);
-    size_t bname_len = beq ? (size_t)(beq - bp) : bparam_len;
-
-    /* Check if override has any param with the same name */
-    int overridden = 0;
-    const char *op = override_query;
-    while (op && *op) {
-      const char *oamp = strchr(op, '&');
-      size_t oparam_len = oamp ? (size_t)(oamp - op) : strlen(op);
-      const char *oeq = memchr(op, '=', oparam_len);
-      size_t oname_len = oeq ? (size_t)(oeq - op) : oparam_len;
-      (void)oparam_len;
-
-      if (oname_len == bname_len && memcmp(bp, op, bname_len) == 0) {
-        overridden = 1;
-        break;
-      }
-      op = oamp ? oamp + 1 : NULL;
-    }
-
-    if (overridden) {
-      /* Check if this name already appeared earlier in base */
-      int first_occurrence = 1;
-      const char *prev = base_query;
-      while (prev && prev < bp && *prev) {
-        const char *pamp = strchr(prev, '&');
-        size_t pparam_len = pamp ? (size_t)(pamp - prev) : strlen(prev);
-        const char *peq = memchr(prev, '=', pparam_len);
-        size_t pname_len = peq ? (size_t)(peq - prev) : pparam_len;
-
-        if (pname_len == bname_len && memcmp(prev, bp, bname_len) == 0) {
-          first_occurrence = 0;
-          break;
-        }
-        prev = (pamp && pamp + 1 < bp) ? pamp + 1 : NULL;
-      }
-
-      if (first_occurrence) {
-        /* Emit ALL override params with this name */
-        op = override_query;
-        while (op && *op) {
-          const char *oamp = strchr(op, '&');
-          size_t oparam_len = oamp ? (size_t)(oamp - op) : strlen(op);
-          const char *oeq = memchr(op, '=', oparam_len);
-          size_t oname_len = oeq ? (size_t)(oeq - op) : oparam_len;
-
-          if (oname_len == bname_len && memcmp(bp, op, bname_len) == 0) {
-            MERGE_APPEND_PARAM(op, oparam_len);
-          }
-          op = oamp ? oamp + 1 : NULL;
-        }
-      }
-      /* else: duplicate base name, skip (overrides already emitted) */
-    } else {
-      /* Not overridden, keep base param */
-      MERGE_APPEND_PARAM(bp, bparam_len);
-    }
-
-    bp = bamp ? bamp + 1 : NULL;
   }
-
-  /* Pass 2: Append override params whose name doesn't appear in base */
-  const char *op = override_query;
-  while (op && *op) {
-    const char *oamp = strchr(op, '&');
-    size_t oparam_len = oamp ? (size_t)(oamp - op) : strlen(op);
-    const char *oeq = memchr(op, '=', oparam_len);
-    size_t oname_len = oeq ? (size_t)(oeq - op) : oparam_len;
-
-    int found_in_base = 0;
-    const char *bp2 = base_query;
-    while (bp2 && *bp2) {
-      const char *bamp2 = strchr(bp2, '&');
-      size_t bparam_len2 = bamp2 ? (size_t)(bamp2 - bp2) : strlen(bp2);
-      const char *beq2 = memchr(bp2, '=', bparam_len2);
-      size_t bname_len2 = beq2 ? (size_t)(beq2 - bp2) : bparam_len2;
-
-      if (bname_len2 == oname_len && memcmp(bp2, op, oname_len) == 0) {
-        found_in_base = 1;
-        break;
-      }
-      bp2 = bamp2 ? bamp2 + 1 : NULL;
-    }
-
-    if (!found_in_base) {
-      MERGE_APPEND_PARAM(op, oparam_len);
-    }
-
-    op = oamp ? oamp + 1 : NULL;
-  }
-
-#undef MERGE_APPEND_PARAM
-#undef MERGE_APPEND_SEP
-
-  output[out_pos] = '\0';
   return 0;
 }
 
-service_t *service_create_from_http_url(const char *http_url) {
-  service_t *result = NULL;
-  char working_url[HTTP_URL_BUFFER_SIZE];
-  char *url_part;
-  size_t url_len;
+/* One "name[=value]" part of a query string */
+typedef struct {
+  const char *text;
+  size_t len;
+  size_t name_len;
+} query_param_t;
 
-  /* Validate input. strnlen + memcpy avoids strncpy's NUL-fill of the rest of
-   * the buffer, which is wasteful on the per-request URL parse path. */
-  if (!http_url || (url_len = strnlen(http_url, sizeof(working_url))) >= sizeof(working_url)) {
-    logger(LOG_ERROR, "Invalid or too long HTTP proxy URL");
-    return NULL;
+static int next_param(const char **cursor, query_param_t *param) {
+  if (!**cursor)
+    return 0;
+
+  param->text = *cursor;
+  param->len = strcspn(param->text, "&");
+  param->name_len = strcspn(param->text, "&=");
+  *cursor += param->len;
+  if (**cursor)
+    (*cursor)++;
+  return 1;
+}
+
+static int same_param_name(const query_param_t *a, const query_param_t *b) {
+  return a->name_len == b->name_len && memcmp(a->text, b->text, a->name_len) == 0;
+}
+
+/* Does a parameter of that name occur in query, before position end if given? */
+static int query_has_param(const char *query, const char *end, const query_param_t *param) {
+  query_param_t other;
+
+  while (next_param(&query, &other) && (!end || other.text < end)) {
+    if (same_param_name(&other, param))
+      return 1;
   }
-  memcpy(working_url, http_url, url_len + 1);
+  return 0;
+}
 
-  /* Check URL format: /http/host:port/path or http://host:port/path */
-  if (strncmp(working_url, "/http/", 6) == 0) {
-    url_part = working_url + 6;
-  } else if (strncmp(working_url, "http://", 7) == 0) {
-    url_part = working_url + 7;
-  } else {
-    logger(LOG_ERROR,
-           "Invalid HTTP proxy URL format (must start with /http/ "
-           "or http://): %s",
-           http_url);
-    return NULL;
+static int append_param(char *output, size_t output_size, size_t *len, const query_param_t *param) {
+  return str_appendf(output, output_size, len, "%s%.*s", *len > 0 ? "&" : "", (int)param->len, param->text);
+}
+
+/* Merge query strings (without the leading '?') with override semantics:
+ * - For each param name in base: if override has the same name, ALL override
+ *   instances replace ALL base instances (emitted at the first base position).
+ * - Override params whose name doesn't appear in base are appended.
+ * - Multiple same-name params in override are all preserved. */
+static int merge_query_strings(const char *base_query, const char *override_query, char *output, size_t output_size) {
+  const char *cursor = base_query;
+  query_param_t param;
+  size_t len = 0;
+
+  if (output_size == 0)
+    return -1;
+  output[0] = '\0';
+
+  while (next_param(&cursor, &param)) {
+    if (!query_has_param(override_query, NULL, &param)) {
+      if (append_param(output, output_size, &len, &param) != 0)
+        return -1;
+    } else if (!query_has_param(base_query, param.text, &param)) {
+      const char *override_cursor = override_query;
+      query_param_t other;
+      while (next_param(&override_cursor, &other)) {
+        if (same_param_name(&other, &param) && append_param(output, output_size, &len, &other) != 0)
+          return -1;
+      }
+    }
   }
 
-  /* Validate that we have at least a host */
-  if (!url_part || url_part[0] == '\0' || url_part[0] == '/') {
-    logger(LOG_ERROR, "HTTP proxy URL missing host: %s", http_url);
-    return NULL;
+  cursor = override_query;
+  while (next_param(&cursor, &param)) {
+    if (!query_has_param(base_query, NULL, &param) && append_param(output, output_size, &len, &param) != 0)
+      return -1;
   }
+  return 0;
+}
 
+/* Rewrite "<path_prefix>rest" or "<url_prefix>rest" to "<scheme>rest". Returns
+ * the position of rest in output, or NULL if url has neither prefix, has no
+ * host or is too long. */
+static char *normalize_service_url(const char *url, const char *path_prefix, const char *url_prefix, const char *scheme,
+                                   char *output, size_t output_size) {
+  const char *rest;
+
+  if (strncmp(url, path_prefix, strlen(path_prefix)) == 0)
+    rest = url + strlen(path_prefix);
+  else if (strncmp(url, url_prefix, strlen(url_prefix)) == 0)
+    rest = url + strlen(url_prefix);
+  else
+    return NULL;
+
+  if (rest[0] == '\0' || rest[0] == '/' || strlen(scheme) + strlen(rest) >= output_size)
+    return NULL;
+
+  snprintf(output, output_size, "%s%s", scheme, rest);
+  return output + strlen(scheme);
+}
+
+/* Create an RTSP or HTTP service */
+static service_t *create_unicast_service(service_type_t type, const char *url, const char *path_prefix,
+                                         const char *scheme) {
+  char upstream_url[HTTP_URL_BUFFER_SIZE];
+  char *authority, *query;
+  service_t *service;
+  char **url_field;
+
+  authority = url ? normalize_service_url(url, path_prefix, scheme, scheme, upstream_url, sizeof(upstream_url)) : NULL;
   /* Accept percent-encoded IPv6 brackets (%5B...%5D) in the authority */
-  if (url_normalize_encoded_ipv6_authority(url_part) < 0) {
-    logger(LOG_ERROR, "HTTP proxy URL has invalid encoded IPv6 host: %s", http_url);
+  if (!authority || url_normalize_encoded_ipv6_authority(authority) < 0) {
+    logger(LOG_ERROR, "Invalid or too long %s URL: %s", scheme, url ? url : "(null)");
     return NULL;
   }
 
-  /* Allocate and initialize service */
-  result = calloc(1, sizeof(service_t));
-  if (!result) {
-    logger(LOG_ERROR, "Failed to allocate service for HTTP proxy");
+  service = calloc(1, sizeof(*service));
+  if (!service) {
+    logger(LOG_ERROR, "Failed to allocate memory for %s service", scheme);
+    return NULL;
+  }
+  service->service_type = type;
+
+  query = strchr(authority, '?');
+  if (query) {
+    if (extract_seek_config(query, &service->seek) != 0) {
+      logger(LOG_ERROR, "Invalid seek parameters in %s URL: %s", scheme, url);
+      service_free(service);
+      return NULL;
+    }
+    extract_common_params(query, service);
+  }
+
+  url_field = type == SERVICE_RTSP ? &service->rtsp_url : &service->http_url;
+  *url_field = strdup(upstream_url);
+  service->url = strdup(url);
+  if (!*url_field || !service->url) {
+    logger(LOG_ERROR, "Failed to allocate memory for %s URL", scheme);
+    service_free(service);
     return NULL;
   }
 
-  result->service_type = SERVICE_HTTP;
-  result->source = SERVICE_SOURCE_INLINE;
+  logger(LOG_DEBUG, "Created service: %s -> %s", url, upstream_url);
+  return service;
+}
 
-  /* Store the original URL */
-  result->url = strdup(http_url);
-  if (!result->url) {
-    logger(LOG_ERROR, "Failed to duplicate URL for HTTP proxy service");
-    free(result);
-    return NULL;
-  }
+service_t *service_create_from_http_url(const char *http_url) {
+  return create_unicast_service(SERVICE_HTTP, http_url, "/http/", "http://");
+}
 
-  /* Build full HTTP URL: http://host:port/path */
-  /* Use larger buffer to accommodate "http://" prefix + url_part */
-  char full_url[HTTP_URL_BUFFER_SIZE + 8];
-  snprintf(full_url, sizeof(full_url), "http://%s", url_part);
-  result->http_url = strdup(full_url);
-  if (!result->http_url) {
-    logger(LOG_ERROR, "Failed to duplicate HTTP URL for service");
-    free(result->url);
-    free(result);
-    return NULL;
-  }
-
-  /* Extract r2h-* parameters from HTTP URL (removes in-place) */
-  char *query_start = strchr(result->http_url, '?');
-  if (query_start) {
-    service_extract_seek_params(query_start, &result->seek_param_name, &result->seek_param_value,
-                                &result->seek_begin_offset_seconds, &result->seek_end_offset_seconds,
-                                &result->seek_mode, &result->seek_mode_tz_explicit,
-                                &result->seek_mode_tz_offset_seconds, &result->seek_mode_window_seconds);
-    service_extract_seek_tz_param(query_start, &result->seek_tz_explicit, &result->seek_tz_offset_seconds);
-    service_extract_ifname_params(query_start, &result->ifname, &result->ifname_fcc);
-    service_strip_query_param(query_start, "r2h-token");
-    service_strip_query_param(query_start, "r2h-filename");
-  }
-
-  logger(LOG_DEBUG, "Created HTTP proxy service: %s -> %s", http_url, result->http_url);
-  if (result->seek_param_value) {
-    logger(LOG_DEBUG, "HTTP: Extracted %s parameter: %s", result->seek_param_name ? result->seek_param_name : "seek",
-           result->seek_param_value);
-  }
-
-  return result;
+service_t *service_create_from_rtsp_url(const char *http_url) {
+  return create_unicast_service(SERVICE_RTSP, http_url, "/rtsp/", "rtsp://");
 }
 
 service_t *service_create_from_udpxy_url(const char *url) {
-  char working_url[HTTP_URL_BUFFER_SIZE];
-  size_t url_len;
-
-  /* Validate input */
-  if (!url || (url_len = strnlen(url, sizeof(working_url))) >= sizeof(working_url)) {
-    logger(LOG_ERROR, "Invalid or too long URL");
-    return NULL;
-  }
-  memcpy(working_url, url, url_len + 1);
-
-  /* Determine service type and delegate to appropriate function */
-  if (strncmp(working_url, "/rtp/", 5) == 0 || strncmp(working_url, "/udp/", 5) == 0) {
-    /* RTP/UDP service - service_create_from_rtp_url handles both */
+  if (strncmp(url, "/rtp/", 5) == 0 || strncmp(url, "/udp/", 5) == 0)
     return service_create_from_rtp_url(url);
-  } else if (strncmp(working_url, "/rtsp/", 6) == 0) {
-    /* RTSP service - use service_create_from_rtsp_url */
+  if (strncmp(url, "/rtsp/", 6) == 0)
     return service_create_from_rtsp_url(url);
-  } else if (strncmp(working_url, "/http/", 6) == 0) {
-    /* HTTP proxy service - use service_create_from_http_url */
+  if (strncmp(url, "/http/", 6) == 0)
     return service_create_from_http_url(url);
-  } else {
-    logger(LOG_DEBUG,
-           "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or "
-           "/http/): %s",
-           url);
-    return NULL;
-  }
-}
-service_t *service_create_from_rtsp_url(const char *http_url) {
-  service_t *result = NULL;
-  char working_url[HTTP_URL_BUFFER_SIZE];
-  char *url_part;
-  char *query_start;
-  char rtsp_url[HTTP_URL_BUFFER_SIZE];
-  char *seek_param_name = NULL;
-  char *seek_param_value = NULL;
-  int seek_begin_offset_seconds = 0;
-  int seek_end_offset_seconds = 0;
-  seek_mode_t seek_mode = SEEK_MODE_PASSTHROUGH;
-  int seek_mode_tz_explicit = 0;
-  int seek_mode_tz_offset_seconds = 0;
-  int seek_mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
-  int seek_tz_explicit = 0;
-  int seek_tz_offset_seconds = 0;
 
-  /* Validate input */
-  size_t url_len;
-  if (!http_url || (url_len = strnlen(http_url, sizeof(working_url))) >= sizeof(working_url)) {
-    logger(LOG_ERROR, "Invalid or too long RTSP URL");
-    return NULL;
-  }
-  memcpy(working_url, http_url, url_len + 1);
-
-  /* Check if URL starts with rtsp:// or /rtsp/ and extract the part after
-   * prefix */
-  if (strncmp(working_url, "rtsp://", 7) == 0) {
-    url_part = working_url + 7;
-  } else if (strncmp(working_url, "/rtsp/", 6) == 0) {
-    url_part = working_url + 6;
-  } else {
-    logger(LOG_ERROR, "Invalid RTSP URL format (must start with rtsp:// or /rtsp/)");
-    return NULL;
-  }
-
-  if (strlen(url_part) == 0) {
-    logger(LOG_ERROR, "RTSP URL part is empty");
-    return NULL;
-  }
-
-  /* Accept percent-encoded IPv6 brackets (%5B...%5D) in the authority */
-  if (url_normalize_encoded_ipv6_authority(url_part) < 0) {
-    logger(LOG_ERROR, "RTSP URL has invalid encoded IPv6 host: %s", http_url);
-    return NULL;
-  }
-
-  /* Extract r2h-* parameters from query string (modifies url_part in-place) */
-  char *ifname = NULL, *ifname_fcc = NULL;
-  query_start = strchr(url_part, '?');
-  if (query_start) {
-    if (service_extract_seek_params(query_start, &seek_param_name, &seek_param_value, &seek_begin_offset_seconds,
-                                    &seek_end_offset_seconds, &seek_mode, &seek_mode_tz_explicit,
-                                    &seek_mode_tz_offset_seconds, &seek_mode_window_seconds) < 0) {
-      return NULL;
-    }
-    service_extract_seek_tz_param(query_start, &seek_tz_explicit, &seek_tz_offset_seconds);
-    service_extract_ifname_params(query_start, &ifname, &ifname_fcc);
-    service_strip_query_param(query_start, "r2h-token");
-    service_strip_query_param(query_start, "r2h-filename");
-  }
-
-  /* Allocate service structure */
-  result = calloc(1, sizeof(service_t));
-  if (!result) {
-    logger(LOG_ERROR, "Failed to allocate memory for RTSP service");
-    goto cleanup;
-  }
-
-  result->service_type = SERVICE_RTSP;
-  result->ifname = ifname;
-  result->ifname_fcc = ifname_fcc;
-  ifname = NULL;     /* Transfer ownership */
-  ifname_fcc = NULL; /* Transfer ownership */
-
-  /* Build full RTSP URL */
-  if (strlen(url_part) + 7 >= sizeof(rtsp_url)) {
-    logger(LOG_ERROR, "RTSP URL too long: %zu bytes", strlen(url_part) + 7);
-    goto cleanup;
-  }
-  snprintf(rtsp_url, sizeof(rtsp_url), "rtsp://%s", url_part);
-
-  /* Store RTSP URL and seek parameters */
-  result->rtsp_url = strdup(rtsp_url);
-  if (!result->rtsp_url) {
-    logger(LOG_ERROR, "Failed to allocate memory for RTSP URL");
-    goto cleanup;
-  }
-
-  result->seek_param_name = seek_param_name;
-  seek_param_name = NULL; /* Transfer ownership */
-  result->seek_param_value = seek_param_value;
-  seek_param_value = NULL; /* Transfer ownership */
-  result->seek_begin_offset_seconds = seek_begin_offset_seconds;
-  result->seek_end_offset_seconds = seek_end_offset_seconds;
-  result->seek_mode = seek_mode;
-  result->seek_mode_tz_explicit = seek_mode_tz_explicit;
-  result->seek_mode_tz_offset_seconds = seek_mode_tz_offset_seconds;
-  result->seek_mode_window_seconds = seek_mode_window_seconds;
-  result->seek_tz_explicit = seek_tz_explicit;
-  result->seek_tz_offset_seconds = seek_tz_offset_seconds;
-
-  result->url = strdup(http_url);
-  if (!result->url) {
-    logger(LOG_ERROR, "Failed to allocate memory for HTTP URL");
-    goto cleanup;
-  }
-
-  logger(LOG_DEBUG, "Parsed RTSP URL: %s", result->rtsp_url);
-  if (result->seek_param_value) {
-    logger(LOG_DEBUG, "Parsed %s parameter: %s", result->seek_param_name ? result->seek_param_name : "seek",
-           result->seek_param_value);
-  }
-
-  return result;
-
-cleanup:
-  if (seek_param_name)
-    free(seek_param_name);
-  if (seek_param_value)
-    free(seek_param_value);
-  if (ifname)
-    free(ifname);
-  if (ifname_fcc)
-    free(ifname_fcc);
-
-  if (result) {
-    service_free(result);
-  }
-
+  logger(LOG_DEBUG, "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or /http/): %s", url);
   return NULL;
+}
+
+/* Append a configured r2h-* parameter to the merged URL unless the request
+ * carries its own. */
+static int append_configured_param(char *url, size_t url_size, char *request_query, const char *name,
+                                   const char *value) {
+  size_t len = strlen(url);
+
+  if (find_query_param(request_query, name, strlen(name)))
+    return 0;
+  return str_appendf(url, url_size, &len, "%c%s=%s", strchr(url, '?') ? '&' : '?', name, value);
 }
 
 service_t *service_create_with_query_merge(service_t *configured_service, const char *request_url,
                                            service_type_t expected_type) {
   char merged_url[HTTP_URL_BUFFER_SIZE];
-  char *query_start, *existing_query;
-  const char *base_url;
-  const char *type_name;
+  char value[64];
+  char *request_query;
+  const seek_config_t *seek;
+  const char *base_url, *base_query;
+  size_t base_len;
+  int failed;
 
-  /* Validate inputs */
-  if (!configured_service || !request_url) {
+  if (!configured_service || !request_url || configured_service->service_type != expected_type) {
     logger(LOG_ERROR, "Invalid parameters for query merge");
     return NULL;
   }
 
-  /* Check if this is the expected service type */
-  if (configured_service->service_type != expected_type) {
-    type_name = (expected_type == SERVICE_RTSP) ? "RTSP" : (expected_type == SERVICE_HTTP) ? "HTTP" : "RTP";
-    logger(LOG_ERROR, "Service is not %s type", type_name);
+  base_url = expected_type == SERVICE_RTSP   ? configured_service->rtsp_url
+             : expected_type == SERVICE_HTTP ? configured_service->http_url
+                                             : configured_service->rtp_url;
+  if (!base_url) {
+    logger(LOG_ERROR, "Configured service has no upstream URL");
     return NULL;
   }
 
-  /* Get base URL based on service type */
-  if (expected_type == SERVICE_RTSP) {
-    if (!configured_service->rtsp_url) {
-      logger(LOG_ERROR, "Configured RTSP service has no rtsp_url");
-      return NULL;
-    }
-    base_url = configured_service->rtsp_url;
-    type_name = "RTSP";
-  } else if (expected_type == SERVICE_HTTP) {
-    if (!configured_service->http_url) {
-      logger(LOG_ERROR, "Configured HTTP service has no http_url");
-      return NULL;
-    }
-    base_url = configured_service->http_url;
-    type_name = "HTTP";
-  } else /* SERVICE_MRTP */
-  {
-    if (!configured_service->rtp_url) {
-      logger(LOG_ERROR, "Configured RTP service has no URL");
-      return NULL;
-    }
-    base_url = configured_service->rtp_url;
-    type_name = "RTP";
-  }
-
-  /* Find query parameters in request URL */
-  query_start = strchr(request_url, '?');
-  if (!query_start) {
-    /* No request query params: nothing to merge, just hand back a fresh clone
-     * of the configured service. We deliberately do NOT use NULL as the "no
-     * merge needed" sentinel — NULL is reserved strictly for failures (e.g.
-     * merged URL too long for HTTP_URL_BUFFER_SIZE). Otherwise the caller
-     * cannot tell apart "user sent no params" from "user's params were
-     * silently discarded by an overflow", and the latter would let long
-     * requests behave as if the client never sent its overrides. */
+  /* NULL is reserved for failures, so that a caller never mistakes discarded
+   * request parameters for a request without any. */
+  request_query = strchr(request_url, '?');
+  if (!request_query)
     return service_clone(configured_service);
+
+  base_len = strcspn(base_url, "?");
+  base_query = base_url[base_len] ? base_url + base_len + 1 : "";
+  if (base_len + 1 >= sizeof(merged_url)) {
+    logger(LOG_ERROR, "Upstream URL too long for merging");
+    return NULL;
+  }
+  memcpy(merged_url, base_url, base_len);
+  merged_url[base_len] = '?';
+  failed =
+      merge_query_strings(base_query, request_query + 1, merged_url + base_len + 1, sizeof(merged_url) - base_len - 1);
+
+  /* The configured r2h-* parameters were taken out of the URL when the service
+   * was created. Put back those the request does not override; creating the
+   * service from the merged URL takes them out again, so none reach upstream. */
+  seek = &configured_service->seek;
+  if (seek->param_name)
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-seek-name", seek->param_name);
+  if (seek->begin_offset_seconds != 0 || seek->end_offset_seconds != 0) {
+    snprintf(value, sizeof(value), "%d,%d", seek->begin_offset_seconds, seek->end_offset_seconds);
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-seek-offset", value);
+  }
+  if (seek->mode == SEEK_MODE_RANGE) {
+    if (seek->mode_tz_explicit)
+      snprintf(value, sizeof(value), "range(UTC%+d/%d)", seek->mode_tz_offset_seconds / 3600,
+               seek->mode_window_seconds);
+    else
+      snprintf(value, sizeof(value), "range(/%d)", seek->mode_window_seconds);
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-seek-mode", value);
+  }
+  if (seek->tz_explicit) {
+    snprintf(value, sizeof(value), "UTC%+d", seek->tz_offset_seconds / 3600);
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-seek-tz", value);
+  }
+  if (configured_service->ifname)
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-ifname",
+                                      configured_service->ifname);
+  if (configured_service->ifname_fcc)
+    failed |= append_configured_param(merged_url, sizeof(merged_url), request_query, "r2h-ifname-fcc",
+                                      configured_service->ifname_fcc);
+
+  if (failed) {
+    logger(LOG_ERROR, "Merged %s URL too long",
+           expected_type == SERVICE_RTSP   ? "RTSP"
+           : expected_type == SERVICE_HTTP ? "HTTP"
+                                           : "RTP");
+    return NULL;
   }
 
-  /* Find query parameters in configured service's URL */
-  existing_query = strchr(base_url, '?');
+  logger(LOG_DEBUG, "Creating service with merged URL: %s", merged_url);
 
-  if (existing_query) {
-    /* Service URL already has query params - merge with override semantics */
-    size_t base_len = (size_t)(existing_query - base_url);
-    if (base_len >= sizeof(merged_url)) {
-      logger(LOG_ERROR, "%s URL too long for merging", type_name);
-      return NULL;
-    }
-
-    /* Copy base URL (without query) and add '?' */
-    memcpy(merged_url, base_url, base_len);
-    merged_url[base_len] = '?';
-
-    /* Merge query strings: override params replace same-name base params */
-    if (merge_query_strings(existing_query + 1, query_start + 1, merged_url + base_len + 1,
-                            sizeof(merged_url) - base_len - 1) < 0) {
-      logger(LOG_ERROR, "Merged %s URL too long", type_name);
-      return NULL;
-    }
-  } else {
-    /* Service URL has no query params - just append request params */
-    size_t url_len = strlen(base_url);
-    size_t query_len = strlen(query_start);
-    if (url_len + query_len >= sizeof(merged_url)) {
-      logger(LOG_ERROR, "%s URL too long for merging", type_name);
-      return NULL;
-    }
-    memcpy(merged_url, base_url, url_len);
-    memcpy(merged_url + url_len, query_start, query_len);
-    merged_url[url_len + query_len] = '\0';
-  }
-
-  /* For every internal r2h-* control parameter, the request takes precedence
-   * over the M3U-configured value. The request's copy (if any) is already in
-   * merged_url after merge_query_strings, so we only append the configured
-   * fallback when the request didn't supply that param. Re-parsing the merged
-   * URL via service_create_from_*_url strips r2h-* before the upstream URI is
-   * emitted, so neither side leaks. */
-
-  if (configured_service->seek_param_name && !request_query_has(query_start, "r2h-seek-name")) {
-    char seek_name_param[256];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    snprintf(seek_name_param, sizeof(seek_name_param), "%sr2h-seek-name=%s", separator,
-             configured_service->seek_param_name);
-    if (strlen(merged_url) + strlen(seek_name_param) < sizeof(merged_url)) {
-      strcat(merged_url, seek_name_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-seek-name too long", type_name);
-      return NULL;
-    }
-  }
-
-  if ((configured_service->seek_begin_offset_seconds != 0 || configured_service->seek_end_offset_seconds != 0) &&
-      !request_query_has(query_start, "r2h-seek-offset")) {
-    char seek_offset_param[64];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    if (configured_service->seek_begin_offset_seconds == configured_service->seek_end_offset_seconds) {
-      snprintf(seek_offset_param, sizeof(seek_offset_param), "%sr2h-seek-offset=%d", separator,
-               configured_service->seek_begin_offset_seconds);
-    } else {
-      snprintf(seek_offset_param, sizeof(seek_offset_param), "%sr2h-seek-offset=%d,%d", separator,
-               configured_service->seek_begin_offset_seconds, configured_service->seek_end_offset_seconds);
-    }
-    if (strlen(merged_url) + strlen(seek_offset_param) < sizeof(merged_url)) {
-      strcat(merged_url, seek_offset_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-seek-offset too long", type_name);
-      return NULL;
-    }
-  }
-
-  if (configured_service->seek_mode == SEEK_MODE_RANGE && !request_query_has(query_start, "r2h-seek-mode")) {
-    char seek_mode_param[96];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    if (configured_service->seek_mode_tz_explicit) {
-      int tz_hours = configured_service->seek_mode_tz_offset_seconds / 3600;
-      snprintf(seek_mode_param, sizeof(seek_mode_param), "%sr2h-seek-mode=range(UTC%+d/%d)", separator, tz_hours,
-               configured_service->seek_mode_window_seconds);
-    } else {
-      snprintf(seek_mode_param, sizeof(seek_mode_param), "%sr2h-seek-mode=range(/%d)", separator,
-               configured_service->seek_mode_window_seconds);
-    }
-    if (strlen(merged_url) + strlen(seek_mode_param) < sizeof(merged_url)) {
-      strcat(merged_url, seek_mode_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-seek-mode too long", type_name);
-      return NULL;
-    }
-  }
-
-  if (configured_service->seek_tz_explicit && !request_query_has(query_start, "r2h-seek-tz")) {
-    char seek_tz_param[32];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    int tz_hours = configured_service->seek_tz_offset_seconds / 3600;
-    if (tz_hours > 0) {
-      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC%%2B%d", separator, tz_hours);
-    } else if (tz_hours < 0) {
-      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC%d", separator, tz_hours);
-    } else {
-      snprintf(seek_tz_param, sizeof(seek_tz_param), "%sr2h-seek-tz=UTC", separator);
-    }
-    if (strlen(merged_url) + strlen(seek_tz_param) < sizeof(merged_url)) {
-      strcat(merged_url, seek_tz_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-seek-tz too long", type_name);
-      return NULL;
-    }
-  }
-
-  if (configured_service->ifname && !request_query_has(query_start, "r2h-ifname")) {
-    char ifname_param[IFNAMSIZ + 16];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    snprintf(ifname_param, sizeof(ifname_param), "%sr2h-ifname=%s", separator, configured_service->ifname);
-    if (strlen(merged_url) + strlen(ifname_param) < sizeof(merged_url)) {
-      strcat(merged_url, ifname_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-ifname too long", type_name);
-      return NULL;
-    }
-  }
-
-  if (configured_service->ifname_fcc && !request_query_has(query_start, "r2h-ifname-fcc")) {
-    char ifname_fcc_param[IFNAMSIZ + 20];
-    const char *separator = strchr(merged_url, '?') ? "&" : "?";
-    snprintf(ifname_fcc_param, sizeof(ifname_fcc_param), "%sr2h-ifname-fcc=%s", separator,
-             configured_service->ifname_fcc);
-    if (strlen(merged_url) + strlen(ifname_fcc_param) < sizeof(merged_url)) {
-      strcat(merged_url, ifname_fcc_param);
-    } else {
-      logger(LOG_ERROR, "Merged %s URL with r2h-ifname-fcc too long", type_name);
-      return NULL;
-    }
-  }
-
-  /* Create new service from merged URL */
-  logger(LOG_DEBUG, "Creating %s service with merged URL: %s", type_name, merged_url);
-
-  if (expected_type == SERVICE_RTSP) {
+  if (expected_type == SERVICE_RTSP)
     return service_create_from_rtsp_url(merged_url);
-  } else if (expected_type == SERVICE_HTTP) {
+  if (expected_type == SERVICE_HTTP)
     return service_create_from_http_url(merged_url);
-  } else /* SERVICE_MRTP */
-  {
-    return service_create_from_rtp_url(merged_url);
-  }
-}
-
-service_t *service_create_from_rtp_url(const char *http_url) {
-  service_t *result = NULL;
-  char working_url[HTTP_URL_BUFFER_SIZE];
-  char *url_part;
-  struct rtp_url_components components;
-  struct addrinfo hints, *res = NULL, *msrc_res = NULL, *fcc_res = NULL;
-  struct sockaddr_storage *res_addr = NULL, *msrc_res_addr = NULL, *fcc_res_addr = NULL;
-  struct addrinfo *res_ai = NULL, *msrc_res_ai = NULL, *fcc_res_ai = NULL;
-  int r = 0, rr = 0, rrr = 0;
-
-  /* Validate input */
-  size_t url_len;
-  if (!http_url || (url_len = strnlen(http_url, sizeof(working_url))) >= sizeof(working_url)) {
-    logger(LOG_ERROR, "Invalid or too long RTP URL");
-    return NULL;
-  }
-  memcpy(working_url, http_url, url_len + 1);
-
-  /* Check URL format and extract the part after prefix */
-  if (strncmp(working_url, "rtp://", 6) == 0) {
-    /* Direct RTP URL format: rtp://multicast_addr:port[@source]?query */
-    url_part = working_url + 6; /* Skip "rtp://" */
-  } else if (strncmp(working_url, "/rtp/", 5) == 0) {
-    /* HTTP request format: /rtp/multicast_addr:port[@source]?query */
-    url_part = working_url + 5; /* Skip "/rtp/" */
-  } else if (strncmp(working_url, "udp://", 6) == 0) {
-    /* Direct UDP URL format: udp://multicast_addr:port[@source]?query */
-    url_part = working_url + 6; /* Skip "udp://" */
-  } else if (strncmp(working_url, "/udp/", 5) == 0) {
-    /* HTTP request format: /udp/multicast_addr:port[@source]?query */
-    url_part = working_url + 5; /* Skip "/udp/" */
-  } else {
-    logger(LOG_ERROR, "Invalid RTP/UDP URL format (must start with rtp://, "
-                      "/rtp/, udp://, or /udp/)");
-    return NULL;
-  }
-
-  /* Check if URL part is empty */
-  if (strlen(url_part) == 0) {
-    logger(LOG_ERROR, "RTP URL part is empty");
-    return NULL;
-  }
-
-  /* Allocate service structure */
-  result = calloc(1, sizeof(service_t));
-  if (!result) {
-    logger(LOG_ERROR, "Failed to allocate memory for RTP service structure");
-    return NULL;
-  }
-
-  /* Set service type to RTP */
-  result->service_type = SERVICE_MRTP;
-
-  /* Extract r2h-ifname and r2h-ifname-fcc before storing URL (removes
-   * in-place) */
-  {
-    char *qstart = strchr(url_part, '?');
-    service_extract_ifname_params(qstart, &result->ifname, &result->ifname_fcc);
-    service_strip_query_param(qstart, "r2h-token");
-    service_strip_query_param(qstart, "r2h-filename");
-  }
-
-  /* Build and store full RTP URL (rtp://) - r2h-* auth/control params stripped */
-  char rtp_url[HTTP_URL_BUFFER_SIZE];
-  if (strlen(url_part) + 6 >= sizeof(rtp_url)) {
-    logger(LOG_ERROR, "RTP URL too long: %zu bytes", strlen(url_part) + 6);
-    service_free(result);
-    return NULL;
-  }
-  snprintf(rtp_url, sizeof(rtp_url), "rtp://%s", url_part);
-  result->rtp_url = strdup(rtp_url);
-  if (!result->rtp_url) {
-    logger(LOG_ERROR, "Failed to allocate memory for RTP URL");
-    service_free(result);
-    return NULL;
-  }
-
-  /* Parse RTP URL components */
-  if (parse_rtp_url_components(url_part, &components) != 0) {
-    logger(LOG_ERROR, "Failed to parse RTP URL components");
-    service_free(result);
-    return NULL;
-  }
-
-  logger(LOG_DEBUG, "Parsed RTP URL: mcast=%s:%s", components.multicast_addr, components.multicast_port);
-  if (components.has_source) {
-    logger(LOG_DEBUG, " src=%s:%s", components.source_addr, components.source_port);
-  }
-  if (components.has_fcc) {
-    logger(LOG_DEBUG, " fcc=%s:%s", components.fcc_addr, components.fcc_port);
-  }
-  if (components.fec_port > 0) {
-    logger(LOG_DEBUG, " fec_port=%u", components.fec_port);
-  }
-
-  /* Resolve addresses */
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_socktype = SOCK_DGRAM;
-
-  /* Resolve multicast address */
-  r = getaddrinfo(components.multicast_addr, components.multicast_port, &hints, &res);
-  if (r != 0) {
-    logger(LOG_ERROR, "Cannot resolve multicast address %s:%s. GAI: %s", components.multicast_addr,
-           components.multicast_port, gai_strerror(r));
-    service_free(result);
-    return NULL;
-  }
-
-  /* Resolve source address if present */
-  if (components.has_source) {
-    const char *src_port = components.source_port[0] ? components.source_port : NULL;
-    rr = getaddrinfo(components.source_addr, src_port, &hints, &msrc_res);
-    if (rr != 0) {
-      logger(LOG_ERROR, "Cannot resolve source address %s. GAI: %s", components.source_addr, gai_strerror(rr));
-      freeaddrinfo(res);
-      service_free(result);
-      return NULL;
-    }
-  }
-
-  /* Resolve FCC address if present */
-  if (components.has_fcc) {
-    const char *fcc_port = components.fcc_port[0] ? components.fcc_port : NULL;
-    rrr = getaddrinfo(components.fcc_addr, fcc_port, &hints, &fcc_res);
-    if (rrr != 0) {
-      logger(LOG_ERROR, "Cannot resolve FCC address %s. GAI: %s", components.fcc_addr, gai_strerror(rrr));
-      freeaddrinfo(res);
-      if (msrc_res)
-        freeaddrinfo(msrc_res);
-      service_free(result);
-      return NULL;
-    }
-  }
-
-  /* Warn about ambiguous addresses */
-  if (res->ai_next != NULL) {
-    logger(LOG_WARN, "Multicast address is ambiguous (multiple results)");
-  }
-  if (msrc_res && msrc_res->ai_next != NULL) {
-    logger(LOG_WARN, "Source address is ambiguous (multiple results)");
-  }
-  if (fcc_res && fcc_res->ai_next != NULL) {
-    logger(LOG_WARN, "FCC address is ambiguous (multiple results)");
-  }
-
-  /* Allocate and copy multicast address structures */
-  res_addr = malloc(sizeof(struct sockaddr_storage));
-  res_ai = malloc(sizeof(struct addrinfo));
-  if (!res_addr || !res_ai) {
-    logger(LOG_ERROR, "Failed to allocate memory for address structures");
-    freeaddrinfo(res);
-    if (msrc_res)
-      freeaddrinfo(msrc_res);
-    if (fcc_res)
-      freeaddrinfo(fcc_res);
-    free(res_addr);
-    free(res_ai);
-    service_free(result);
-    return NULL;
-  }
-
-  memcpy(res_addr, res->ai_addr, res->ai_addrlen);
-  memcpy(res_ai, res, sizeof(struct addrinfo));
-  res_ai->ai_addr = (struct sockaddr *)res_addr;
-  res_ai->ai_canonname = NULL;
-  res_ai->ai_next = NULL;
-  result->addr = res_ai;
-
-  /* Set up source address */
-  result->msrc_addr = NULL;
-  result->msrc = NULL;
-  if (components.has_source) {
-    msrc_res_addr = malloc(sizeof(struct sockaddr_storage));
-    msrc_res_ai = malloc(sizeof(struct addrinfo));
-    if (!msrc_res_addr || !msrc_res_ai) {
-      logger(LOG_ERROR, "Failed to allocate memory for source address structures");
-      freeaddrinfo(res);
-      freeaddrinfo(msrc_res);
-      if (fcc_res)
-        freeaddrinfo(fcc_res);
-      free(msrc_res_addr);
-      free(msrc_res_ai);
-      service_free(result);
-      return NULL;
-    }
-
-    memcpy(msrc_res_addr, msrc_res->ai_addr, msrc_res->ai_addrlen);
-    memcpy(msrc_res_ai, msrc_res, sizeof(struct addrinfo));
-    msrc_res_ai->ai_addr = (struct sockaddr *)msrc_res_addr;
-    msrc_res_ai->ai_canonname = NULL;
-    msrc_res_ai->ai_next = NULL;
-    result->msrc_addr = msrc_res_ai;
-
-    /* Create source string for compatibility */
-    char source_str[HTTP_SOURCE_STRING_SIZE];
-    if (components.source_port[0]) {
-      snprintf(source_str, sizeof(source_str), "%s:%s", components.source_addr, components.source_port);
-    } else {
-      strncpy(source_str, components.source_addr, sizeof(source_str) - 1);
-      source_str[sizeof(source_str) - 1] = '\0';
-    }
-    result->msrc = strdup(source_str);
-    if (!result->msrc) {
-      logger(LOG_ERROR, "Failed to allocate memory for source string");
-      freeaddrinfo(res);
-      freeaddrinfo(msrc_res);
-      if (fcc_res)
-        freeaddrinfo(fcc_res);
-      service_free(result);
-      return NULL;
-    }
-  } else {
-    result->msrc = strdup("");
-    if (!result->msrc) {
-      logger(LOG_ERROR, "Failed to allocate memory for empty source string");
-      freeaddrinfo(res);
-      if (msrc_res)
-        freeaddrinfo(msrc_res);
-      if (fcc_res)
-        freeaddrinfo(fcc_res);
-      service_free(result);
-      return NULL;
-    }
-  }
-
-  /* Set up FCC address */
-  result->fcc_addr = NULL;
-  result->fcc_type = components.fcc_type;
-  result->fec_port = components.fec_port;
-  if (components.has_fcc && (fcc_res->ai_family != AF_INET || res->ai_family != AF_INET)) {
-    /* FCC protocol carries 4-byte IPv4 addresses in its packet body; there is
-     * no known IPv6 protocol variant. Disable FCC and fall back to plain
-     * multicast. */
-    logger(LOG_WARN, "FCC is IPv4-only (protocol limitation), ignoring fcc=%s:%s and falling back to plain multicast",
-           components.fcc_addr, components.fcc_port);
-    components.has_fcc = 0;
-  }
-  if (components.has_fcc) {
-    fcc_res_addr = malloc(sizeof(struct sockaddr_storage));
-    fcc_res_ai = malloc(sizeof(struct addrinfo));
-    if (!fcc_res_addr || !fcc_res_ai) {
-      logger(LOG_ERROR, "Failed to allocate memory for FCC address structures");
-      freeaddrinfo(res);
-      if (msrc_res)
-        freeaddrinfo(msrc_res);
-      freeaddrinfo(fcc_res);
-      free(fcc_res_addr);
-      free(fcc_res_ai);
-      service_free(result);
-      return NULL;
-    }
-
-    memcpy(fcc_res_addr, fcc_res->ai_addr, fcc_res->ai_addrlen);
-    memcpy(fcc_res_ai, fcc_res, sizeof(struct addrinfo));
-    fcc_res_ai->ai_addr = (struct sockaddr *)fcc_res_addr;
-    fcc_res_ai->ai_canonname = NULL;
-    fcc_res_ai->ai_next = NULL;
-    result->fcc_addr = fcc_res_ai;
-
-    /* Determine FCC type based on explicit parameter or port-based detection */
-    if (components.fcc_type_explicit) {
-      logger(LOG_DEBUG, "FCC type explicitly set to %s", result->fcc_type == FCC_TYPE_HUAWEI ? "Huawei" : "Telecom");
-    }
-  }
-
-  /* Free temporary addrinfo structures */
-  freeaddrinfo(res);
-  if (msrc_res)
-    freeaddrinfo(msrc_res);
-  if (fcc_res)
-    freeaddrinfo(fcc_res);
-
-  /* Store original URL for reference */
-  result->url = strdup(http_url);
-  if (!result->url) {
-    logger(LOG_ERROR, "Failed to allocate memory for URL");
-    service_free(result);
-    return NULL;
-  }
-
-  logger(LOG_DEBUG, "Created RTP service from URL: %s", http_url);
-  return result;
+  return service_create_from_rtp_url(merged_url);
 }
 
 /* Clone addrinfo structure with embedded sockaddr */
 static struct addrinfo *clone_addrinfo(const struct addrinfo *src) {
-  struct addrinfo *cloned;
+  struct addrinfo *cloned = malloc(sizeof(*cloned));
 
-  if (!src) {
+  if (!cloned)
     return NULL;
-  }
 
-  cloned = malloc(sizeof(struct addrinfo));
-  if (!cloned) {
-    return NULL;
-  }
-
-  /* Copy all fields */
-  memcpy(cloned, src, sizeof(struct addrinfo));
-
-  /* Clone embedded sockaddr */
-  if (src->ai_addr && src->ai_addrlen > 0) {
-    cloned->ai_addr = malloc(src->ai_addrlen);
-    if (!cloned->ai_addr) {
-      free(cloned);
-      return NULL;
-    }
-    memcpy(cloned->ai_addr, src->ai_addr, src->ai_addrlen);
-  } else {
-    cloned->ai_addr = NULL;
-  }
-
-  /* Don't copy ai_next - cloned addrinfo is standalone */
+  *cloned = *src;
   cloned->ai_next = NULL;
-  cloned->ai_canonname = NULL; /* Don't clone canonname */
-
+  cloned->ai_canonname = NULL;
+  cloned->ai_addr = malloc(src->ai_addrlen);
+  if (!cloned->ai_addr) {
+    free(cloned);
+    return NULL;
+  }
+  memcpy(cloned->ai_addr, src->ai_addr, src->ai_addrlen);
   return cloned;
 }
 
-service_t *service_clone(service_t *service) {
-  service_t *cloned;
+/* Free an addrinfo created by clone_addrinfo() */
+static void free_cloned_addrinfo(struct addrinfo *ai) {
+  if (ai)
+    free(ai->ai_addr);
+  free(ai);
+}
 
-  if (!service) {
+/* Resolve a UDP endpoint, using the first result */
+static struct addrinfo *resolve_address(const char *description, const char *addr, const char *port) {
+  struct addrinfo hints = {0};
+  struct addrinfo *res, *cloned;
+  int r;
+
+  hints.ai_socktype = SOCK_DGRAM;
+  r = getaddrinfo(addr, port[0] ? port : NULL, &hints, &res);
+  if (r != 0) {
+    logger(LOG_ERROR, "Cannot resolve %s address %s:%s. GAI: %s", description, addr, port, gai_strerror(r));
+    return NULL;
+  }
+  if (res->ai_next)
+    logger(LOG_WARN, "%s address %s is ambiguous (multiple results)", description, addr);
+
+  cloned = clone_addrinfo(res);
+  freeaddrinfo(res);
+  return cloned;
+}
+
+service_t *service_create_from_rtp_url(const char *http_url) {
+  char rtp_url[HTTP_URL_BUFFER_SIZE];
+  struct rtp_url_components components;
+  char *url_part = NULL;
+  char *query;
+  service_t *service;
+
+  if (http_url) {
+    url_part = normalize_service_url(http_url, "/rtp/", "rtp://", "rtp://", rtp_url, sizeof(rtp_url));
+    if (!url_part)
+      url_part = normalize_service_url(http_url, "/udp/", "udp://", "rtp://", rtp_url, sizeof(rtp_url));
+  }
+  if (!url_part) {
+    logger(LOG_ERROR, "Invalid or too long RTP/UDP URL: %s", http_url ? http_url : "(null)");
     return NULL;
   }
 
-  /* Allocate new service structure */
-  cloned = malloc(sizeof(service_t));
+  service = calloc(1, sizeof(*service));
+  if (!service) {
+    logger(LOG_ERROR, "Failed to allocate memory for RTP service structure");
+    return NULL;
+  }
+  service->service_type = SERVICE_MRTP;
+
+  query = strchr(url_part, '?');
+  if (query)
+    extract_common_params(query, service);
+
+  service->url = strdup(http_url);
+  service->rtp_url = strdup(rtp_url);
+  if (!service->url || !service->rtp_url) {
+    logger(LOG_ERROR, "Failed to allocate memory for RTP URL");
+    goto error;
+  }
+
+  if (parse_rtp_url_components(url_part, &components) != 0) {
+    logger(LOG_ERROR, "Failed to parse RTP URL components: %s", http_url);
+    goto error;
+  }
+
+  service->fcc_type = components.fcc_type;
+  service->fec_port = components.fec_port;
+
+  service->addr = resolve_address("multicast", components.multicast_addr, components.multicast_port);
+  if (!service->addr)
+    goto error;
+
+  if (components.has_source) {
+    service->msrc = strdup(components.source_addr);
+    service->msrc_addr = resolve_address("source", components.source_addr, components.source_port);
+    if (!service->msrc || !service->msrc_addr)
+      goto error;
+  }
+
+  if (components.has_fcc) {
+    service->fcc_addr = resolve_address("FCC", components.fcc_addr, components.fcc_port);
+    if (!service->fcc_addr)
+      goto error;
+
+    /* FCC packets carry 4-byte IPv4 addresses in their body; there is no known
+     * IPv6 variant of the protocol. */
+    if (service->fcc_addr->ai_family != AF_INET || service->addr->ai_family != AF_INET) {
+      logger(LOG_WARN, "FCC is IPv4-only (protocol limitation), ignoring fcc=%s:%s and falling back to plain multicast",
+             components.fcc_addr, components.fcc_port);
+      free_cloned_addrinfo(service->fcc_addr);
+      service->fcc_addr = NULL;
+    }
+  }
+
+  logger(LOG_DEBUG, "Created RTP service from URL: %s", http_url);
+  return service;
+
+error:
+  service_free(service);
+  return NULL;
+}
+
+/* The fields a service owns, for cloning and freeing */
+static const size_t service_strings[] = {
+    offsetof(service_t, url),
+    offsetof(service_t, msrc),
+    offsetof(service_t, rtp_url),
+    offsetof(service_t, rtsp_url),
+    offsetof(service_t, http_url),
+    offsetof(service_t, seek) + offsetof(seek_config_t, param_name),
+    offsetof(service_t, seek) + offsetof(seek_config_t, param_value),
+    offsetof(service_t, user_agent),
+    offsetof(service_t, ifname),
+    offsetof(service_t, ifname_fcc),
+};
+static const size_t service_addresses[] = {
+    offsetof(service_t, addr),
+    offsetof(service_t, msrc_addr),
+    offsetof(service_t, fcc_addr),
+};
+
+static void *service_field(service_t *service, size_t offset) { return (char *)service + offset; }
+
+service_t *service_clone(service_t *service) {
+  service_t *cloned;
+  int failed = 0;
+
+  if (!service)
+    return NULL;
+
+  cloned = malloc(sizeof(*cloned));
   if (!cloned) {
     logger(LOG_ERROR, "Failed to allocate memory for cloned service");
     return NULL;
   }
 
-  /* Initialize all fields to NULL/0 */
-  memset(cloned, 0, sizeof(service_t));
-
-  /* Copy simple fields */
-  cloned->service_type = service->service_type;
-  cloned->source = service->source;
-  cloned->fcc_type = service->fcc_type;
-  cloned->fec_port = service->fec_port;
-
-  /* Clone string fields */
-  if (service->url) {
-    cloned->url = strdup(service->url);
-    if (!cloned->url) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->msrc) {
-    cloned->msrc = strdup(service->msrc);
-    if (!cloned->msrc) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->rtp_url) {
-    cloned->rtp_url = strdup(service->rtp_url);
-    if (!cloned->rtp_url) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->rtsp_url) {
-    cloned->rtsp_url = strdup(service->rtsp_url);
-    if (!cloned->rtsp_url) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->http_url) {
-    cloned->http_url = strdup(service->http_url);
-    if (!cloned->http_url) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->seek_param_name) {
-    cloned->seek_param_name = strdup(service->seek_param_name);
-    if (!cloned->seek_param_name) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->seek_param_value) {
-    cloned->seek_param_value = strdup(service->seek_param_value);
-    if (!cloned->seek_param_value) {
-      goto cleanup_error;
-    }
-  }
-
-  cloned->seek_begin_offset_seconds = service->seek_begin_offset_seconds;
-  cloned->seek_end_offset_seconds = service->seek_end_offset_seconds;
-  cloned->seek_mode = service->seek_mode;
-  cloned->seek_mode_tz_explicit = service->seek_mode_tz_explicit;
-  cloned->seek_mode_tz_offset_seconds = service->seek_mode_tz_offset_seconds;
-  cloned->seek_mode_window_seconds = service->seek_mode_window_seconds;
-  cloned->seek_tz_explicit = service->seek_tz_explicit;
-  cloned->seek_tz_offset_seconds = service->seek_tz_offset_seconds;
-
-  if (service->user_agent) {
-    cloned->user_agent = strdup(service->user_agent);
-    if (!cloned->user_agent) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->ifname) {
-    cloned->ifname = strdup(service->ifname);
-    if (!cloned->ifname) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->ifname_fcc) {
-    cloned->ifname_fcc = strdup(service->ifname_fcc);
-    if (!cloned->ifname_fcc) {
-      goto cleanup_error;
-    }
-  }
-
-  /* Clone addrinfo structures */
-  if (service->addr) {
-    cloned->addr = clone_addrinfo(service->addr);
-    if (!cloned->addr) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->msrc_addr) {
-    cloned->msrc_addr = clone_addrinfo(service->msrc_addr);
-    if (!cloned->msrc_addr) {
-      goto cleanup_error;
-    }
-  }
-
-  if (service->fcc_addr) {
-    cloned->fcc_addr = clone_addrinfo(service->fcc_addr);
-    if (!cloned->fcc_addr) {
-      goto cleanup_error;
-    }
-  }
-
-  /* Don't copy next pointer - cloned service is standalone */
+  *cloned = *service;
   cloned->next = NULL;
 
-  return cloned;
-
-cleanup_error:
-  logger(LOG_ERROR, "Failed to clone service - out of memory");
-  service_free(cloned);
-  return NULL;
-}
-
-service_t *service_clone_list(service_t *head) {
-  service_t *cloned_head = NULL;
-  service_t **tail = &cloned_head;
-
-  for (service_t *current = head; current; current = current->next) {
-    service_t *cloned = service_clone(current);
-    if (!cloned) {
-      service_free_list(cloned_head);
-      return NULL;
-    }
-
-    *tail = cloned;
-    tail = &cloned->next;
+  for (size_t i = 0; i < ARRAY_SIZE(service_strings); i++) {
+    char **field = service_field(cloned, service_strings[i]);
+    if (*field && !(*field = strdup(*field)))
+      failed = 1;
+  }
+  for (size_t i = 0; i < ARRAY_SIZE(service_addresses); i++) {
+    struct addrinfo **field = service_field(cloned, service_addresses[i]);
+    if (*field && !(*field = clone_addrinfo(*field)))
+      failed = 1;
   }
 
-  return cloned_head;
+  if (failed) {
+    logger(LOG_ERROR, "Failed to clone service - out of memory");
+    service_free(cloned);
+    return NULL;
+  }
+  return cloned;
 }
 
 void service_free(service_t *service) {
-  if (!service) {
+  if (!service)
     return;
-  }
 
-  /* Free RTP-specific fields */
-  if (service->service_type == SERVICE_MRTP) {
-    if (service->rtp_url) {
-      free(service->rtp_url);
-      service->rtp_url = NULL;
-    }
-  }
-
-  /* Free RTSP-specific fields */
-  if (service->service_type == SERVICE_RTSP) {
-    if (service->rtsp_url) {
-      free(service->rtsp_url);
-      service->rtsp_url = NULL;
-    }
-  }
-
-  /* Free HTTP-specific fields */
-  if (service->service_type == SERVICE_HTTP) {
-    if (service->http_url) {
-      free(service->http_url);
-      service->http_url = NULL;
-    }
-  }
-
-  /* Free fields shared across service types */
-  if (service->seek_param_name) {
-    free(service->seek_param_name);
-    service->seek_param_name = NULL;
-  }
-
-  if (service->seek_param_value) {
-    free(service->seek_param_value);
-    service->seek_param_value = NULL;
-  }
-
-  if (service->user_agent) {
-    free(service->user_agent);
-    service->user_agent = NULL;
-  }
-
-  if (service->ifname) {
-    free(service->ifname);
-    service->ifname = NULL;
-  }
-
-  if (service->ifname_fcc) {
-    free(service->ifname_fcc);
-    service->ifname_fcc = NULL;
-  }
-
-  /* Free common fields */
-  if (service->url) {
-    free(service->url);
-    service->url = NULL;
-  }
-
-  if (service->msrc) {
-    free(service->msrc);
-    service->msrc = NULL;
-  }
-
-  /* Free address structures and their embedded sockaddr */
-  if (service->addr) {
-    if (service->addr->ai_addr) {
-      free(service->addr->ai_addr);
-    }
-    free(service->addr);
-    service->addr = NULL;
-  }
-
-  if (service->msrc_addr) {
-    if (service->msrc_addr->ai_addr) {
-      free(service->msrc_addr->ai_addr);
-    }
-    free(service->msrc_addr);
-    service->msrc_addr = NULL;
-  }
-
-  if (service->fcc_addr) {
-    if (service->fcc_addr->ai_addr) {
-      free(service->fcc_addr->ai_addr);
-    }
-    free(service->fcc_addr);
-    service->fcc_addr = NULL;
-  }
-
-  /* Free the service structure itself */
+  for (size_t i = 0; i < ARRAY_SIZE(service_strings); i++)
+    free(*(char **)service_field(service, service_strings[i]));
+  for (size_t i = 0; i < ARRAY_SIZE(service_addresses); i++)
+    free_cloned_addrinfo(*(struct addrinfo **)service_field(service, service_addresses[i]));
   free(service);
 }
 
 void service_free_list(service_t *head) {
-  service_t *current;
-
   while (head) {
-    current = head;
-    head = head->next;
-    service_free(current);
+    service_t *next = head->next;
+    service_free(head);
+    head = next;
   }
 }
 
-service_t *service_clone_all(void) { return service_clone_list(services); }
+service_t *service_clone_all(void) {
+  service_t *cloned_head = NULL;
+  service_t **tail = &cloned_head;
+
+  for (service_t *current = services; current; current = current->next) {
+    *tail = service_clone(current);
+    if (!*tail) {
+      service_free_list(cloned_head);
+      return NULL;
+    }
+    tail = &(*tail)->next;
+  }
+
+  return cloned_head;
+}
 
 void service_replace_all(service_t *new_services) {
   service_free_all();
@@ -2352,21 +1255,9 @@ void service_free_external(void) {
 }
 
 void service_free_all(void) {
-  service_t *current;
-  int freed_count = 0;
-
-  /* Free hashmap */
   service_hashmap_free();
-
-  /* Free all services */
-  while (services != NULL) {
-    current = services;
-    services = current->next;
-    service_free(current);
-    freed_count++;
-  }
-
-  logger(LOG_INFO, "Freed %d services (all)", freed_count);
+  service_free_list(services);
+  services = NULL;
 }
 
 /* ========== SERVICE HASHMAP IMPLEMENTATION ========== */
@@ -2412,7 +1303,7 @@ void service_hashmap_init(void) {
   }
 }
 
-void service_hashmap_free(void) {
+static void service_hashmap_free(void) {
   if (service_map != NULL) {
     hashmap_free(service_map);
     service_map = NULL;
@@ -2443,7 +1334,7 @@ void service_hashmap_add(service_t *service) {
   }
 }
 
-void service_hashmap_remove(service_t *service) {
+static void service_hashmap_remove(service_t *service) {
   if (service_map == NULL) {
     logger(LOG_ERROR, "Service hashmap not initialized");
     return;

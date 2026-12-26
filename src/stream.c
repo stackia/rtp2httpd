@@ -24,8 +24,6 @@
 #include <unistd.h>
 
 #define STREAM_METADATA_HEADERS_SIZE 1536
-#define TS_PACKET_SIZE 188
-#define TS_SYNC_BYTE 0x47
 
 /* Single source of truth for the R2H-* response header names.  The order here
  * is the order they appear in the response and in
@@ -55,30 +53,9 @@ static const char *const stream_upstream_payload_values[] = {NULL, "mp2t-rtp", "
 static const char *const stream_fcc_type_values[] = {NULL, "telecom", "huawei"};
 static const char *const stream_fcc_status_values[] = {NULL, "active", "fallback"};
 
-static int stream_metadata_append_raw(char *buffer, size_t buffer_size, size_t *length, const char *value) {
-  size_t value_len;
-
-  if (!buffer || !length || !value || *length >= buffer_size)
-    return -1;
-
-  value_len = strlen(value);
-  if (value_len >= buffer_size - *length)
-    return -1;
-
-  memcpy(buffer + *length, value, value_len + 1);
-  *length += value_len;
-  return 0;
-}
-
 static int stream_metadata_append_header(char *buffer, size_t buffer_size, size_t *length, const char *name,
                                          const char *value) {
-  char line[512];
-  int written;
-
-  written = snprintf(line, sizeof(line), "%s: %s\r\n", name, value);
-  if (written < 0 || (size_t)written >= sizeof(line))
-    return -1;
-  return stream_metadata_append_raw(buffer, buffer_size, length, line);
+  return str_appendf(buffer, buffer_size, length, "%s: %s\r\n", name, value);
 }
 
 /* Append the header for an enum-valued field, or nothing when the value is
@@ -95,10 +72,8 @@ static int stream_metadata_append_expose_headers(char *buffer, size_t buffer_siz
   size_t used = 0;
 
   for (int i = 0; i < STREAM_HDR_COUNT; i++) {
-    int written = snprintf(list + used, sizeof(list) - used, "%s%s", used ? ", " : "", stream_metadata_header_names[i]);
-    if (written < 0 || (size_t)written >= sizeof(list) - used)
+    if (str_appendf(list, sizeof(list), &used, "%s%s", used ? ", " : "", stream_metadata_header_names[i]) < 0)
       return -1;
-    used += (size_t)written;
   }
 
   return stream_metadata_append_header(buffer, buffer_size, length, "Access-Control-Expose-Headers", list);
@@ -200,33 +175,28 @@ void stream_metadata_note_media(stream_context_t *ctx, int packet_type, const ui
   }
 }
 
-static int stream_append_download_filename_header(connection_t *conn, char *headers, size_t headers_size,
-                                                  size_t *length) {
+static void stream_append_download_filename_header(connection_t *conn, char *headers, size_t headers_size,
+                                                   size_t *length) {
   const char *query;
   char raw[768];
   char sanitized[HTTP_DOWNLOAD_FILENAME_MAX + 8];
   char line[768];
 
-  if (!conn || !conn->http_req)
-    return 0;
+  if (!conn->http_req)
+    return;
 
   query = strchr(conn->http_req->url, '?');
   if (!query)
-    return 0;
-  if (http_parse_query_param(query + 1, "r2h-filename", raw, sizeof(raw)) != 0)
-    return 0;
-  if (raw[0] == '\0')
-    return 0;
+    return;
+  if (http_parse_query_param(query + 1, "r2h-filename", raw, sizeof(raw)) != 0 || raw[0] == '\0')
+    return;
   if (http_sanitize_download_filename(raw, sanitized, sizeof(sanitized)) != 0)
-    return 0;
+    return;
   if (http_build_content_disposition_header(sanitized, line, sizeof(line)) < 0)
-    return 0;
+    return;
   /* Omit the download name rather than dropping the rest of the metadata. */
-  if (stream_metadata_append_raw(headers, headers_size, length, line) < 0) {
+  if (str_appendf(headers, headers_size, length, "%s", line) < 0)
     logger(LOG_DEBUG, "Stream: Content-Disposition header omitted (buffer full)");
-    return 0;
-  }
-  return 0;
 }
 
 void stream_send_http_headers(connection_t *conn, const char *content_type, const char *extra_headers) {
@@ -244,7 +214,7 @@ void stream_send_http_headers(connection_t *conn, const char *content_type, cons
   headers[0] = '\0';
 
   if (extra_headers && extra_headers[0])
-    failed |= stream_metadata_append_raw(headers, sizeof(headers), &length, extra_headers) < 0;
+    failed |= str_appendf(headers, sizeof(headers), &length, "%s", extra_headers) < 0;
 
   if (content_type && strcmp(content_type, "video/mp2t") == 0)
     stream_append_download_filename_header(conn, headers, sizeof(headers), &length);
@@ -354,7 +324,7 @@ int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, str
 
     /* Bare MPEG-TS - pass through directly (no reordering needed) */
     if (ctx->snapshot.initialized) {
-      return snapshot_process_packet(&ctx->snapshot, buf_ref->data_size, data_ptr, ctx->conn);
+      return snapshot_process_packet(&ctx->snapshot, payload, payload_len, ctx->conn);
     }
     return rtp_queue_buf_direct(ctx->conn, buf_ref);
   }
@@ -386,34 +356,17 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
     return mcast_session_handle_event(&ctx->mcast, fd, now);
   }
 
-  /* Process FEC socket events - drain all available packets for
-   * edge-triggered pollers (epoll EPOLLET / kqueue EV_CLEAR). */
-  if (ctx->fec.initialized && ctx->fec.sock >= 0 && fd == ctx->fec.sock) {
-    for (;;) {
-      uint8_t fec_buf[BUFFER_POOL_BUFFER_SIZE];
-      int fec_len = recv(ctx->fec.sock, fec_buf, sizeof(fec_buf), 0);
-      if (fec_len <= 0)
-        break;
-      fec_process_packet(&ctx->fec, fec_buf, fec_len);
-    }
-    return 0;
-  }
+  /* Host name lookups finished */
+  if ((ctx->rtsp && ctx->rtsp->initialized) && rtsp_is_resolver_fd(ctx->rtsp, fd))
+    return rtsp_handle_resolver_event(ctx->rtsp, fd);
+  if ((ctx->http_proxy && ctx->http_proxy->initialized) && resolver_has_fd(&ctx->http_proxy->connect.resolver, fd))
+    return http_proxy_handle_resolver_event(ctx->http_proxy);
 
   /* Process RTSP socket events */
   if ((ctx->rtsp && ctx->rtsp->initialized) && ctx->rtsp->socket >= 0 && fd == ctx->rtsp->socket) {
     /* Handle RTSP socket events (handshake and RTP data in PLAYING state) */
     int result = rtsp_handle_socket_event(ctx->rtsp, events);
-    if (result < 0) {
-      if (result == STREAM_EVENT_DURATION_READY) {
-        logger(LOG_DEBUG, "RTSP: found duration: %0.3f", ctx->rtsp->r2h_duration_value);
-        return STREAM_EVENT_DURATION_READY;
-      }
-      if (result == STREAM_EVENT_METADATA_READY) {
-        return STREAM_EVENT_METADATA_READY;
-      }
-      return STREAM_EVENT_CLOSE;
-    }
-    return STREAM_EVENT_OK;
+    return result < 0 ? result : STREAM_EVENT_OK;
   }
 
   /* Process RTSP RTP socket events (UDP mode) */
@@ -452,7 +405,7 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
 
 static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, int status_index, int metadata_probe) {
   seek_parse_result_t seek_parse_result;
-  const char *resolved_seek_param_name = service->seek_param_name;
+  const char *resolved_seek_param_name = service->seek.param_name;
   char resolved_rtsp_url[2048];
 
   ctx->rtsp = calloc(1, sizeof(*ctx->rtsp));
@@ -470,14 +423,7 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
     return -1;
   }
 
-  if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                               service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
-                               service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
-                               service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
-                               &seek_parse_result) != 0) {
-    logger(LOG_ERROR, "RTSP: Failed to parse seek parameters");
-    return -1;
-  }
+  service_parse_seek_value(&service->seek, service->user_agent, &seek_parse_result);
 
   if (service_format_recent_seek_range(&seek_parse_result, ctx->rtsp->playseek_range_start,
                                        sizeof(ctx->rtsp->playseek_range_start)) > 0) {
@@ -490,7 +436,7 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
     logger(LOG_ERROR, "RTSP: Failed to resolve upstream URL");
     return -1;
   }
-  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url, NULL, NULL) < 0) {
+  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url) < 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse URL");
     return -1;
   }
@@ -554,22 +500,15 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
       return -1;
     }
 
-    if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                                 service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
-                                 service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
-                                 service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
-                                 &seek_parse_result) != 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to parse seek parameters");
-      return -1;
-    }
+    service_parse_seek_value(&service->seek, service->user_agent, &seek_parse_result);
 
     /* Once this request has settled the seek time zone, times an upstream puts
      * into a redirect Location are UTC; mark rewritten Locations accordingly. */
-    ctx->http_proxy->seek_tz_resolved = service->seek_tz_explicit || seek_parse_result.tz_applied;
+    ctx->http_proxy->seek_tz_resolved = service->seek.tz_explicit || seek_parse_result.tz_applied;
 
     /* Build proxy URL with template substitution or seek param append */
     char proxy_url[2048];
-    if (service_resolve_upstream_url(service->http_url, service->seek_param_name, &seek_parse_result, proxy_url,
+    if (service_resolve_upstream_url(service->http_url, service->seek.param_name, &seek_parse_result, proxy_url,
                                      sizeof(proxy_url)) < 0) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to resolve upstream URL");
       return -1;
@@ -691,11 +630,10 @@ int stream_tick(stream_context_t *ctx, int64_t now) {
   if (ctx->conn->send_queue.head)
     connection_schedule_write(ctx->conn);
 
-  /* Check snapshot timeout (5 seconds) */
-  if (ctx->snapshot.initialized) {
+  /* A closing connection already has its JPEG or error response queued */
+  if (ctx->snapshot.initialized && ctx->conn->state != CONN_CLOSING) {
     int64_t snapshot_elapsed = now - ctx->snapshot.start_time;
-    if (snapshot_elapsed > SNAPSHOT_TIMEOUT_SEC * 1000) /* 5 seconds */
-    {
+    if (snapshot_elapsed > SNAPSHOT_TIMEOUT_SEC * 1000) {
       logger(LOG_WARN, "Snapshot: Timeout waiting for I-frame (%lld ms)", (long long)snapshot_elapsed);
       snapshot_fallback_to_streaming(&ctx->snapshot, ctx->conn);
     }
@@ -754,8 +692,8 @@ int stream_context_cleanup(stream_context_t *ctx) {
   /* Clean up RTSP session - this may initiate async TEARDOWN */
   int rtsp_async = rtsp_session_cleanup(ctx->rtsp);
 
-  /* Clean up FEC context (fec_cleanup owns the socket cleanup) */
-  fec_cleanup(&ctx->fec, ctx->epoll_fd);
+  /* Clean up FEC context */
+  fec_cleanup(&ctx->fec);
 
   /* Clean up RTP reorder context */
   rtp_reorder_cleanup(&ctx->reorder);

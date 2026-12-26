@@ -62,7 +62,7 @@ static int compare_fds(const void *a, const void *b, void *udata) {
 /**
  * Initialize the fd map (hashmap-based)
  */
-void fdmap_init(void) {
+static void fdmap_init(void) {
   if (fd_map)
     hashmap_free(fd_map);
 
@@ -95,7 +95,7 @@ void fdmap_set(int fd, connection_t *c) {
 /**
  * Get connection by fd
  */
-connection_t *fdmap_get(int fd) {
+static connection_t *fdmap_get(int fd) {
   if (fd < 0 || !fd_map)
     return NULL;
 
@@ -107,7 +107,7 @@ connection_t *fdmap_get(int fd) {
 /**
  * Delete fd from map
  */
-void fdmap_del(int fd) {
+static void fdmap_del(int fd) {
   if (fd < 0 || !fd_map)
     return;
 
@@ -118,7 +118,7 @@ void fdmap_del(int fd) {
 /**
  * Cleanup and free the fd map
  */
-void fdmap_cleanup(void) {
+static void fdmap_cleanup(void) {
   if (fd_map) {
     hashmap_free(fd_map);
     fd_map = NULL;
@@ -192,6 +192,35 @@ static void worker_cancel_write(connection_t *c) {
   c->write_queue_next = NULL;
 }
 
+/* Close a connection and free it, or keep it listed until an asynchronous RTSP
+ * TEARDOWN completes. The stream event handler or tick then returns -1, which
+ * leads back here for the final cleanup. */
+static void worker_close_and_free_connection(connection_t *c) {
+  int async_cleanup = 0;
+
+  worker_cancel_write(c);
+
+  /* The stream must be torn down first: a TEARDOWN response arriving after the
+   * connection was freed would be a use-after-free. */
+  if (c->streaming) {
+    async_cleanup = stream_context_cleanup(&c->stream);
+    c->streaming = 0;
+  }
+
+  /* Unregister before close() so a reused fd never maps to this connection. */
+  worker_cleanup_socket_from_epoll(c->epfd, c->fd);
+  c->fd = -1;
+
+  if (async_cleanup) {
+    logger(LOG_DEBUG, "Worker: Deferred cleanup - waiting for RTSP TEARDOWN completion");
+    c->state = CONN_CLOSING;
+    return;
+  }
+
+  remove_connection_from_list(c);
+  connection_cleanup(c);
+}
+
 static void worker_drain_writes(void) {
   for (int i = 0; write_head && i < WORKER_MAX_WRITE_BATCH; i++) {
     connection_t *c = write_head;
@@ -208,65 +237,6 @@ static void worker_drain_writes(void) {
   }
 }
 
-void worker_close_and_free_connection(connection_t *c) {
-  if (!c)
-    return;
-
-  worker_cancel_write(c);
-
-  /* CRITICAL: For streaming connections, initiate cleanup first to check if
-   * async TEARDOWN will be started This prevents use-after-free when TEARDOWN
-   * response arrives after connection is freed. */
-  if (c->streaming) {
-    /* Initiate stream cleanup - this may start async RTSP TEARDOWN */
-    int async_cleanup = stream_context_cleanup(&c->stream);
-    c->streaming = 0; /* Mark as no longer streaming to prevent double cleanup */
-
-    if (async_cleanup) {
-      /* Async RTSP TEARDOWN initiated - defer connection cleanup */
-      logger(LOG_DEBUG, "Worker: Async RTSP TEARDOWN initiated, deferring "
-                        "connection cleanup");
-
-      /* Close and cleanup client socket immediately */
-      if (c->fd >= 0) {
-        fdmap_del(c->fd);
-        if (c->epfd >= 0) {
-          poller_del(c->epfd, c->fd);
-        }
-        close(c->fd);
-        c->fd = -1;
-      }
-
-      /* Mark connection as closing but keep it in list */
-      c->state = CONN_CLOSING;
-
-      /* Keep connection alive for RTSP TEARDOWN completion */
-      /* RTSP TEARDOWN completion will trigger final cleanup via stream event
-       * handler returning -1 */
-      logger(LOG_DEBUG, "Worker: Deferred cleanup - waiting for RTSP TEARDOWN completion");
-      return;
-    }
-  }
-
-  /* Normal cleanup path: remove from fd map */
-  fdmap_del(c->fd);
-
-  /* Remove from poller - CRITICAL: Must remove all sockets before close() to
-   * prevent fd reuse issues */
-  if (c->epfd >= 0) {
-    /* Remove client socket */
-    if (c->fd >= 0) {
-      poller_del(c->epfd, c->fd);
-    }
-  }
-
-  /* Remove from list */
-  remove_connection_from_list(c);
-
-  /* Cleanup connection */
-  connection_cleanup(c);
-}
-
 static void term_handler(int signum) {
   (void)signum;
   stop_flag = 1;
@@ -279,22 +249,277 @@ static void sighup_handler(int signum) {
 
 void worker_install_sighup_handler(void) { signal(SIGHUP, &sighup_handler); }
 
-int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
-  int i;
+/* Close clients of this worker whose disconnect was requested through the API */
+static void close_disconnected_clients(void) {
+  connection_t *next;
+
+  for (connection_t *c = conn_head; c; c = next) {
+    next = c->next;
+    if (c->status_index < 0)
+      continue;
+
+    client_stats_t *client = &status_shared->clients[c->status_index];
+    uint32_t requested = atomic_load_explicit(&client->disconnect_requested, memory_order_acquire);
+    if (requested == 0 || requested != atomic_load_explicit(&client->generation, memory_order_acquire) ||
+        !atomic_load_explicit(&client->active, memory_order_acquire))
+      continue;
+
+    logger(LOG_INFO, "Disconnect requested for status slot %d via API", c->status_index);
+    worker_close_and_free_connection(c);
+  }
+}
+
+static void handle_notifications(int notif_fd) {
+  uint8_t events[256];
+  ssize_t bytes_read;
+  int has_sse_update = 0;
+
+  while ((bytes_read = read(notif_fd, events, sizeof(events))) > 0) {
+    if (memchr(events, STATUS_EVENT_SSE_UPDATE, (size_t)bytes_read))
+      has_sse_update = 1;
+  }
+
+  if (has_sse_update)
+    status_handle_sse_notification(conn_head);
+
+  /* Checked on every wakeup: the event byte itself is lost if the pipe was full. */
+  close_disconnected_clients();
+}
+
+static void accept_clients(int epfd, int listen_fd) {
   struct sockaddr_storage client;
 
-  /* Initialize fd map */
+  for (;;) {
+    socklen_t alen = sizeof(client);
+    int cfd = accept(listen_fd, (struct sockaddr *)&client, &alen);
+    if (cfd < 0) {
+      /* The listener is edge-triggered, so stopping here for an error that only
+       * concerns one call would strand the clients queued behind it. */
+      if (errno == EINTR || errno == ECONNABORTED)
+        continue;
+      if (errno != EAGAIN)
+        logger(LOG_ERROR, "accept failed: %s", strerror(errno));
+      return;
+    }
+
+    connection_set_nonblocking(cfd);
+    if (client.ss_family == AF_INET || client.ss_family == AF_INET6)
+      connection_set_tcp_nodelay(cfd);
+
+    connection_t *c = connection_create(cfd, epfd, &client, alen);
+    if (!c) {
+      close(cfd);
+      continue;
+    }
+
+    c->next = conn_head;
+    conn_head = c;
+
+    if (poller_add(epfd, cfd, POLLER_IN | POLLER_RDHUP | POLLER_HUP | POLLER_ERR) < 0) {
+      logger(LOG_ERROR, "poller_add client failed: %s", strerror(errno));
+      worker_close_and_free_connection(c);
+    } else {
+      fdmap_set(cfd, c);
+    }
+  }
+}
+
+/* Drain input that arrives after routing. The request parser and its buffer may
+ * already be released.
+ * @return -1 if the client closed the connection, 0 otherwise */
+static int discard_client_input(connection_t *c) {
+  char discard_buffer[1024];
+
+  for (;;) {
+    ssize_t bytes = recv(c->fd, discard_buffer, sizeof(discard_buffer), 0);
+    if (bytes > 0) {
+      logger(LOG_DEBUG, "Client sent %zd bytes during streaming (discarded)", bytes);
+      continue;
+    }
+    if (bytes == 0) {
+      logger(LOG_DEBUG, "Client disconnected gracefully during streaming");
+      return -1;
+    }
+    if (errno != EAGAIN) {
+      logger(LOG_DEBUG, "Client socket error during streaming: %s", strerror(errno));
+      return -1;
+    }
+    return 0;
+  }
+}
+
+static void handle_client_event(connection_t *c, uint32_t events) {
+  if (events & POLLER_ERR) {
+    int socket_error = 0;
+    socklen_t errlen = sizeof(socket_error);
+    if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &socket_error, &errlen) < 0 || socket_error != 0) {
+      logger(LOG_DEBUG, "Client connection error: %s", strerror(socket_error ? socket_error : errno));
+      worker_close_and_free_connection(c);
+      return;
+    }
+  }
+
+  if (events & (POLLER_HUP | POLLER_RDHUP)) {
+    logger(LOG_DEBUG, "Client disconnected");
+    worker_close_and_free_connection(c);
+    return;
+  }
+
+  /* POLLER_IN and POLLER_OUT are not mutually exclusive */
+  if (events & POLLER_IN) {
+    if (c->state != CONN_READ_REQUEST) {
+      if (discard_client_input(c) < 0) {
+        worker_close_and_free_connection(c);
+        return;
+      }
+    } else {
+      connection_handle_read(c);
+      if (c->state == CONN_CLOSING && !c->send_queue.head) {
+        worker_close_and_free_connection(c);
+        return;
+      }
+    }
+  }
+
+  if (events & POLLER_OUT)
+    worker_queue_write(c);
+}
+
+static void handle_stream_event(connection_t *c, int fd, uint32_t events, int64_t now) {
+  int result = stream_handle_fd_event(&c->stream, fd, events, now);
+  if (result >= 0)
+    return;
+
+  if (result == STREAM_EVENT_DURATION_READY) {
+    char response[64];
+
+    snprintf(response, sizeof(response), "{\"duration\": \"%0.3f\"}", c->stream.rtsp->r2h_duration_value);
+    send_http_headers(c, STATUS_200, "application/json", NULL);
+    connection_queue_output_and_flush(c, (const uint8_t *)response, strlen(response));
+  } else if (result == STREAM_EVENT_METADATA_READY) {
+    /* A metadata probe has no RTSP media session to tear down. Close and
+     * unregister its control socket before queuing the HEAD response so a
+     * later upstream HUP cannot close the client. */
+    if (stream_context_cleanup(&c->stream) != 0) {
+      logger(LOG_ERROR, "Worker: Metadata probe unexpectedly required async cleanup");
+      http_send_503(c);
+      return;
+    }
+    c->streaming = 0;
+    stream_send_http_headers(c, "video/mp2t", NULL);
+    connection_queue_output_and_flush(c, NULL, 0);
+  } else if (!c->headers_sent && c->state != CONN_CLOSING) {
+    /* No data ever arrived */
+    http_send_503(c);
+  } else {
+    worker_close_and_free_connection(c);
+  }
+}
+
+static void tick_connections(int64_t now) {
+  connection_t *next;
+
+  for (connection_t *c = conn_head; c; c = next) {
+    next = c->next;
+    connection_report_queue(c);
+
+    if (c->streaming) {
+      if (stream_tick(&c->stream, now) < 0) {
+        /* No data ever arrived: the 503 response closes the connection once it
+         * is flushed. Otherwise the stream timed out or failed. */
+        if (!c->headers_sent)
+          http_send_503(c);
+        else
+          worker_close_and_free_connection(c);
+      }
+    } else if (c->state == CONN_CLOSING && c->stream.rtsp && c->stream.rtsp->initialized) {
+      if (rtsp_session_tick(c->stream.rtsp, now) < 0)
+        worker_close_and_free_connection(c);
+    } else if (c->state == CONN_SSE) {
+      status_handle_sse_heartbeat(c, now);
+    }
+  }
+}
+
+/* Refresh the external M3U, or only the EPG when the playlist is inline. Every
+ * worker keeps its own copy; loads are staggered by one second per worker. */
+static void tick_playlist_refresh(int epfd, int64_t now) {
+  m3u_cache_t *m3u_cache = m3u_get_cache();
+  epg_cache_t *epg_cache = epg_get_cache();
+  int64_t last_update = config.last_external_m3u_update_time;
+  int64_t interval_ms = (int64_t)config.external_m3u_update_interval * 1000;
+  int64_t worker_offset_ms = (int64_t)worker_id * 1000;
+  int is_initial = last_update == 0;
+  int due;
+
+  if ((!config.external_m3u_url && !epg_cache->url) || interval_ms < 0)
+    return;
+
+  /* Clear a scheduled retry before attempting it; a failure schedules the next */
+  if (config.external_m3u_url && m3u_cache->next_retry_time > 0 && now >= m3u_cache->next_retry_time) {
+    logger(LOG_INFO, "M3U retry scheduled, attempting fetch (retry %d)", m3u_cache->retry_count);
+    m3u_cache->next_retry_time = 0;
+    m3u_reload_external_async(epfd);
+    return;
+  }
+  if (epg_cache->url && epg_cache->next_retry_time > 0 && now >= epg_cache->next_retry_time) {
+    logger(LOG_INFO, "EPG retry scheduled, attempting fetch (retry %d)", epg_cache->retry_count);
+    epg_cache->next_retry_time = 0;
+    epg_fetch_async(epfd);
+    return;
+  }
+
+  if (is_initial)
+    due = get_realtime_ms() - status_shared->server_start_time >= worker_offset_ms;
+  else
+    due = interval_ms > 0 && now - last_update >= interval_ms + worker_offset_ms;
+  if (!due)
+    return;
+
+  /* Updated regardless of the outcome, which also prevents reentry while the
+   * fetch is running and repeated requests to a failing server. */
+  config.last_external_m3u_update_time = now;
+
+  if (config.external_m3u_url) {
+    /* Also fetches the EPG if the M3U references one */
+    logger(is_initial ? LOG_INFO : LOG_DEBUG, "%s external M3U load for worker %d", is_initial ? "Initial" : "Periodic",
+           worker_id);
+    if (!is_initial) {
+      m3u_cache->retry_count = 0;
+      m3u_cache->next_retry_time = 0;
+    }
+    m3u_reload_external_async(epfd);
+  } else {
+    logger(is_initial ? LOG_INFO : LOG_DEBUG, "%s EPG load (from inline M3U) for worker %d",
+           is_initial ? "Initial" : "Periodic", worker_id);
+    if (!is_initial) {
+      epg_cache->retry_count = 0;
+      epg_cache->next_retry_time = 0;
+    }
+    epg_fetch_async(epfd);
+  }
+}
+
+static int is_listener(const int *listen_sockets, int num_sockets, int fd) {
+  for (int i = 0; i < num_sockets; i++) {
+    if (listen_sockets[i] == fd)
+      return 1;
+  }
+  return 0;
+}
+
+int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
+  poller_event_t events[1024];
+
   fdmap_init();
 
-  /* Build poller set for listening sockets */
   int epfd = poller_create();
   if (epfd < 0) {
     logger(LOG_FATAL, "poller_create failed: %s", strerror(errno));
     return -1;
   }
 
-  poller_event_t events[1024];
-  for (i = 0; i < num_sockets; i++) {
+  for (int i = 0; i < num_sockets; i++) {
     connection_set_nonblocking(listen_sockets[i]);
     if (poller_add(epfd, listen_sockets[i], POLLER_IN) < 0) {
       logger(LOG_FATAL, "poller_add failed: %s", strerror(errno));
@@ -303,14 +528,9 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
     }
   }
 
-  if (notif_fd >= 0) {
-    if (poller_add(epfd, notif_fd, POLLER_IN) < 0) {
-      logger(LOG_ERROR, "poller_add notif_fd failed: %s", strerror(errno));
-      notif_fd = -1;
-    }
-  }
+  if (notif_fd >= 0 && poller_add(epfd, notif_fd, POLLER_IN) < 0)
+    logger(LOG_ERROR, "poller_add notif_fd failed: %s", strerror(errno));
 
-  /* Register signal handlers */
   signal(SIGTERM, &term_handler);
   signal(SIGINT, &term_handler);
   /* sendfile has no MSG_NOSIGNAL flag. A disconnected viewer must only
@@ -318,12 +538,11 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   signal(SIGPIPE, SIG_IGN);
   worker_install_sighup_handler();
 
-  /* Unified event loop: accept + clients + stream fds */
   int64_t last_tick = get_time_ms();
 
   while (!stop_flag) {
     int timeout_ms = write_head ? 0 : mcast_worker_timeout(get_time_ms(), 100);
-    int n = poller_wait(epfd, events, (int)(sizeof(events) / sizeof(events[0])), timeout_ms);
+    int n = poller_wait(epfd, events, (int)ARRAY_SIZE(events), timeout_ms);
     if (n < 0) {
       if (errno == EINTR)
         continue;
@@ -333,376 +552,65 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
 
     int64_t now = get_time_ms();
 
-    /* Handle SIGHUP reload request */
     if (reload_flag) {
       reload_flag = 0;
       logger(LOG_INFO, "Received SIGHUP, reloading configuration");
-
-      if (config_reload(NULL) != 0) {
+      if (config_reload(NULL) != 0)
         logger(LOG_ERROR, "Configuration reload failed, keeping old config");
-      }
       access_log_reopen();
     }
 
-    /* 1) Handle all ready events */
     for (int e = 0; e < n; e++) {
-      int fd_ready = events[e].fd;
-      int is_listener = 0;
-      for (i = 0; i < num_sockets; i++)
-        if (fd_ready == listen_sockets[i]) {
-          is_listener = 1;
-          break;
-        }
+      int fd = events[e].fd;
 
-      if (notif_fd >= 0 && fd_ready == notif_fd) {
-        /* Read event notifications from pipe */
-        uint8_t event_buf[256];
-        ssize_t bytes_read;
-        int has_sse_update = 0;
-        int has_disconnect_request = 0;
-
-        while ((bytes_read = read(notif_fd, event_buf, sizeof(event_buf))) > 0) {
-          /* Check event types in the buffer */
-          for (ssize_t j = 0; j < bytes_read; j++) {
-            if (event_buf[j] == STATUS_EVENT_SSE_UPDATE)
-              has_sse_update = 1;
-            else if (event_buf[j] == STATUS_EVENT_DISCONNECT_REQUEST)
-              has_disconnect_request = 1;
-          }
-        }
-
-        /* Handle SSE updates */
-        if (has_sse_update) {
-          status_handle_sse_notification(conn_head);
-        }
-
-        /* Handle disconnect requests */
-        if (has_disconnect_request && status_shared) {
-          connection_t *c = conn_head;
-          while (c) {
-            connection_t *next = c->next;
-
-            /* Check if disconnect was requested for this client */
-            if (c->status_index >= 0) {
-              client_stats_t *status_client = &status_shared->clients[c->status_index];
-              uint32_t requested_generation =
-                  atomic_load_explicit(&status_client->disconnect_requested, memory_order_acquire);
-              uint32_t current_generation = atomic_load_explicit(&status_client->generation, memory_order_acquire);
-              int disconnect_matches_client = requested_generation != 0 && requested_generation == current_generation &&
-                                              atomic_load_explicit(&status_client->active, memory_order_acquire);
-              if (!disconnect_matches_client) {
-                c = next;
-                continue;
-              }
-
-              logger(LOG_INFO, "Disconnect requested for status slot %d via API", c->status_index);
-              worker_close_and_free_connection(c);
-            }
-
-            c = next;
-          }
-        }
-
+      if (fd == notif_fd) {
+        handle_notifications(notif_fd);
+        continue;
+      }
+      if (is_listener(listen_sockets, num_sockets, fd)) {
+        accept_clients(epfd, fd);
         continue;
       }
 
-      if (is_listener) {
-        /* Accept as many as possible */
-        for (;;) {
-          socklen_t alen = sizeof(client);
-          int cfd = accept(fd_ready, (struct sockaddr *)&client, &alen);
-          if (cfd < 0) {
-            if (errno == EAGAIN || errno == EINTR)
-              break;
-            logger(LOG_ERROR, "accept failed: %s", strerror(errno));
-            break;
-          }
-          connection_set_nonblocking(cfd);
-          if (client.ss_family == AF_INET || client.ss_family == AF_INET6) {
-            connection_set_tcp_nodelay(cfd);
-          }
-
-          /* Create connection
-           * status_index will be assigned later by status_register_client() if
-           * this is a streaming client */
-          connection_t *c = connection_create(cfd, epfd, &client, alen);
-          if (!c) {
-            close(cfd);
-            continue;
-          }
-
-          /* link */
-          c->next = conn_head;
-          conn_head = c;
-
-          /* Add client fd to poller and map */
-          if (poller_add(epfd, cfd, POLLER_IN | POLLER_RDHUP | POLLER_HUP | POLLER_ERR) < 0) {
-            logger(LOG_ERROR, "poller_add client failed: %s", strerror(errno));
-            worker_close_and_free_connection(c);
-          } else {
-            fdmap_set(cfd, c);
-          }
-        }
-        continue;
-      }
-
-      /* Check if this is an async HTTP fetch fd */
-      http_fetch_ctx_t *fetch_ctx = http_fetch_find_by_fd(fd_ready);
+      http_fetch_ctx_t *fetch_ctx = http_fetch_find_by_fd(fd);
       if (fetch_ctx) {
-        /* Handle HTTP fetch event */
+        /* The fetch cleans up after itself on completion and on error */
         (void)http_fetch_handle_event(fetch_ctx);
-        /* Return value: 0 = more data expected, 1 = completed, -1 = error
-         * In all cases, the context handles cleanup internally */
         continue;
       }
 
-      /* Non-listener: lookup by fd map */
-      connection_t *c = fdmap_get(fd_ready);
-      if (c) {
-        if (fd_ready == c->fd) {
-          /* Client socket events */
-
-          if (events[e].events & POLLER_ERR) {
-            int socket_error = 0;
-            socklen_t errlen = sizeof(socket_error);
-            if (getsockopt(c->fd, SOL_SOCKET, SO_ERROR, &socket_error, &errlen) < 0 || socket_error != 0) {
-              logger(LOG_DEBUG, "Client connection error: %s", strerror(socket_error ? socket_error : errno));
-              worker_close_and_free_connection(c);
-              continue;
-            }
-          }
-
-          /* Handle disconnect events */
-          if (events[e].events & (POLLER_HUP | POLLER_RDHUP)) {
-            logger(LOG_DEBUG, "Client disconnected");
-            worker_close_and_free_connection(c);
-            continue; /* Skip further processing for this connection */
-          }
-
-          /* Handle POLLER_IN and POLLER_OUT independently (not mutually
-           * exclusive) */
-          if (events[e].events & POLLER_IN) {
-            /* After routing, only monitor for disconnects and drain stray input.
-             * The request parser and input mapping may already be released. */
-            if (c->state != CONN_READ_REQ_LINE && c->state != CONN_READ_HEADERS) {
-              /* Client sent data or disconnected during streaming.
-               * Drain all available data for edge-triggered pollers. */
-              char discard_buffer[1024];
-              int closed = 0;
-              for (;;) {
-                int bytes = recv(c->fd, discard_buffer, sizeof(discard_buffer), 0);
-                if (bytes > 0) {
-                  logger(LOG_DEBUG, "Client sent %d bytes during streaming (discarded)", bytes);
-                  continue;
-                }
-                if (bytes == 0) {
-                  logger(LOG_DEBUG, "Client disconnected gracefully during streaming");
-                  closed = 1;
-                } else if (errno != EAGAIN) {
-                  logger(LOG_DEBUG, "Client socket error during streaming: %s", strerror(errno));
-                  closed = 1;
-                }
-                break; /* EAGAIN or closed/error */
-              }
-              if (closed) {
-                worker_close_and_free_connection(c);
-                continue; /* Skip further processing for this connection */
-              }
-            } else {
-              /* Normal HTTP request handling */
-              connection_handle_read(c);
-              if (c->state == CONN_CLOSING && !c->send_queue.head) {
-                worker_close_and_free_connection(c);
-                continue; /* Skip further processing for this connection */
-              }
-            }
-          }
-
-          if (events[e].events & POLLER_OUT) {
-            worker_queue_write(c);
-          }
-        } else {
-          int res = stream_handle_fd_event(&c->stream, fd_ready, events[e].events, now);
-          if (res < 0) {
-            /* Send 200 for r2h-duration request */
-            if (res == STREAM_EVENT_DURATION_READY) {
-              send_http_headers(c, STATUS_200, "application/json", NULL);
-              char response[64];
-              snprintf(response, sizeof(response), "{\"duration\": \"%0.3f\"}", c->stream.rtsp->r2h_duration_value);
-
-              connection_queue_output_and_flush(c, (const uint8_t *)response, strlen(response));
-            } else if (res == STREAM_EVENT_METADATA_READY) {
-              /* A metadata probe has no RTSP media session to tear down. Close
-               * and unregister its control socket before queuing the HEAD
-               * response so a later upstream HUP cannot close the client. */
-              if (stream_context_cleanup(&c->stream) != 0) {
-                logger(LOG_ERROR, "Worker: Metadata probe unexpectedly required async cleanup");
-                http_send_503(c);
-                continue;
-              }
-              c->streaming = 0;
-              stream_send_http_headers(c, "video/mp2t", NULL);
-              connection_queue_output_and_flush(c, NULL, 0);
-            } else if (!c->headers_sent && c->state != CONN_CLOSING) {
-              /* Send 503 if headers not sent yet (no data ever arrived) */
-              http_send_503(c);
-            } else {
-              worker_close_and_free_connection(c);
-            }
-            continue; /* Skip further processing for this connection */
-          }
-        }
-      }
+      connection_t *c = fdmap_get(fd);
+      if (!c)
+        continue;
+      if (fd == c->fd)
+        handle_client_event(c, events[e].events);
+      else
+        handle_stream_event(c, fd, events[e].events, now);
     }
 
     mcast_worker_receive(now);
 
-    /* 2) Periodic tick: update streams and SSE heartbeats */
     if (now - last_tick >= 100) {
       last_tick = now;
       /* Reclaim idle segments after transient startup/buffering bursts, even
        * when long-lived streaming clients remain connected. */
       buffer_pool_try_shrink();
-      connection_t *c = conn_head;
-      while (c) {
-        connection_t *next = c->next; /* Save next pointer before potential cleanup */
-        connection_report_queue(c);
-        if (c->streaming) {
-          if (stream_tick(&c->stream, now) < 0) {
-            /* Send 503 if headers not sent yet (no data ever arrived) */
-            if (!c->headers_sent) {
-              http_send_503(c);
-              /* http_send_503 sets CONN_CLOSING, don't force immediate close */
-            } else {
-              /* Stream timeout or error - close connection */
-              worker_close_and_free_connection(c);
-              c = next;
-              continue;
-            }
-          }
-        } else if (c->state == CONN_CLOSING && (c->stream.rtsp && c->stream.rtsp->initialized) &&
-                   !c->stream.rtsp->cleanup_done) {
-          if (rtsp_session_tick(c->stream.rtsp, now) < 0) {
-            worker_close_and_free_connection(c);
-            c = next;
-            continue;
-          }
-        } else if (c->state == CONN_SSE) {
-          status_handle_sse_heartbeat(c, now);
-        }
-        c = next;
-      }
-
-      /* Check if M3U/EPG needs to be reloaded (all workers perform this with
-       * staggered timing) This handles both external M3U and inline M3U's EPG
-       * updates */
-      m3u_cache_t *m3u_cache = m3u_get_cache();
-      epg_cache_t *epg_cache = epg_get_cache();
-
-      if ((config.external_m3u_url || epg_cache->url) && config.external_m3u_update_interval >= 0) {
-        int64_t interval_ms = (int64_t)config.external_m3u_update_interval * 1000;
-        int64_t last_update = config.last_external_m3u_update_time;
-        int64_t worker_offset_ms = (int64_t)worker_id * 1000;
-
-        /* Check if retry is scheduled for M3U */
-        if (config.external_m3u_url && m3u_cache->next_retry_time > 0 && now >= m3u_cache->next_retry_time) {
-          logger(LOG_INFO, "M3U retry scheduled, attempting fetch (retry %d)", m3u_cache->retry_count);
-          m3u_cache->next_retry_time = 0; /* Clear retry time before attempting */
-          m3u_reload_external_async(epfd);
-        }
-        /* Check if retry is scheduled for EPG */
-        else if (epg_cache->url && epg_cache->next_retry_time > 0 && now >= epg_cache->next_retry_time) {
-          logger(LOG_INFO, "EPG retry scheduled, attempting fetch (retry %d)", epg_cache->retry_count);
-          epg_cache->next_retry_time = 0; /* Clear retry time before attempting */
-          epg_fetch_async(epfd);
-        }
-        /* Handle first-time load: if last_update is 0, load immediately with
-           staggered timing */
-        else if (last_update == 0) {
-          /* Calculate uptime to compare against staggered offset */
-          int64_t uptime_ms = get_realtime_ms() - status_shared->server_start_time;
-
-          /* Each worker loads after a staggered delay from startup (0s, 1s, 2s,
-           * ...) */
-          if (uptime_ms >= worker_offset_ms) {
-            /* Update timestamp immediately to prevent reentry during async
-             * operation */
-            config.last_external_m3u_update_time = now;
-
-            if (config.external_m3u_url) {
-              /* External M3U: reload it (will also fetch EPG if found in M3U)
-               */
-              logger(LOG_INFO, "Initial external M3U load for worker %d", worker_id);
-              m3u_reload_external_async(epfd);
-            } else if (epg_cache->url) {
-              /* Inline M3U with EPG: only fetch EPG */
-              logger(LOG_INFO, "Initial EPG load (from inline M3U) for worker %d", worker_id);
-              epg_fetch_async(epfd);
-            }
-          }
-        }
-        /* Handle periodic updates (only if interval > 0) */
-        else if (interval_ms > 0) {
-          int64_t time_since_last_update = now - last_update;
-
-          /* Check if it's time for this worker to update */
-          if (time_since_last_update >= (interval_ms + worker_offset_ms)) {
-            /* Also check if this update cycle hasn't been done yet by checking
-             * if enough time has passed since the interval started */
-            int64_t current_cycle = time_since_last_update / interval_ms;
-            int64_t expected_update_time = current_cycle * interval_ms + worker_offset_ms;
-
-            if (time_since_last_update >= expected_update_time) {
-              /* Update timestamp immediately to prevent reentry during async
-               * operation */
-              config.last_external_m3u_update_time = now;
-
-              if (config.external_m3u_url) {
-                /* External M3U: reload it (will also fetch EPG if found in M3U)
-                 */
-                logger(LOG_DEBUG,
-                       "External M3U update interval reached for worker %d, "
-                       "reloading...",
-                       worker_id);
-                /* Reset retry state for new update cycle */
-                m3u_cache->retry_count = 0;
-                m3u_cache->next_retry_time = 0;
-                m3u_reload_external_async(epfd);
-              } else if (epg_cache->url) {
-                /* Inline M3U with EPG: only fetch EPG */
-                logger(LOG_DEBUG, "EPG update interval reached for worker %d, reloading...", worker_id);
-                /* Reset retry state for new update cycle */
-                epg_cache->retry_count = 0;
-                epg_cache->next_retry_time = 0;
-                epg_fetch_async(epfd);
-              }
-              /* Note: We always update timestamp regardless of success/failure
-               * to avoid hammering the server with repeated requests */
-            }
-          }
-        }
-      }
+      tick_connections(now);
+      tick_playlist_refresh(epfd, now);
     }
     worker_drain_writes();
   }
 
-  /* Cleanup: close all active connections */
   while (conn_head)
     worker_close_and_free_connection(conn_head);
 
   mcast_worker_cleanup();
-
-  /* Cleanup fd map */
   fdmap_cleanup();
 
-  /* Close notification pipe read end */
-  if (notif_fd >= 0) {
+  if (notif_fd >= 0)
     close(notif_fd);
-  }
-
-  /* Close poller and listeners */
   poller_close(epfd);
-  for (i = 0; i < num_sockets; i++)
+  for (int i = 0; i < num_sockets; i++)
     close(listen_sockets[i]);
 
   return 0;

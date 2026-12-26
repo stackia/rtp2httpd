@@ -21,6 +21,7 @@ from helpers import (
     find_free_udp_port_pair,
     get_header,
     http_request,
+    make_rtp_packet,
     stream_get,
 )
 
@@ -325,6 +326,45 @@ class TestFCCMulticastSwitch:
             r2h.stop()
             fcc.stop()
             sender.stop()
+
+    def test_fcc_switch_ignores_fec_sequence_numbers(self, r2h_binary):
+        """FEC packets number themselves separately, so they must neither name the
+        first multicast sequence nor make unicast look complete."""
+        mcast_port = find_free_udp_port()
+        first_mcast_seq = 400
+        fec_packet = make_rtp_packet(20000, 0, payload_type=127)
+        fcc = MockFCCServer(mcast_addr=MCAST_ADDR, unicast_pps=300, sync_after=30)
+        r2h = _start_r2h(r2h_binary, "-r", LOOPBACK_IF)
+        sock = None
+        upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        upstream.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
+        try:
+            assert r2h.port is not None
+            fcc.start()
+            sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
+            _read_stream(sock, lambda _: fcc.unicast_packets_sent > 10)
+            upstream.sendto(fec_packet, fcc.request_client_addrs[0])
+            _read_stream(sock, lambda _: "Multicast: Subscriber attached" in r2h.read_log())
+            upstream.sendto(fec_packet, (MCAST_ADDR, mcast_port))
+
+            unicast_at_switch = None
+            for seq in range(first_mcast_seq, first_mcast_seq + 600):
+                upstream.sendto(make_rtp_packet(seq, seq * 3600), (MCAST_ADDR, mcast_port))
+                _read_stream(sock, lambda _: False, timeout=0.004)
+                if "Switching to multicast stream" in r2h.read_log():
+                    unicast_at_switch = fcc.unicast_packets_sent
+                    break
+
+            log = r2h.read_log()
+            assert f"term_seqn={first_mcast_seq} (+2)" in log
+            assert unicast_at_switch is not None, "Never switched to multicast"
+            assert unicast_at_switch >= first_mcast_seq, "Switched before unicast reached the multicast sequence"
+        finally:
+            if sock is not None:
+                sock.close()
+            upstream.close()
+            r2h.stop()
+            fcc.stop()
 
 
 # ---------------------------------------------------------------------------

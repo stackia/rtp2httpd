@@ -58,7 +58,6 @@ export enum ClientState {
   RtspSendingTeardown = 22,
   RtspAwaitingTeardown = 23,
   RtspTeardownComplete = 24,
-  RtspPaused = 25,
   HttpConnecting = 26,
   HttpSendingRequest = 27,
   HttpAwaitingHeaders = 28,

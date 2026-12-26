@@ -12,8 +12,10 @@ import pytest
 from helpers import (
     MockRTSPServer,
     R2HProcess,
+    build_preload_env,
     build_single_service_config,
     find_free_port,
+    http_get,
     http_request,
     wait_for_status_payload,
 )
@@ -273,4 +275,56 @@ def test_status_logs_remain_incremental_and_clearable(r2h_binary):
     finally:
         if sock is not None:
             sock.close()
+        r2h.stop()
+
+
+@pytest.fixture
+def process_faults(tmp_path, monkeypatch):
+    """Preload e2e/process_faults.c into daemons started by the test and enable the given fault."""
+    environment = build_preload_env(tmp_path, "process_faults")
+
+    def enable(name: str, value: int) -> None:
+        for key, path in environment.items():
+            monkeypatch.setenv(key, path)
+        monkeypatch.setenv(name, str(value))
+
+    return enable
+
+
+def test_failed_fork_is_retried_with_backoff(r2h_binary, process_faults):
+    process_faults("R2H_FAULT_FORK_FAILURES", 2)
+    port = find_free_port()
+    r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-w", "2"])
+    try:
+        r2h.start()
+        wait_for_status_payload("127.0.0.1", port, lambda value: len(_worker_pids(value)) == 2)
+        log = r2h.read_log()
+        assert log.count("Failed to fork worker") == 2
+        assert "in 1000 ms" in log
+        assert "in 2000 ms" in log
+    finally:
+        r2h.stop()
+
+
+def test_full_notification_pipe_does_not_block_supervisor(r2h_binary, process_faults):
+    process_faults("R2H_FAULT_FULL_PIPES", 1)
+    port = find_free_port()
+    r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-w", "1"])
+    try:
+        r2h.start()
+        wait_for_status_payload("127.0.0.1", port, lambda value: bool(value["logs"]))
+    finally:
+        r2h.stop()
+
+
+def test_aborted_accept_does_not_strand_queued_clients(r2h_binary, process_faults):
+    process_faults("R2H_FAULT_ACCEPT_ABORTS", 1)
+    port = find_free_port()
+    r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-w", "1"])
+    try:
+        r2h.start()
+        for _ in range(3):
+            status, _, _ = http_get("127.0.0.1", port, "/status", timeout=3.0)
+            assert status == 200
+    finally:
         r2h.stop()

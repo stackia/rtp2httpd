@@ -5,18 +5,24 @@ Tests cover command-line flags, config file sections, default values,
 and precedence rules.
 """
 
-import time  # needed for TestMaxClients deadline loop
+import fcntl
+import os
+import signal
+import time
+from pathlib import Path
 
 import pytest
 from helpers import (
     MockHTTPUpstream,
     MockRTSPServer,
     R2HProcess,
+    build_config,
     find_free_port,
     http_get,
     http_request,
     stream_get,
     wait_for_port,
+    wait_for_status_payload,
 )
 
 _INLINE_M3U = """\
@@ -574,6 +580,35 @@ rtp://239.0.0.1:1234
         finally:
             r2h.stop()
 
+    @pytest.mark.parametrize(
+        "order",
+        [
+            pytest.param(("services", "global", "bind"), id="services-first"),
+            pytest.param(("bind", "services", "global"), id="one-section-after-services"),
+            pytest.param(("global", "bind", "services"), id="services-last"),
+            pytest.param(("services", "global", "unknown", "services2", "bind"), id="split-services"),
+        ],
+    )
+    def test_inline_m3u_independent_of_section_order(self, r2h_binary, order):
+        """Inline M3U is served wherever its section stands in the file."""
+        port = find_free_port()
+        sections = {
+            "global": "[global]\nverbosity = 4\n",
+            "bind": f"[bind]\n* {port}\n",
+            "services": f"[services]\n{_INLINE_M3U}",
+            "services2": "[services]\n#EXTM3U\n#EXTINF:-1,Second Part\nrtp://239.0.0.2:1234\n",
+            "unknown": "[unknown]\n",
+        }
+        r2h = R2HProcess(r2h_binary, port, config_content="\n".join(sections[name] for name in order))
+        try:
+            r2h.start()
+            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            assert status == 200
+            assert body.count(b"Config Test\n") == 1
+            assert body.count(b"Second Part\n") == (1 if "services2" in order else 0)
+        finally:
+            r2h.stop()
+
     def test_commented_lines_ignored(self, r2h_binary):
         """Lines starting with ; or # (outside [services]) should be ignored."""
         port = find_free_port()
@@ -627,6 +662,133 @@ verbosity = 4
         finally:
             r2h.stop()
 
+    def test_flags_before_config_file_win(self, r2h_binary, tmp_path):
+        """Precedence does not depend on where -c stands on the command line."""
+        port = find_free_port()
+        upstream = _m3u_upstream()
+        config_path = tmp_path / "r2h.conf"
+        config_path.write_text(
+            build_config(
+                port,
+                global_lines=[
+                    "workers = 1",
+                    f"external-m3u = http://127.0.0.1:{upstream.port}/file.m3u",
+                    "external-m3u-update-interval = 1",
+                ],
+            )
+        )
+        r2h = R2HProcess(
+            r2h_binary,
+            port,
+            extra_args=[
+                "-w",
+                "2",
+                "-M",
+                f"http://127.0.0.1:{upstream.port}/cli.m3u",
+                "-I",
+                "0",
+                "-c",
+                str(config_path),
+            ],
+        )
+        try:
+            r2h.start()
+            wait_for_status_payload("127.0.0.1", port, lambda p: len(p.get("workers", [])) == 2)
+            _wait_for_playlist(port, b"Cli Channel")
+            # Two workers fetch once each; an interval of 1s would add more.
+            time.sleep(2.5)
+            assert [r["path"] for r in upstream.requests_log] == ["/cli.m3u", "/cli.m3u"]
+        finally:
+            r2h.stop()
+            upstream.stop()
+
+
+# ---------------------------------------------------------------------------
+# Reload
+# ---------------------------------------------------------------------------
+
+
+def _m3u_upstream() -> MockHTTPUpstream:
+    upstream = MockHTTPUpstream(
+        routes={
+            "/cli.m3u": {"body": "#EXTM3U\n#EXTINF:-1,Cli Channel\nrtp://239.0.0.1:1234\n"},
+            "/file.m3u": {"body": "#EXTM3U\n#EXTINF:-1,File Channel\nrtp://239.0.0.2:1234\n"},
+        }
+    )
+    upstream.start()
+    return upstream
+
+
+def _wait_until(predicate, message: str, timeout: float = 6.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.05)
+
+
+def _wait_for_playlist(port: int, text: bytes) -> None:
+    _wait_until(lambda: text in http_get("127.0.0.1", port, "/playlist.m3u")[2], f"{text!r} not in playlist")
+
+
+class TestReload:
+    """SIGHUP keeps command line values and survives a failing reload."""
+
+    def test_external_m3u_flag_survives_reloads(self, r2h_binary, tmp_path):
+        port = find_free_port()
+        upstream = _m3u_upstream()
+        global_lines = [f"external-m3u = http://127.0.0.1:{upstream.port}/file.m3u"]
+        locked_path = tmp_path / "locked.pid"
+        r2h = R2HProcess(
+            r2h_binary,
+            port,
+            config_content=build_config(port, global_lines=global_lines),
+            extra_args=["-M", f"http://127.0.0.1:{upstream.port}/cli.m3u"],
+        )
+        with locked_path.open("w+") as locked_file:
+            fcntl.lockf(locked_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                r2h.start()
+                assert r2h.process is not None
+                assert r2h._config_path is not None
+                _wait_for_playlist(port, b"Cli Channel")
+
+                # Rolled back, because the PID file cannot be locked
+                locked_config = build_config(port, global_lines=[*global_lines, f"pid-file = {locked_path}"])
+                Path(r2h._config_path).write_text(locked_config)
+                os.kill(r2h.process.pid, signal.SIGHUP)
+                _wait_until(lambda: "Failed to prepare PID file" in r2h.read_log(), "reload was not rolled back")
+
+                Path(r2h._config_path).write_text(build_config(port, global_lines=global_lines))
+                fetched = len(upstream.requests_log)
+                os.kill(r2h.process.pid, signal.SIGHUP)
+                _wait_until(lambda: len(upstream.requests_log) > fetched, "playlist not fetched after reload")
+                _wait_for_playlist(port, b"Cli Channel")
+                assert {r["path"] for r in upstream.requests_log} == {"/cli.m3u"}
+            finally:
+                r2h.stop()
+                upstream.stop()
+
+    def test_worker_keeps_configuration_when_file_disappears(self, r2h_binary):
+        """A worker that cannot reopen the file goes on serving what it had."""
+        port = find_free_port()
+        config = build_config(port, global_lines=["status-page-path = /my-status"], services_content=_INLINE_M3U)
+        r2h = R2HProcess(r2h_binary, port, config_content=config)
+        try:
+            r2h.start()
+            assert r2h._config_path is not None
+            payload = wait_for_status_payload(
+                "127.0.0.1", port, lambda p: len(p.get("workers", [])) == 1, status_path="/my-status"
+            )
+            os.unlink(r2h._config_path)
+            os.kill(payload["workers"][0]["pid"], signal.SIGHUP)
+            _wait_until(lambda: "keeping old config" in r2h.read_log(), "reload failure not logged")
+
+            assert http_get("127.0.0.1", port, "/my-status")[0] == 200
+            assert b"Config Test" in http_get("127.0.0.1", port, "/playlist.m3u")[2]
+            assert http_request("127.0.0.1", port, "HEAD", "/Config%20Test")[0] == 200
+        finally:
+            r2h.stop()
+
 
 # ---------------------------------------------------------------------------
 # Config file / CLI / priority coverage
@@ -666,6 +828,67 @@ class TestOptionSourcesAndPriority:
             cli_value=case["priority_cli_value"],
             expected_value=expected_value,
         )
+
+
+# ---------------------------------------------------------------------------
+# Log level: configured verbosity, status API, reload
+# ---------------------------------------------------------------------------
+
+
+def _reload_with(r2h: R2HProcess, config: str) -> None:
+    assert r2h._config_path is not None and r2h.process is not None
+    with open(r2h._config_path, "w") as config_file:
+        config_file.write(config)
+    os.kill(r2h.process.pid, signal.SIGHUP)
+
+
+def _log_level_config(port: int, verbosity: int, maxclients: int = 10) -> str:
+    return f"[global]\nverbosity = {verbosity}\nmaxclients = {maxclients}\n\n[bind]\n* {port}\n"
+
+
+def _set_log_level(port: int, level: int) -> None:
+    status, _, _ = http_request("127.0.0.1", port, "PUT", "/status/api/log-level", body=f"level={level}".encode())
+    assert status == 200
+
+
+class TestLogLevel:
+    """The effective log level follows config edits and the status API."""
+
+    def test_reload_applies_changed_verbosity(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            wait_for_status_payload("127.0.0.1", port, lambda value: value["currentLogLevel"] == 1)
+            _reload_with(r2h, _log_level_config(port, 4))
+            wait_for_status_payload("127.0.0.1", port, lambda value: value["currentLogLevel"] == 4)
+            http_get("127.0.0.1", port, "/verbose-after-reload")
+            assert "/verbose-after-reload" in r2h.read_log()
+        finally:
+            r2h.stop()
+
+    def test_unrelated_reload_keeps_api_level(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            _set_log_level(port, 3)
+            _reload_with(r2h, _log_level_config(port, 1, maxclients=20))
+            payload = wait_for_status_payload("127.0.0.1", port, lambda value: value["maxClients"] == 20)
+            assert payload["currentLogLevel"] == 3
+        finally:
+            r2h.stop()
+
+    def test_page_config_uses_api_level(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, config_content=_log_level_config(port, 1))
+        try:
+            r2h.start()
+            _set_log_level(port, 4)
+            _, _, body = http_get("127.0.0.1", port, "/status")
+            assert b'"logLevel":4' in body
+        finally:
+            r2h.stop()
 
 
 # ---------------------------------------------------------------------------

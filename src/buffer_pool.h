@@ -103,7 +103,6 @@ typedef struct buffer_pool_s {
 int buffer_pool_init(buffer_pool_t *pool, size_t buffer_size, size_t initial_buffers, size_t max_buffers,
                      size_t expand_size, size_t low_watermark, size_t high_watermark);
 void buffer_pool_cleanup(buffer_pool_t *pool);
-void buffer_pool_update_stats(buffer_pool_t *pool);
 void buffer_ref_get(buffer_ref_t *ref);
 void buffer_ref_put(buffer_ref_t *ref);
 /* Share data while keeping offsets and send links independent.
@@ -114,7 +113,6 @@ void buffer_ref_snapshot(buffer_ref_t *ref);
 int buffer_ref_sendfile_fd(const buffer_ref_t *ref);
 /* Worker-owned pool: queued batches can outlive their multicast source. */
 buffer_ref_t *buffer_pool_alloc_batch(void);
-buffer_ref_t *buffer_pool_alloc_from(buffer_pool_t *pool);
 buffer_ref_t *buffer_pool_alloc(void);
 buffer_ref_t *buffer_pool_alloc_control(void);
 void buffer_pool_try_shrink(void);

@@ -63,8 +63,7 @@ typedef enum {
   CLIENT_STATE_RTSP_SENDING_TEARDOWN,
   CLIENT_STATE_RTSP_AWAITING_TEARDOWN,
   CLIENT_STATE_RTSP_TEARDOWN_COMPLETE,
-  CLIENT_STATE_RTSP_PAUSED,
-  CLIENT_STATE_HTTP_CONNECTING,
+  CLIENT_STATE_HTTP_CONNECTING = 26, /* values are shared with the web UI; 25 is unused */
   CLIENT_STATE_HTTP_SENDING_REQUEST,
   CLIENT_STATE_HTTP_AWAITING_HEADERS,
   CLIENT_STATE_HTTP_STREAMING,
@@ -75,22 +74,18 @@ typedef enum {
 /* Per-client payload. Atomic slot lifecycle fields live in client_stats_t so
  * this payload can be cleared safely without touching atomic objects. */
 typedef struct {
-  char client_id[128];              /* Unique client ID: "IP:port-workerN-seqM" */
-  int worker_index;                 /* Worker index (0-based, matches worker_id) */
-  int64_t connect_time;             /* Connection timestamp in milliseconds */
-  char client_addr[128];            /* Client address (IP:port format, IPv6 uses []:port) */
-  char service_url[256];            /* Service URL being accessed */
-  client_state_type_t state;        /* Current connection state */
-  uint64_t bytes_sent;              /* Total bytes sent to client */
-  uint32_t current_bandwidth;       /* Current bandwidth in bytes/sec */
-  size_t queue_bytes;               /* Current queued bytes */
-  uint32_t queue_buffers;           /* Current queued buffers */
-  size_t queue_limit_bytes;         /* Dynamic queue limit snapshot */
-  size_t queue_bytes_highwater;     /* Peak queued bytes */
-  uint32_t queue_buffers_highwater; /* Peak queued buffers */
-  uint64_t dropped_packets;         /* Total dropped packets */
-  uint64_t dropped_bytes;           /* Total dropped bytes */
-  uint32_t backpressure_events;     /* Times upstream reads were paused due to client backpressure (TCP only) */
+  char client_id[128];          /* Unique client ID: "IP:port-workerN-seqM" */
+  int worker_index;             /* Worker index (0-based, matches worker_id) */
+  int64_t connect_time;         /* Connection timestamp in milliseconds */
+  char client_addr[128];        /* Client address (IP:port format, IPv6 uses []:port) */
+  char service_url[256];        /* Service URL being accessed */
+  client_state_type_t state;    /* Current connection state */
+  uint64_t bytes_sent;          /* Total bytes sent to client */
+  uint32_t current_bandwidth;   /* Current bandwidth in bytes/sec */
+  size_t queue_bytes;           /* Current queued bytes */
+  size_t queue_limit_bytes;     /* Dynamic queue limit snapshot */
+  size_t queue_bytes_highwater; /* Peak queued bytes */
+  uint64_t dropped_bytes;       /* Total dropped bytes */
   int slow_active;
 } client_stats_payload_t;
 
@@ -152,23 +147,11 @@ typedef struct {
   /* Global statistics */
   _Atomic uint32_t client_admission_owner_pid;          /* Worker PID holding the short client admission guard */
   uint64_t client_bytes_cumulative[STATUS_MAX_WORKERS]; /* Single-writer shard per worker index */
-  uint32_t total_bandwidth;
-  int64_t server_start_time; /* Server start time in milliseconds */
+  int64_t server_start_time;                            /* Server start time in milliseconds */
 
-  /* Log level control */
+  /* Effective log level of all processes: the configured verbosity until it is
+   * changed through the API or by a reload that changes the configured value */
   loglevel_t current_log_level;
-
-  /* Event notification for SSE updates */
-  volatile int event_counter; /* Incremented when events occur
-                                 (connect/disconnect/state change) */
-
-  /* Per-worker notification pipes for SSE updates
-   * Pipes are created BEFORE fork so all workers can access all write ends
-   * When an event occurs, any worker can write to all other workers' pipes
-   * Read ends are used by each worker in their epoll loop */
-  int worker_notification_pipe_read_fds[STATUS_MAX_WORKERS]; /* Read ends of worker pipes, -1 if closed */
-  int worker_notification_pipes[STATUS_MAX_WORKERS];         /* Write ends of worker
-                                                                pipes, -1 if inactive */
 
   /* Supervisor-owned log circular buffer */
   _Atomic uint32_t log_epoch;
@@ -191,14 +174,14 @@ extern status_shared_t *status_shared;
 
 /**
  * Initialize status tracking system
- * Creates shared memory segment for IPC between parent and child processes
+ * Creates the shared memory and pipes that workers inherit through fork()
  * @return 0 on success, -1 on error
  */
 int status_init(void);
 
 /**
  * Cleanup status tracking system
- * Destroys shared memory segment
+ * Releases this process's mapping and descriptors
  */
 void status_cleanup(void);
 
@@ -208,8 +191,8 @@ void status_worker_init(void);
 /* Drain worker log/control datagrams in the supervisor. */
 void status_supervisor_drain_logs(void);
 
-/* Reclaim every client slot owned by a worker confirmed dead by waitpid(). */
-int status_reap_worker(pid_t dead_pid, int worker_index);
+/* Reclaim every client slot and guard owned by a worker confirmed dead by waitpid(). */
+void status_reap_worker(pid_t dead_pid, int worker_index);
 
 /**
  * Register a new streaming client connection in shared memory
@@ -232,7 +215,7 @@ void status_unregister_client(int status_index);
 
 /**
  * Update client bytes and bandwidth by status index
- * Always triggers status event notification.
+ * Published with the next status event; does not trigger one by itself.
  * @param status_index Client slot index returned by status_register_client()
  * @param bytes_sent Total bytes sent
  * @param current_bandwidth Current bandwidth in bytes/sec
@@ -247,9 +230,8 @@ void status_update_client_bytes(int status_index, uint64_t bytes_sent, uint32_t 
  */
 void status_update_client_state(int status_index, client_state_type_t state);
 
-void status_update_client_queue(int status_index, size_t queue_bytes, size_t queue_buffers, size_t queue_limit_bytes,
-                                size_t queue_bytes_highwater, size_t queue_buffers_highwater, uint64_t dropped_packets,
-                                uint64_t dropped_bytes, uint32_t backpressure_events, int slow_active);
+void status_update_client_queue(int status_index, size_t queue_bytes, size_t queue_limit_bytes,
+                                size_t queue_bytes_highwater, uint64_t dropped_bytes, int slow_active);
 
 /**
  * Add log entry to circular buffer
@@ -269,16 +251,9 @@ void status_add_log_entry(loglevel_t level, const char *message);
 void handle_disconnect_client(connection_t *c);
 
 /**
- * Block new connections from the IP in a status client address string
- * (formats: "IP:port", "[IPv6]:port", "localhost", or a bare X-Forwarded-For IP)
- * for STATUS_DISCONNECT_IP_BLOCK_MS. Re-blocking the same IP refreshes expiry.
- * @param client_addr Client address string from status tracking
- */
-void status_block_client_addr(const char *client_addr);
-
-/**
  * Check whether the IP in a client address string is currently blocked
- * @param client_addr Client address string (same formats as status_block_client_addr)
+ * @param client_addr Client address string: "IP:port", "[IPv6]:port",
+ * "localhost", or a bare X-Forwarded-For IP
  * @param retry_after_sec Optional out-parameter for remaining block seconds
  * @return 1 if blocked, 0 otherwise
  */
@@ -315,69 +290,42 @@ void handle_reload_config(connection_t *c);
 void handle_restart_workers(connection_t *c);
 
 /**
- * Get the notification pipe read fd for current worker (called after fork)
+ * Take over this worker's notification pipe read end (called after fork)
  * Also closes read fds for other workers to avoid fd leaks
- * @return notification pipe read fd on success, -1 on error
+ * @return notification pipe read fd owned by the caller, -1 on error
  */
-int status_worker_get_notif_fd(void);
+int status_worker_take_notif_fd(void);
 
-/**
- * Trigger an event notification to wake up workers
- * Called when significant events occur (connect/disconnect/state
- * change/disconnect request)
- * @param event_type Type of event to trigger
- */
-void status_trigger_event(status_event_type_t event_type);
-
-/**
- * Get log level name string
- * @param level Log level enum value
- * @return String representation of log level
- */
-const char *status_get_log_level_name(loglevel_t level);
-
-/**
- * Build SSE JSON payload with status information (for event-driven SSE)
- * This function is used by worker.c to build SSE payloads for connections.
- *
- * @param buffer Output buffer
- * @param buffer_capacity Buffer size
- * @param p_sent_initial Pointer to sent_initial flag (in/out)
- * @param p_last_log_epoch Pointer to last observed log epoch (in/out)
- * @param p_last_log_sequence Pointer to last observed log sequence (in/out)
- * @return Number of bytes written to buffer
- */
-int status_build_sse_json(char *buffer, size_t buffer_capacity, int *p_sent_initial, uint32_t *p_last_log_epoch,
-                          uint32_t *p_last_log_sequence);
+/** Change the effective log level of the supervisor and all workers. */
+void status_set_log_level(loglevel_t level);
 
 /**
  * Initialize SSE connection for a client
  * Sends SSE headers and sets up connection state for SSE streaming
- *
- * @param c Connection object
- * @return 0 on success, -1 on error
  */
-int status_handle_sse_init(connection_t *c);
+void status_handle_sse_init(connection_t *c);
 
 /**
  * Handle SSE notification event
  * Builds and enqueues SSE payloads for all active SSE connections
- *
  * @param conn_head Head of connection list
- * @return Number of connections updated
  */
-int status_handle_sse_notification(connection_t *conn_head);
+void status_handle_sse_notification(connection_t *conn_head);
 
 /**
- * Handle SSE heartbeat for a connection
- * Triggers status update to keep connection alive and update frontend
- * Only sends heartbeat when there are no active media clients (every 1s)
- * When clients are active, relies on event-driven updates
- *
- * @param c Connection object
+ * Once per second, trigger a status update so the connection stays alive and
+ * the frontend keeps refreshing
+ * @param c Connection in CONN_SSE state
  * @param now Current timestamp in milliseconds
- * @return 0 if processed, -1 if not needed
  */
-int status_handle_sse_heartbeat(connection_t *c, int64_t now);
+void status_handle_sse_heartbeat(connection_t *c, int64_t now);
+
+/* Bump a counter in this worker's shared stats, if they are available */
+#define WORKER_STATS_INC(field)                                                                                        \
+  do {                                                                                                                 \
+    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
+      status_shared->worker_stats[worker_id].field++;                                                                  \
+    }                                                                                                                  \
+  } while (0)
 
 #endif /* __STATUS_H__ */

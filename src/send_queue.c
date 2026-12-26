@@ -13,17 +13,6 @@
 /* Global buffered output state */
 send_buffer_state_t send_buffer_state = {0};
 
-/**
- * Helper macro to access this worker's statistics in shared memory
- * Falls back to no-op if shared memory not available
- */
-#define WORKER_STATS_INC(field)                                                                                        \
-  do {                                                                                                                 \
-    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
-      status_shared->worker_stats[worker_id].field++;                                                                  \
-    }                                                                                                                  \
-  } while (0)
-
 void send_buffer_register_stream_client(void) { send_buffer_state.active_streams++; }
 
 void send_buffer_unregister_stream_client(void) {
@@ -40,8 +29,6 @@ int send_buffer_init(void) {
   /* Initialize per-worker statistics in shared memory */
   if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {
     memset(&status_shared->worker_stats[worker_id], 0, sizeof(worker_stats_t));
-  }
-  if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {
     status_shared->worker_stats[worker_id].worker_pid = getpid();
   }
 
@@ -63,11 +50,6 @@ int send_buffer_init(void) {
   }
 
   send_buffer_state.active_streams = 0;
-
-  /* Sync initial buffer pool state to shared memory */
-  buffer_pool_update_stats(&send_buffer_state.pool);
-  buffer_pool_update_stats(&send_buffer_state.control_pool);
-
   send_buffer_state.initialized = 1;
 
   return 0;
@@ -80,8 +62,6 @@ void send_buffer_cleanup(void) {
   buffer_pool_cleanup(&send_buffer_state.pool);
   buffer_pool_cleanup(&send_buffer_state.control_pool);
   buffer_pool_cleanup(&send_buffer_state.batch_pool);
-  buffer_pool_update_stats(&send_buffer_state.pool);
-  buffer_pool_update_stats(&send_buffer_state.control_pool);
   send_buffer_state.initialized = 0;
   send_buffer_state.active_streams = 0;
 }

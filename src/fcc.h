@@ -3,6 +3,7 @@
 
 #include "buffer_pool.h"
 #include "service.h"
+#include <netdb.h>
 #include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -56,8 +57,7 @@ typedef struct {
   struct sockaddr_in *fcc_server;
   struct sockaddr_in fcc_client;
   struct sockaddr_in media_client;
-  uint16_t media_port;   /* RTP media port (network byte order, for direct
-                            comparison with sin_port) */
+  uint16_t media_port;   /* Port the server sends unicast from (network byte order) */
   bool verify_server_ip; /* Verify server ip before processing packets */
   uint16_t fcc_term_seqn;
   int fcc_term_sent;
@@ -72,13 +72,11 @@ typedef struct {
                                  detection */
 
   /* Huawei FCC specific fields */
-  uint32_t session_id;        /* Session ID for NAT traversal correlation */
-  uint8_t need_nat_traversal; /* NAT traversal support flag from server */
+  uint32_t session_id; /* Session ID for NAT traversal correlation */
 
   /* Multicast pending buffer chain for a smooth transition */
   buffer_ref_t *pending_list_head;
   buffer_ref_t *pending_list_tail;
-  uint16_t mcast_pbuf_last_seqn;
 } fcc_session_t;
 
 /*
@@ -147,9 +145,8 @@ int fcc_handle_socket_event(stream_context_t *ctx, int fd, int64_t now);
  * @param fcc FCC session structure
  * @param new_state New state to set
  * @param reason Reason for state change
- * @return 1 if state changed, 0 if no change
  */
-int fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char *reason);
+void fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char *reason);
 
 /*
  * FCC Protocol Handler Functions
@@ -164,19 +161,6 @@ int fcc_session_set_state(fcc_session_t *fcc, fcc_state_t new_state, const char 
 int fcc_initialize_and_request(stream_context_t *ctx);
 
 /**
- * Stage 2: Handle server response (FMT 3)
- *
- * @param ctx Stream context
- * @param buf Response buffer
- * @param buf_len Buffer length
- * @return Return values:
- *    0: Success, FCC accepted by server
- *    1: State restart needed (redirect to different server)
- *   -1: Fallback to multicast (FCC rejected or unsupported)
- */
-int fcc_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len);
-
-/**
  * Stage 3: Handle synchronization notification (FMT 4)
  *
  * @param ctx Stream context
@@ -184,15 +168,6 @@ int fcc_handle_server_response(stream_context_t *ctx, uint8_t *buf, int buf_len)
  * @return 0 on success (multicast join initiated)
  */
 int fcc_handle_sync_notification(stream_context_t *ctx, int timeout_ms);
-
-/**
- * Stage 4: Handle RTP media packets from unicast stream
- *
- * @param ctx Stream context
- * @param buf_ref Buffer reference for buffered output
- * @return 0 on success (packet processed and forwarded)
- */
-int fcc_handle_unicast_media(stream_context_t *ctx, buffer_ref_t *buf_ref);
 
 /**
  * Handle multicast data during transition period
@@ -220,11 +195,20 @@ int fcc_handle_mcast_active(stream_context_t *ctx, buffer_ref_t *buf_ref);
  * @param fd Socket file descriptor
  * @param buf Buffer to send
  * @param n Size of buffer
- * @param flags Send flags
  * @param addr Destination address
- * @param addr_len Address length
  * @return Number of bytes sent, or -1 on error
  */
-ssize_t sendto_triple(int fd, const void *buf, size_t n, int flags, struct sockaddr_in *addr, socklen_t addr_len);
+ssize_t sendto_triple(int fd, const void *buf, size_t n, const struct sockaddr_in *addr);
+
+/**
+ * Zero an FCC request/termination packet and fill in the header shared by all
+ * RTCP-based messages: feedback type 205 with the multicast group as SSRC
+ *
+ * @param pk Packet buffer
+ * @param len Packet length (multiple of 4, at least 12)
+ * @param fmt RTCP feedback message type
+ * @param maddr Multicast address information
+ */
+void fcc_init_rtcp_header(uint8_t *pk, size_t len, uint8_t fmt, const struct addrinfo *maddr);
 
 #endif /* __FCC_H__ */

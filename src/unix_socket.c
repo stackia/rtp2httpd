@@ -98,26 +98,22 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
 
     if (!bind_addr->path || bind_addr->path[0] != '/') {
       logger(LOG_FATAL, "Invalid Unix socket path: %s", bind_addr->path ? bind_addr->path : "(null)");
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     if (strlen(bind_addr->path) >= sizeof(addr.sun_path)) {
       logger(LOG_FATAL, "Unix socket path is too long: %s", bind_addr->path);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     if (*count >= MAX_UNIX_LISTENERS) {
       logger(LOG_FATAL, "Too many Unix socket listeners (max %d)", MAX_UNIX_LISTENERS);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     if (temp_unix_listener_path_exists(paths, *count, bind_addr->path)) {
       logger(LOG_FATAL, "Duplicate Unix socket listener path: %s", bind_addr->path);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     current_idx = find_current_unix_listener(bind_addr->path);
@@ -125,8 +121,7 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
       path_copy = strdup(bind_addr->path);
       if (!path_copy) {
         logger(LOG_FATAL, "Failed to allocate Unix socket path");
-        cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-        return -1;
+        goto fail;
       }
       sockets[*count] = unix_listen_sockets[current_idx];
       paths[*count] = path_copy;
@@ -140,43 +135,36 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
     if (lstat(bind_addr->path, &st) == 0) {
       if (!S_ISSOCK(st.st_mode)) {
         logger(LOG_FATAL, "Unix socket path exists and is not a socket: %s", bind_addr->path);
-        cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-        return -1;
+        goto fail;
       }
       int active = unix_socket_path_is_active(bind_addr->path);
       if (active < 0) {
-        cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-        return -1;
+        goto fail;
       }
       if (active) {
         logger(LOG_FATAL, "Unix socket path is already in use: %s", bind_addr->path);
-        cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-        return -1;
+        goto fail;
       }
       if (unlink(bind_addr->path) < 0) {
         logger(LOG_FATAL, "Failed to remove stale Unix socket %s: %s", bind_addr->path, strerror(errno));
-        cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-        return -1;
+        goto fail;
       }
     } else if (errno != ENOENT) {
       logger(LOG_FATAL, "Failed to inspect Unix socket path %s: %s", bind_addr->path, strerror(errno));
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     path_copy = strdup(bind_addr->path);
     if (!path_copy) {
       logger(LOG_FATAL, "Failed to allocate Unix socket path");
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     sock = socket(AF_UNIX, SOCK_STREAM, 0);
     if (sock < 0) {
       logger(LOG_FATAL, "Cannot create Unix socket %s: %s", bind_addr->path, strerror(errno));
       free(path_copy);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     memset(&addr, 0, sizeof(addr));
@@ -187,8 +175,7 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
       logger(LOG_FATAL, "Cannot bind Unix socket %s: %s", bind_addr->path, strerror(errno));
       close(sock);
       free(path_copy);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     if (listen(sock, 128) < 0) {
@@ -196,8 +183,7 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
       close(sock);
       unlink(bind_addr->path);
       free(path_copy);
-      cleanup_temp_unix_listeners(sockets, paths, owned, *count);
-      return -1;
+      goto fail;
     }
 
     sockets[*count] = sock;
@@ -208,6 +194,25 @@ static int build_unix_listener_set(bindaddr_t *bind_list, int *sockets, char **p
   }
 
   return 0;
+
+fail:
+  cleanup_temp_unix_listeners(sockets, paths, owned, *count);
+  return -1;
+}
+
+/* Close a current listener and remove its path, if that is still a socket */
+static void release_unix_listener(int i) {
+  struct stat st;
+
+  if (unix_listen_sockets[i] >= 0)
+    close(unix_listen_sockets[i]);
+  unix_listen_sockets[i] = -1;
+
+  if (unix_listen_paths[i] && lstat(unix_listen_paths[i], &st) == 0 && S_ISSOCK(st.st_mode) &&
+      unlink(unix_listen_paths[i]) < 0)
+    logger(LOG_WARN, "Failed to unlink Unix socket %s: %s", unix_listen_paths[i], strerror(errno));
+  free(unix_listen_paths[i]);
+  unix_listen_paths[i] = NULL;
 }
 
 int unix_socket_listeners_replace(bindaddr_t *bind_list) {
@@ -222,25 +227,11 @@ int unix_socket_listeners_replace(bindaddr_t *bind_list) {
 
   for (int i = 0; i < unix_listen_count; i++) {
     if (reused[i]) {
-      if (unix_listen_paths[i]) {
-        free(unix_listen_paths[i]);
-        unix_listen_paths[i] = NULL;
-      }
-      continue;
-    }
-    if (unix_listen_sockets[i] >= 0) {
-      close(unix_listen_sockets[i]);
-      unix_listen_sockets[i] = -1;
-    }
-    if (unix_listen_paths[i]) {
-      struct stat st;
-      if (lstat(unix_listen_paths[i], &st) == 0 && S_ISSOCK(st.st_mode)) {
-        if (unlink(unix_listen_paths[i]) < 0) {
-          logger(LOG_WARN, "Failed to unlink Unix socket %s: %s", unix_listen_paths[i], strerror(errno));
-        }
-      }
+      /* The socket moves to the new set, which has its own copy of the path */
       free(unix_listen_paths[i]);
       unix_listen_paths[i] = NULL;
+    } else {
+      release_unix_listener(i);
     }
   }
 
@@ -254,22 +245,8 @@ int unix_socket_listeners_replace(bindaddr_t *bind_list) {
 }
 
 void unix_socket_listeners_cleanup(void) {
-  for (int i = 0; i < unix_listen_count; i++) {
-    if (unix_listen_sockets[i] >= 0) {
-      close(unix_listen_sockets[i]);
-      unix_listen_sockets[i] = -1;
-    }
-    if (unix_listen_paths[i]) {
-      struct stat st;
-      if (lstat(unix_listen_paths[i], &st) == 0 && S_ISSOCK(st.st_mode)) {
-        if (unlink(unix_listen_paths[i]) < 0) {
-          logger(LOG_WARN, "Failed to unlink Unix socket %s: %s", unix_listen_paths[i], strerror(errno));
-        }
-      }
-      free(unix_listen_paths[i]);
-      unix_listen_paths[i] = NULL;
-    }
-  }
+  for (int i = 0; i < unix_listen_count; i++)
+    release_unix_listener(i);
   unix_listen_count = 0;
 }
 

@@ -24,19 +24,33 @@
 
 #define MAX_S 32
 
-/* Restart rate limiting constants */
-#define RESTART_WINDOW_SEC 5     /* Time window for restart counting */
-#define MAX_RESTARTS_IN_WINDOW 3 /* Max restarts allowed in window */
+/* A worker that exits unexpectedly is restarted at most this often */
+#define RESTART_WINDOW_SEC 5
+#define MAX_RESTARTS_IN_WINDOW 3
 
-/* Worker process information */
+/* Delay before retrying a failed fork(), doubled on every further failure */
+#define FORK_RETRY_MIN_MS 1000
+#define FORK_RETRY_MAX_MS 30000
+
+#define SHUTDOWN_TIMEOUT_MS 5000
+#define POLL_INTERVAL_MS 100
+
+/* Worker process information, indexed by worker ID */
 typedef struct {
   pid_t pid;                                     /* Worker PID, 0 if not running */
-  int worker_id;                                 /* Worker ID (0-based) */
-  int64_t restart_times[MAX_RESTARTS_IN_WINDOW]; /* Recent restart timestamps */
-  int restart_count;                             /* Number of restarts in current window */
-  int rate_limited;                              /* 1 if currently rate limited, 0 otherwise */
+  int64_t restart_times[MAX_RESTARTS_IN_WINDOW]; /* Recent restart timestamps, 0 if unused */
+  int exited;                                    /* 1 while an exited worker waits for its restart */
   int retiring;                                  /* 1 when removed by a worker-count reduction */
 } worker_info_t;
+
+/* State needed to undo a failed configuration reload */
+typedef struct {
+  config_t config;
+  m3u_cache_t m3u_cache;
+  epg_cache_t epg_cache;
+  service_t *services;
+  bindaddr_t *bind_addresses;
+} reload_snapshot_t;
 
 /* Supervisor state */
 static worker_info_t workers[STATUS_MAX_WORKERS];
@@ -45,15 +59,11 @@ static volatile sig_atomic_t supervisor_stop_flag = 0;
 static volatile sig_atomic_t supervisor_reload_flag = 0;
 static volatile sig_atomic_t supervisor_restart_workers_flag = 0;
 
-/* Forward declarations */
-static void supervisor_signal_handler(int signum);
-static void supervisor_sighup_handler(int signum);
-static void supervisor_sigusr1_handler(int signum);
-static int spawn_worker(int worker_idx);
-static void restore_reload_snapshot(config_t *old_config, service_t **old_services, bindaddr_t **old_bind_addresses,
-                                    m3u_cache_t *old_m3u_cache, epg_cache_t *old_epg_cache);
-static void free_reload_snapshot(config_t *old_config, service_t *old_services, bindaddr_t *old_bind_addresses,
-                                 m3u_cache_t *old_m3u_cache, epg_cache_t *old_epg_cache);
+/* fork() fails for lack of system-wide resources, so all workers share the backoff */
+static int64_t fork_retry_at = 0;
+static int fork_retry_delay_ms = 0;
+
+static int run_worker(void);
 
 /**
  * Signal handler for supervisor process (SIGTERM/SIGINT)
@@ -79,29 +89,20 @@ static void supervisor_sigusr1_handler(int signum) {
   supervisor_restart_workers_flag = 1;
 }
 
-static void supervisor_install_signal_handlers(void) {
+static void install_signal_handler(int signum, void (*handler)(int)) {
   struct sigaction sa;
-  struct sigaction sa_hup;
-  struct sigaction sa_usr1;
 
   memset(&sa, 0, sizeof(sa));
-  sa.sa_handler = supervisor_signal_handler;
+  sa.sa_handler = handler;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = 0;
-  sigaction(SIGTERM, &sa, NULL);
-  sigaction(SIGINT, &sa, NULL);
+  sigaction(signum, &sa, NULL);
+}
 
-  memset(&sa_hup, 0, sizeof(sa_hup));
-  sa_hup.sa_handler = supervisor_sighup_handler;
-  sigemptyset(&sa_hup.sa_mask);
-  sa_hup.sa_flags = 0;
-  sigaction(SIGHUP, &sa_hup, NULL);
-
-  memset(&sa_usr1, 0, sizeof(sa_usr1));
-  sa_usr1.sa_handler = supervisor_sigusr1_handler;
-  sigemptyset(&sa_usr1.sa_mask);
-  sa_usr1.sa_flags = 0;
-  sigaction(SIGUSR1, &sa_usr1, NULL);
+static void supervisor_install_signal_handlers(void) {
+  install_signal_handler(SIGTERM, supervisor_signal_handler);
+  install_signal_handler(SIGINT, supervisor_signal_handler);
+  install_signal_handler(SIGHUP, supervisor_sighup_handler);
+  install_signal_handler(SIGUSR1, supervisor_sigusr1_handler);
 
   /* We use waitpid() to collect children. */
   signal(SIGCHLD, SIG_DFL);
@@ -118,16 +119,13 @@ static void worker_restore_default_signal_handlers(void) {
  * Check if restart is allowed (rate limiting)
  * Returns 1 if restart is allowed, 0 if rate limited
  */
-static int restart_allowed(worker_info_t *w) {
-  int64_t now = get_time_ms();
-  int64_t window_start = now - (RESTART_WINDOW_SEC * 1000);
+static int restart_allowed(const worker_info_t *w) {
+  int64_t window_start = get_time_ms() - (RESTART_WINDOW_SEC * 1000);
   int recent_restarts = 0;
 
-  /* Count restarts within the window */
   for (int i = 0; i < MAX_RESTARTS_IN_WINDOW; i++) {
-    if (w->restart_times[i] >= window_start) {
+    if (w->restart_times[i] > 0 && w->restart_times[i] >= window_start)
       recent_restarts++;
-    }
   }
 
   return recent_restarts < MAX_RESTARTS_IN_WINDOW;
@@ -137,19 +135,16 @@ static int restart_allowed(worker_info_t *w) {
  * Record a restart event
  */
 static void record_restart(worker_info_t *w) {
-  int64_t now = get_time_ms();
-
   /* Shift old times and add new one */
   for (int i = MAX_RESTARTS_IN_WINDOW - 1; i > 0; i--) {
     w->restart_times[i] = w->restart_times[i - 1];
   }
-  w->restart_times[0] = now;
-  w->restart_count++;
+  w->restart_times[0] = get_time_ms();
 }
 
 /**
  * Spawn a worker process
- * @param worker_idx Index in workers array (also used as worker_id)
+ * @param worker_idx Worker ID, also the index in the workers array
  * @return 0 on success, -1 on error
  */
 static int spawn_worker(int worker_idx) {
@@ -212,8 +207,7 @@ static int spawn_worker(int worker_idx) {
 
   /* Parent: record worker info */
   workers[worker_idx].pid = pid;
-  workers[worker_idx].worker_id = worker_idx;
-  workers[worker_idx].retiring = 0;
+  workers[worker_idx].exited = 0;
 
   logger(LOG_INFO, "Spawned worker %d with pid %d", worker_idx, (int)pid);
 
@@ -259,56 +253,211 @@ static int count_running_workers(void) {
   return count;
 }
 
-static void restore_reload_snapshot(config_t *old_config, service_t **old_services, bindaddr_t **old_bind_addresses,
-                                    m3u_cache_t *old_m3u_cache, epg_cache_t *old_epg_cache) {
-  if (old_bind_addresses) {
+static void free_reload_snapshot(reload_snapshot_t *snapshot) {
+  if (snapshot->bind_addresses)
+    free_bindaddr(snapshot->bind_addresses);
+  if (snapshot->services)
+    service_free_list(snapshot->services);
+  config_snapshot_free(&snapshot->config);
+  m3u_cache_snapshot_free(&snapshot->m3u_cache);
+  epg_cache_snapshot_free(&snapshot->epg_cache);
+}
+
+static int take_reload_snapshot(reload_snapshot_t *snapshot) {
+  const char *failed = NULL;
+
+  memset(snapshot, 0, sizeof(*snapshot));
+  snapshot->epg_cache.data_fd = -1;
+
+  if (config_snapshot(&snapshot->config) < 0)
+    failed = "configuration";
+  else if (m3u_cache_snapshot(&snapshot->m3u_cache) < 0)
+    failed = "M3U cache";
+  else if (epg_cache_snapshot(&snapshot->epg_cache) < 0)
+    failed = "EPG cache";
+  else if (services && !(snapshot->services = service_clone_all()))
+    failed = "services";
+  else if (bind_addresses && !(snapshot->bind_addresses = bindaddr_copy(bind_addresses)))
+    failed = "bind addresses";
+
+  if (failed) {
+    logger(LOG_ERROR, "Failed to snapshot %s, not reloading", failed);
+    free_reload_snapshot(snapshot);
+    return -1;
+  }
+  return 0;
+}
+
+/* Put the snapshot back in place. Its contents are consumed. */
+static void restore_reload_snapshot(reload_snapshot_t *snapshot) {
+  if (snapshot->bind_addresses) {
     free_bindaddr(bind_addresses);
-    bind_addresses = *old_bind_addresses;
-    *old_bind_addresses = NULL;
+    bind_addresses = snapshot->bind_addresses;
+    snapshot->bind_addresses = NULL;
   }
 
-  if (old_services) {
-    service_replace_all(*old_services);
-    *old_services = NULL;
+  if (snapshot->services) {
+    service_replace_all(snapshot->services);
+    snapshot->services = NULL;
   }
 
-  config_restore_snapshot(old_config);
-  m3u_cache_restore_snapshot(old_m3u_cache);
-  epg_cache_restore_snapshot(old_epg_cache);
+  config_restore_snapshot(&snapshot->config);
+  m3u_cache_restore_snapshot(&snapshot->m3u_cache);
+  epg_cache_restore_snapshot(&snapshot->epg_cache);
 }
 
-static void free_reload_snapshot(config_t *old_config, service_t *old_services, bindaddr_t *old_bind_addresses,
-                                 m3u_cache_t *old_m3u_cache, epg_cache_t *old_epg_cache) {
-  if (old_bind_addresses)
-    free_bindaddr(old_bind_addresses);
-  if (old_services)
-    service_free_list(old_services);
-  config_snapshot_free(old_config);
-  m3u_cache_snapshot_free(old_m3u_cache);
-  epg_cache_snapshot_free(old_epg_cache);
+/* Start every desired worker that is not running: new ones after startup or a
+ * worker-count increase, and exited ones within the restart rate limit. */
+static void ensure_workers_running(void) {
+  for (int i = 0; i < desired_workers && !supervisor_stop_flag; i++) {
+    worker_info_t *w = &workers[i];
+    int is_restart = w->exited;
+
+    if (w->pid > 0 || w->retiring || (is_restart && !restart_allowed(w)))
+      continue;
+
+    if (get_time_ms() < fork_retry_at)
+      return;
+
+    if (is_restart)
+      logger(LOG_INFO, "Restarting worker %d", i);
+    if (spawn_worker(i) < 0) {
+      fork_retry_delay_ms = fork_retry_delay_ms ? fork_retry_delay_ms * 2 : FORK_RETRY_MIN_MS;
+      if (fork_retry_delay_ms > FORK_RETRY_MAX_MS)
+        fork_retry_delay_ms = FORK_RETRY_MAX_MS;
+      fork_retry_at = get_time_ms() + fork_retry_delay_ms;
+      logger(LOG_ERROR, "Retrying to start worker %d in %d ms", i, fork_retry_delay_ms);
+      return;
+    }
+
+    fork_retry_delay_ms = 0;
+    if (is_restart)
+      record_restart(w);
+  }
 }
 
-int supervisor_run(void) {
-  int i;
+static void reap_workers(void) {
+  loglevel_t log_level = supervisor_stop_flag ? LOG_INFO : LOG_WARN;
+  int status;
+  pid_t pid;
+
+  while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+    int worker_idx = find_worker_by_pid(pid);
+    if (worker_idx < 0)
+      continue;
+
+    /* Reclaim shared status state before this worker index can be reused. */
+    status_reap_worker(pid, worker_idx);
+    workers[worker_idx].pid = 0;
+    workers[worker_idx].exited = !workers[worker_idx].retiring;
+
+    if (WIFEXITED(status))
+      logger(log_level, "Worker %d (pid %d) exited with status %d", worker_idx, (int)pid, WEXITSTATUS(status));
+    else if (WIFSIGNALED(status))
+      logger(log_level, "Worker %d (pid %d) killed by signal %d", worker_idx, (int)pid, WTERMSIG(status));
+
+    if (!supervisor_stop_flag && workers[worker_idx].exited && !restart_allowed(&workers[worker_idx]))
+      logger(LOG_ERROR, "Worker %d restart rate limited (%d restarts in %d seconds)", worker_idx,
+             MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW_SEC);
+  }
+}
+
+/* Workers are only told about a new configuration after the supervisor has
+ * validated and applied it itself; any failure keeps the old one. */
+static void reload_config(void) {
+  reload_snapshot_t snapshot;
+  int bind_changed = 0;
+  int previous_desired = desired_workers;
+
+  if (take_reload_snapshot(&snapshot) < 0)
+    return;
+
+  if (config_reload(&bind_changed) != 0)
+    goto rollback;
+
+  if (pid_file_prepare(config.pid_file) < 0) {
+    logger(LOG_ERROR, "Failed to prepare PID file after configuration reload");
+    goto rollback;
+  }
+
+  if (bind_changed && unix_socket_listeners_replace(bind_addresses) < 0) {
+    logger(LOG_ERROR, "Failed to set up Unix socket listeners after configuration reload");
+    pid_file_rollback();
+    goto rollback;
+  }
+  pid_file_commit();
+
+  /* The effective log level may have been changed through the API since the
+   * last (re)load. Only an edited verbosity overrides that choice; reloading
+   * for an unrelated reason keeps it. */
+  if (config.verbosity != snapshot.config.verbosity)
+    status_set_log_level(config.verbosity);
+
+  free_reload_snapshot(&snapshot);
 
   desired_workers = config.workers;
+  if (desired_workers < previous_desired)
+    logger(LOG_INFO, "Reducing worker count from %d to %d", previous_desired, desired_workers);
 
-  /* Initialize worker info */
-  memset(workers, 0, sizeof(workers));
-  for (i = 0; i < STATUS_MAX_WORKERS; i++) {
-    workers[i].pid = 0;
-    workers[i].worker_id = i;
-    workers[i].restart_count = 0;
-    workers[i].rate_limited = 0;
-    workers[i].retiring = 0;
-    for (int j = 0; j < MAX_RESTARTS_IN_WINDOW; j++) {
-      workers[i].restart_times[j] = 0;
+  /* Slots stay tracked until waitpid() confirms the exit. */
+  for (int i = 0; i < STATUS_MAX_WORKERS; i++) {
+    workers[i].retiring = i >= desired_workers;
+    if (workers[i].retiring && workers[i].pid > 0) {
+      logger(LOG_INFO, "Sending SIGTERM to excess worker %d (pid %d)", i, (int)workers[i].pid);
+      kill(workers[i].pid, SIGTERM);
     }
   }
 
-  if (bind_addresses == NULL) {
-    bind_addresses = new_empty_bindaddr();
+  /* Workers started afterwards already have the new configuration. */
+  if (bind_changed)
+    broadcast_signal_to_workers(SIGTERM, "Bind addresses changed");
+  else
+    broadcast_signal_to_workers(SIGHUP, "Forwarding config reload");
+  ensure_workers_running();
+  return;
+
+rollback:
+  restore_reload_snapshot(&snapshot);
+  free_reload_snapshot(&snapshot);
+  logger(LOG_ERROR, "Configuration reload failed, keeping existing workers and listeners");
+}
+
+static void shutdown_workers(void) {
+  int64_t deadline = get_time_ms() + SHUTDOWN_TIMEOUT_MS;
+  int remaining;
+
+  broadcast_signal_to_workers(SIGTERM, "Received stop signal, shutting down");
+
+  for (;;) {
+    reap_workers();
+    status_supervisor_drain_logs();
+    remaining = count_running_workers();
+    if (remaining == 0 || get_time_ms() >= deadline)
+      break;
+    usleep(POLL_INTERVAL_MS * 1000);
   }
+
+  if (remaining > 0) {
+    logger(LOG_WARN, "%d workers didn't exit gracefully, sending SIGKILL", remaining);
+    for (int i = 0; i < STATUS_MAX_WORKERS; i++) {
+      pid_t pid = workers[i].pid;
+      if (pid <= 0)
+        continue;
+      kill(pid, SIGKILL);
+      waitpid(pid, NULL, 0);
+      status_reap_worker(pid, i);
+      workers[i].pid = 0;
+    }
+  }
+
+  logger(LOG_INFO, "All workers stopped, cleaning up");
+}
+
+int supervisor_run(void) {
+  desired_workers = config.workers;
+
+  if (bind_addresses == NULL)
+    bind_addresses = new_empty_bindaddr();
 
   supervisor_install_signal_handlers();
 
@@ -323,359 +472,116 @@ int supervisor_run(void) {
     return -1;
   }
 
-  /* Spawn all workers */
-  for (i = 0; i < desired_workers && !supervisor_stop_flag; i++) {
-    if (spawn_worker(i) < 0) {
-      logger(LOG_ERROR, "Failed to spawn worker %d", i);
-    }
-  }
-
   logger(LOG_INFO, "Entering monitoring loop");
 
-  /* Main monitoring loop */
   while (!supervisor_stop_flag) {
-    int status;
-    pid_t pid;
-
     status_supervisor_drain_logs();
+    reap_workers();
+    ensure_workers_running();
 
-    /* Non-blocking wait for any child */
-    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-      int worker_idx = find_worker_by_pid(pid);
-
-      if (worker_idx < 0) {
-        continue;
-      }
-
-      /* Reclaim shared status state before this worker index can be reused. */
-      status_reap_worker(pid, worker_idx);
-      workers[worker_idx].pid = 0;
-
-      /* Log exit reason */
-      if (WIFEXITED(status)) {
-        logger(LOG_WARN, "Worker %d (pid %d) exited with status %d", worker_idx, (int)pid, WEXITSTATUS(status));
-      } else if (WIFSIGNALED(status)) {
-        logger(LOG_WARN, "Worker %d (pid %d) killed by signal %d", worker_idx, (int)pid, WTERMSIG(status));
-      }
-
-      /* Restart only worker indexes still desired by the current config. */
-      if (!supervisor_stop_flag && worker_idx < desired_workers && !workers[worker_idx].retiring) {
-        if (restart_allowed(&workers[worker_idx])) {
-          record_restart(&workers[worker_idx]);
-          workers[worker_idx].rate_limited = 0;
-          logger(LOG_INFO, "Restarting worker %d", worker_idx);
-          if (spawn_worker(worker_idx) < 0) {
-            logger(LOG_ERROR, "Failed to restart worker %d", worker_idx);
-          }
-        } else {
-          workers[worker_idx].rate_limited = 1;
-          logger(LOG_ERROR, "Worker %d restart rate limited (%d restarts in %d seconds)", worker_idx,
-                 MAX_RESTARTS_IN_WINDOW, RESTART_WINDOW_SEC);
-        }
-      }
-    }
-
-    /* Check for rate-limited workers that can now be restarted */
-    for (i = 0; i < desired_workers; i++) {
-      if (workers[i].rate_limited && workers[i].pid == 0 && !workers[i].retiring && !supervisor_stop_flag) {
-        if (restart_allowed(&workers[i])) {
-          record_restart(&workers[i]);
-          workers[i].rate_limited = 0;
-          logger(LOG_INFO, "Rate limit expired, restarting worker %d", i);
-          if (spawn_worker(i) < 0) {
-            logger(LOG_ERROR, "Failed to restart worker %d", i);
-          }
-        }
-      }
-    }
-
-    /* Handle SIGHUP reload request */
     if (supervisor_reload_flag) {
       supervisor_reload_flag = 0;
       logger(LOG_INFO, "Received SIGHUP, reloading configuration");
-
-      int bind_changed = 0;
-      config_t old_config;
-      m3u_cache_t old_m3u_cache;
-      epg_cache_t old_epg_cache;
-      service_t *old_services;
-      bindaddr_t *old_bind_addresses = bindaddr_copy(bind_addresses);
-      if (config_snapshot(&old_config) < 0) {
-        logger(LOG_ERROR, "Failed to snapshot configuration, not reloading");
-        if (old_bind_addresses)
-          free_bindaddr(old_bind_addresses);
-        continue;
-      }
-      if (m3u_cache_snapshot(&old_m3u_cache) < 0) {
-        logger(LOG_ERROR, "Failed to snapshot M3U cache, not reloading");
-        free_reload_snapshot(&old_config, NULL, old_bind_addresses, &old_m3u_cache, NULL);
-        continue;
-      }
-      if (epg_cache_snapshot(&old_epg_cache) < 0) {
-        logger(LOG_ERROR, "Failed to snapshot EPG cache, not reloading");
-        free_reload_snapshot(&old_config, NULL, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-        continue;
-      }
-      old_services = service_clone_all();
-      if (services && !old_services) {
-        logger(LOG_ERROR, "Failed to snapshot services, not reloading");
-        free_reload_snapshot(&old_config, old_services, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-        continue;
-      }
-      if (bind_addresses && !old_bind_addresses) {
-        logger(LOG_ERROR, "Failed to snapshot bind addresses, not reloading");
-        free_reload_snapshot(&old_config, old_services, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-        continue;
-      }
-
-      if (config_reload(&bind_changed) == 0) {
-        int reload_failed = 0;
-        if (pid_file_prepare(config.pid_file) < 0) {
-          logger(LOG_ERROR, "Failed to prepare PID file after configuration reload");
-          restore_reload_snapshot(&old_config, &old_services, &old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-          free_reload_snapshot(&old_config, old_services, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-          continue;
-        }
-
-        if (bind_changed) {
-          if (unix_socket_listeners_replace(bind_addresses) < 0) {
-            logger(LOG_ERROR, "Failed to set up Unix socket listeners after configuration reload");
-            pid_file_rollback();
-            restore_reload_snapshot(&old_config, &old_services, &old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-            reload_failed = 1;
-          }
-        }
-
-        if (!reload_failed)
-          pid_file_commit();
-
-        free_reload_snapshot(&old_config, old_services, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-
-        if (reload_failed) {
-          logger(LOG_ERROR, "Configuration reload failed, keeping existing workers and listeners");
-          continue;
-        }
-
-        /* Handle worker count changes without dropping tracking records for
-         * workers that have not reached waitpid() yet. */
-        int previous_desired = desired_workers;
-        desired_workers = config.workers;
-        if (desired_workers > previous_desired) {
-          for (i = previous_desired; i < desired_workers; i++)
-            workers[i].retiring = 0;
-
-          if (bind_changed) {
-            broadcast_signal_to_workers(SIGTERM, "Bind addresses changed");
-          } else {
-            broadcast_signal_to_workers(SIGHUP, "Forwarding config reload");
-          }
-
-          for (i = previous_desired; i < desired_workers; i++) {
-            if (workers[i].pid == 0) {
-              logger(LOG_INFO, "Spawning new worker %d", i);
-              if (spawn_worker(i) < 0)
-                logger(LOG_ERROR, "Failed to spawn new worker %d", i);
-            }
-          }
-        } else if (desired_workers < previous_desired) {
-          /* Need to terminate excess workers */
-          logger(LOG_INFO, "Reducing worker count from %d to %d", previous_desired, desired_workers);
-          for (i = desired_workers; i < previous_desired; i++) {
-            workers[i].retiring = 1;
-            workers[i].rate_limited = 0;
-            if (workers[i].pid > 0) {
-              logger(LOG_INFO, "Sending SIGTERM to excess worker %d (pid %d)", i, (int)workers[i].pid);
-              kill(workers[i].pid, SIGTERM);
-            }
-          }
-
-          if (bind_changed) {
-            broadcast_signal_to_workers(SIGTERM, "Bind addresses changed");
-          } else {
-            broadcast_signal_to_workers(SIGHUP, "Forwarding config reload");
-          }
-        } else {
-          if (bind_changed) {
-            broadcast_signal_to_workers(SIGTERM, "Bind addresses changed");
-          } else {
-            broadcast_signal_to_workers(SIGHUP, "Forwarding config reload");
-          }
-        }
-      } else {
-        restore_reload_snapshot(&old_config, &old_services, &old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-        free_reload_snapshot(&old_config, old_services, old_bind_addresses, &old_m3u_cache, &old_epg_cache);
-        logger(LOG_ERROR, "Configuration reload failed, not forwarding SIGHUP to workers");
-      }
+      reload_config();
     }
 
-    /* Handle SIGUSR1 restart workers request */
     if (supervisor_restart_workers_flag) {
       supervisor_restart_workers_flag = 0;
       broadcast_signal_to_workers(SIGTERM, "Received SIGUSR1, restarting workers");
     }
 
     status_supervisor_drain_logs();
-
-    /* Sleep before next check */
-    usleep(100000); /* 100ms */
+    usleep(POLL_INTERVAL_MS * 1000);
   }
 
-  broadcast_signal_to_workers(SIGTERM, "Received stop signal, shutting down");
-
-  /* Wait for all workers to exit with timeout */
-  int remaining = count_running_workers();
-  int timeout_count = 0;
-  const int max_timeout = 50; /* 5 seconds (50 * 100ms) */
-
-  while (remaining > 0 && timeout_count < max_timeout) {
-    int status;
-    pid_t pid = waitpid(-1, &status, WNOHANG);
-
-    if (pid > 0) {
-      int worker_idx = find_worker_by_pid(pid);
-      if (worker_idx >= 0) {
-        status_reap_worker(pid, worker_idx);
-        workers[worker_idx].pid = 0;
-        remaining--;
-        logger(LOG_INFO, "Worker %d exited", worker_idx);
-      }
-    } else if (pid == 0) {
-      /* No child exited yet, wait a bit */
-      usleep(100000); /* 100ms */
-      timeout_count++;
-    } else {
-      /* No more children or error */
-      break;
-    }
-    status_supervisor_drain_logs();
-  }
-
-  /* Force kill any remaining workers */
-  if (remaining > 0) {
-    logger(LOG_WARN, "%d workers didn't exit gracefully, sending SIGKILL", remaining);
-    for (i = 0; i < STATUS_MAX_WORKERS; i++) {
-      if (workers[i].pid > 0) {
-        pid_t pid = workers[i].pid;
-        kill(pid, SIGKILL);
-        waitpid(pid, NULL, 0);
-        status_reap_worker(pid, i);
-        workers[i].pid = 0;
-      }
-    }
-  }
-
-  logger(LOG_INFO, "All workers stopped, cleaning up");
+  shutdown_workers();
 
   /* Close supervisor-owned Unix listeners and remove socket paths */
   unix_socket_listeners_cleanup();
-
-  /* Clean up shared memory and other resources
-   * Supervisor is now the last process, so it does final cleanup */
   status_cleanup();
-
   pid_file_cleanup();
 
   return 0;
 }
 
-int run_worker(void) {
-  struct addrinfo hints, *res, *ai;
-  bindaddr_t *bind_addr;
-  int r;
-  int s[MAX_S];
-  int maxs, nfds;
-  int max_tcp_sockets;
+/* Create a listening TCP socket. SO_REUSEPORT lets every worker bind its own.
+ * @return Socket, or -1 on error */
+static int open_tcp_listener(const struct addrinfo *ai) {
   char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
   const int on = 1;
-  int notif_fd = -1;
+  int r;
+  int sock = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
 
-  /* Get notification pipe read fd for this worker (after fork)
-   * This also closes read fds for other workers to avoid fd leaks */
-  if (status_shared) {
-    notif_fd = status_worker_get_notif_fd();
-    if (notif_fd < 0) {
-      logger(LOG_ERROR, "Failed to get worker notification pipe");
-    }
-    if (worker_id >= 0 && worker_id < STATUS_MAX_WORKERS)
-      status_shared->worker_stats[worker_id].worker_pid = getpid();
+  if (sock < 0)
+    return -1;
+
+  if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on)) < 0)
+    logger(LOG_ERROR, "SO_REUSEADDR failed: %s", strerror(errno));
+#ifdef SO_REUSEPORT
+  if (setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on)) < 0)
+    logger(LOG_ERROR, "SO_REUSEPORT failed: %s", strerror(errno));
+#endif
+#ifdef IPV6_V6ONLY
+  if (ai->ai_family == AF_INET6 && setsockopt(sock, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on)) < 0)
+    logger(LOG_ERROR, "IPV6_V6ONLY failed: %s", strerror(errno));
+#endif
+
+  if (bind(sock, ai->ai_addr, ai->ai_addrlen) < 0) {
+    logger(LOG_ERROR, "Cannot bind: %s", strerror(errno));
+    close(sock);
+    return -1;
   }
+  if (listen(sock, 128) < 0) {
+    logger(LOG_ERROR, "Cannot listen: %s", strerror(errno));
+    close(sock);
+    return -1;
+  }
+
+  r = getnameinfo(ai->ai_addr, ai->ai_addrlen, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf), NI_NUMERICHOST | NI_NUMERICSERV);
+  if (r)
+    logger(LOG_ERROR, "getnameinfo failed: %s", gai_strerror(r));
+  else
+    logger(LOG_INFO, "Listening on %s port %s", hbuf, sbuf);
+  return sock;
+}
+
+/* Worker process main function, called after fork()
+ * @return Process exit status */
+static int run_worker(void) {
+  struct addrinfo hints, *res;
+  int s[MAX_S];
+  int maxs = 0;
+  int nfds = -1;
+  int max_tcp_sockets = MAX_S - unix_socket_listeners_count();
+  int notif_fd = status_worker_take_notif_fd();
+
+  if (notif_fd < 0)
+    logger(LOG_ERROR, "Failed to get worker notification pipe");
+  status_shared->worker_stats[worker_id].worker_pid = getpid();
 
   logger(LOG_INFO, "Worker %d started (pid=%d)", worker_id, (int)getpid());
 
-  /* Per-worker listener setup (SO_REUSEPORT allows multiple binds) */
   memset(&hints, 0, sizeof(hints));
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_flags = AI_PASSIVE;
-  maxs = 0;
-  nfds = -1;
-  max_tcp_sockets = MAX_S - unix_socket_listeners_count();
-  if (max_tcp_sockets < 0)
-    max_tcp_sockets = 0;
 
-  if (bind_addresses == NULL) {
-    bind_addresses = new_empty_bindaddr();
-  }
-
-  for (bind_addr = bind_addresses; bind_addr; bind_addr = bind_addr->next) {
+  for (bindaddr_t *bind_addr = bind_addresses; bind_addr; bind_addr = bind_addr->next) {
     if (bind_addr->type == BIND_ADDR_UNIX)
       continue;
 
-    r = getaddrinfo(bind_addr->node, bind_addr->service, &hints, &res);
+    int r = getaddrinfo(bind_addr->node, bind_addr->service, &hints, &res);
     if (r) {
       logger(LOG_FATAL, "GAI: %s", gai_strerror(r));
       return EXIT_FAILURE;
     }
 
-    for (ai = res; ai && maxs < max_tcp_sockets; ai = ai->ai_next) {
-      s[maxs] = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-      if (s[maxs] < 0)
+    for (const struct addrinfo *ai = res; ai && maxs < max_tcp_sockets; ai = ai->ai_next) {
+      int sock = open_tcp_listener(ai);
+      if (sock < 0)
         continue;
-      r = setsockopt(s[maxs], SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-      if (r) {
-        logger(LOG_ERROR, "SO_REUSEADDR failed: %s", strerror(errno));
-      }
-#ifdef SO_REUSEPORT
-      r = setsockopt(s[maxs], SOL_SOCKET, SO_REUSEPORT, &on, sizeof(on));
-      if (r) {
-        logger(LOG_ERROR, "SO_REUSEPORT failed: %s", strerror(errno));
-      }
-#endif
-
-#ifdef IPV6_V6ONLY
-      if (ai->ai_family == AF_INET6) {
-        r = setsockopt(s[maxs], IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof(on));
-        if (r) {
-          logger(LOG_ERROR,
-                 "IPV6_V6ONLY "
-                 "failed: %s",
-                 strerror(errno));
-        }
-      }
-#endif /* IPV6_V6ONLY */
-
-      r = bind(s[maxs], ai->ai_addr, ai->ai_addrlen);
-      if (r) {
-        logger(LOG_ERROR, "Cannot bind: %s", strerror(errno));
-        close(s[maxs]);
-        continue;
-      }
-      r = listen(s[maxs], 128);
-      if (r) {
-        logger(LOG_ERROR, "Cannot listen: %s", strerror(errno));
-        close(s[maxs]);
-        continue;
-      }
-      r = getnameinfo(ai->ai_addr, ai->ai_addrlen, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
-                      NI_NUMERICHOST | NI_NUMERICSERV);
-      if (r) {
-        logger(LOG_ERROR, "getnameinfo failed: %s", gai_strerror(r));
-      } else {
-        logger(LOG_INFO, "Listening on %s port %s", hbuf, sbuf);
-      }
-
-      if (s[maxs] > nfds)
-        nfds = s[maxs];
-      maxs++;
+      if (sock > nfds)
+        nfds = sock;
+      s[maxs++] = sock;
     }
     freeaddrinfo(res);
   }
@@ -698,7 +604,6 @@ int run_worker(void) {
 
   logger(LOG_INFO, "Server initialization complete, ready to accept connections");
 
-  /* Run worker event loop */
   int result = worker_run_event_loop(s, maxs, notif_fd);
 
   access_log_cleanup();

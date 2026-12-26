@@ -27,6 +27,7 @@ from helpers import (
     MockHTTPUpstream,
     R2HProcess,
     assert_etag_cache_behavior,
+    assert_head_matches_get,
     find_free_port,
     http_get,
     write_temp_file,
@@ -299,6 +300,17 @@ class TestGzippedEPG:
 # ---------------------------------------------------------------------------
 # ETag caching (shares plain_epg_r2h)
 # ---------------------------------------------------------------------------
+
+
+class TestEPGHead:
+    """HEAD carries the headers of GET without the EPG data."""
+
+    def test_uncompressed(self, plain_epg_r2h):
+        assert_head_matches_get("127.0.0.1", plain_epg_r2h.port, "/epg.xml")
+
+    @pytest.mark.parametrize("path", ["/epg.xml", "/epg.xml.gz"])
+    def test_gzipped(self, gz_epg_r2h, path):
+        assert_head_matches_get("127.0.0.1", gz_epg_r2h.port, path)
 
 
 class TestEPGETag:

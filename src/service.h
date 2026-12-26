@@ -17,19 +17,6 @@
 #define HTTP_PORT_COMPONENT_SIZE 16
 #endif
 
-/* HTTP URL parsing buffers - for complex URL operations */
-#ifndef HTTP_URL_MAIN_PART_SIZE
-#define HTTP_URL_MAIN_PART_SIZE 512
-#endif
-
-#ifndef HTTP_URL_FCC_VALUE_SIZE
-#define HTTP_URL_FCC_VALUE_SIZE 512
-#endif
-
-#ifndef HTTP_SOURCE_STRING_SIZE
-#define HTTP_SOURCE_STRING_SIZE 300
-#endif
-
 /* Service type enumeration */
 typedef enum { SERVICE_MRTP = 0, SERVICE_RTSP, SERVICE_HTTP } service_type_t;
 
@@ -50,36 +37,41 @@ typedef enum {
 /* Upper bound on a configurable window — 24 hours */
 #define SEEK_MODE_MAX_WINDOW_SECONDS 86400
 
+/* Seek parameters, taken from the URL of a service or request */
+typedef struct seek_config_s {
+  char *param_name;           /* Name of the seek parameter (e.g., "playseek", "tvdr") */
+  char *param_value;          /* Its value: a time or time range */
+  int begin_offset_seconds;   /* Shift of the begin time from r2h-seek-offset */
+  int end_offset_seconds;     /* Shift of the end time from r2h-seek-offset */
+  seek_mode_t mode;           /* From r2h-seek-mode */
+  int mode_tz_explicit;       /* 1 if range(...) explicitly specified a TZ */
+  int mode_tz_offset_seconds; /* TZ offset from range(TZ/...) when explicit */
+  int mode_window_seconds;    /* Recency window from range(.../seconds) */
+  int tz_explicit;            /* 1 if r2h-seek-tz specified the seek time zone */
+  int tz_offset_seconds;      /* TZ offset from r2h-seek-tz (overrides User-Agent TZ/) */
+} seek_config_t;
+
 /**
  * Service configuration structure
  * Represents a single media service (multicast RTP/UDP or RTSP stream)
  */
 typedef struct service_s {
   char *url;
-  char *msrc;
+  char *msrc; /* Multicast source address (NULL if not source-specific) */
   service_type_t service_type;
   service_source_t source; /* Source of this service (inline or external) */
   struct addrinfo *addr;
   struct addrinfo *msrc_addr;
   struct addrinfo *fcc_addr;
-  int fcc_type;                    /* FCC protocol type */
-  uint16_t fec_port;               /* FEC multicast port (0 if not configured) */
-  char *rtp_url;                   /* Full RTP URL for SERVICE_MRTP */
-  char *rtsp_url;                  /* Full RTSP URL for SERVICE_RTSP */
-  char *http_url;                  /* Full HTTP URL for SERVICE_HTTP */
-  char *seek_param_name;           /* Name of seek parameter (e.g., "playseek", "tvdr") */
-  char *seek_param_value;          /* Value of seek parameter for time range */
-  int seek_begin_offset_seconds;   /* Begin offset in seconds from r2h-seek-offset parameter */
-  int seek_end_offset_seconds;     /* End offset in seconds from r2h-seek-offset parameter */
-  seek_mode_t seek_mode;           /* Seek mode from r2h-seek-mode parameter */
-  int seek_mode_tz_explicit;       /* 1 if range(...) explicitly specified a TZ */
-  int seek_mode_tz_offset_seconds; /* TZ offset from range(TZ/...) when explicit */
-  int seek_mode_window_seconds;    /* Recency window from range(.../seconds) */
-  int seek_tz_explicit;            /* 1 if r2h-seek-tz specified the seek time zone */
-  int seek_tz_offset_seconds;      /* TZ offset from r2h-seek-tz (overrides User-Agent TZ/) */
-  char *user_agent;                /* User-Agent header for timezone detection */
-  char *ifname;                    /* Per-service upstream interface override (from r2h-ifname) */
-  char *ifname_fcc;                /* Per-service FCC interface override (from r2h-ifname-fcc) */
+  int fcc_type;       /* FCC protocol type */
+  uint16_t fec_port;  /* FEC multicast port (0 if not configured) */
+  char *rtp_url;      /* Full RTP URL for SERVICE_MRTP */
+  char *rtsp_url;     /* Full RTSP URL for SERVICE_RTSP */
+  char *http_url;     /* Full HTTP URL for SERVICE_HTTP */
+  seek_config_t seek; /* Seek parameters (RTSP and HTTP) */
+  char *user_agent;   /* User-Agent header for timezone detection */
+  char *ifname;       /* Per-service upstream interface override (from r2h-ifname) */
+  char *ifname_fcc;   /* Per-service FCC interface override (from r2h-ifname-fcc) */
   struct service_s *next;
 } service_t;
 
@@ -137,46 +129,14 @@ service_t *service_create_from_rtp_url(const char *http_url);
 service_t *service_create_from_http_url(const char *http_url);
 
 /**
- * Extract seek parameters (r2h-seek-name, r2h-seek-offset, r2h-seek-mode, and
- * the seek parameter itself) from a URL query string, removing them in-place.
- *
- * @param query_start Pointer to the '?' in the URL (modified in-place)
- * @param out_seek_param_name Output: malloc'd seek parameter name (caller frees)
- * @param out_seek_param_value Output: malloc'd seek parameter value (caller
- * frees)
- * @param out_seek_begin_offset_seconds Output: begin seek offset in seconds
- * @param out_seek_end_offset_seconds Output: end seek offset in seconds
- * @param out_seek_mode Output: parsed seek mode (default SEEK_MODE_PASSTHROUGH)
- * @param out_seek_mode_tz_explicit Output: 1 if range(...) explicitly gave a TZ
- * @param out_seek_mode_tz_offset_seconds Output: TZ offset when explicit
- * @param out_seek_mode_window_seconds Output: recency window in seconds
- * @return 0 on success, -1 on failure
- */
-int service_extract_seek_params(char *query_start, char **out_seek_param_name, char **out_seek_param_value,
-                                int *out_seek_begin_offset_seconds, int *out_seek_end_offset_seconds,
-                                seek_mode_t *out_seek_mode, int *out_seek_mode_tz_explicit,
-                                int *out_seek_mode_tz_offset_seconds, int *out_seek_mode_window_seconds);
-
-/**
  * Analyze a seek parameter once and reuse the result across RTSP/HTTP flows.
+ * Times that cannot be parsed are reported through begin_parsed/end_parsed.
  *
- * @param seek_param_value Extracted seek parameter value
- * @param seek_begin_offset_seconds Additional begin seek offset in seconds
- * @param seek_end_offset_seconds Additional end seek offset in seconds
- * @param user_agent User-Agent header for timezone detection
- * @param seek_tz_explicit 1 if r2h-seek-tz specified the seek time zone
- * @param seek_tz_offset_seconds TZ offset from r2h-seek-tz (overrides User-Agent TZ/)
- * @param seek_mode Seek mode from r2h-seek-mode parameter
- * @param seek_mode_tz_explicit 1 if range(...) explicitly specified a TZ
- * @param seek_mode_tz_offset_seconds TZ offset when explicit
- * @param seek_mode_window_seconds Recency window in seconds (only meaningful for RANGE)
- * @param parse_result Output parse result structure
- * @return 0 on success, -1 on invalid parameters
+ * @param seek Seek parameters of the service
+ * @param user_agent User-Agent header for timezone detection (may be NULL)
+ * @param result Output parse result structure
  */
-int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset_seconds, int seek_end_offset_seconds,
-                             const char *user_agent, int seek_tz_explicit, int seek_tz_offset_seconds,
-                             seek_mode_t seek_mode, int seek_mode_tz_explicit, int seek_mode_tz_offset_seconds,
-                             int seek_mode_window_seconds, seek_parse_result_t *parse_result);
+void service_parse_seek_value(const seek_config_t *seek, const char *user_agent, seek_parse_result_t *result);
 
 /**
  * Append r2h-seek-tz=UTC to a proxy URL unless it already carries r2h-seek-tz.
@@ -189,16 +149,6 @@ int service_parse_seek_value(const char *seek_param_value, int seek_begin_offset
  * @return 1 if appended, 0 if already present, -1 if the buffer is too small
  */
 int service_append_seek_tz_utc(char *url, size_t url_size);
-
-/**
- * Convert a parsed seek value to upstream UTC query form.
- *
- * @param parse_result Parsed seek value
- * @param output Output buffer for converted value
- * @param output_size Size of output buffer
- * @return 0 on success, -1 on failure
- */
-int service_convert_seek_value(const seek_parse_result_t *parse_result, char *output, size_t output_size);
 
 /**
  * Format a recent seek begin time for RTSP PLAY Range clock headers.
@@ -244,15 +194,6 @@ service_t *service_create_with_query_merge(service_t *configured_service, const 
  * failure
  */
 service_t *service_clone(service_t *service);
-
-/**
- * Clone a linked list of services.
- * The cloned services are not added to the global services list.
- *
- * @param head First service in the list
- * @return Pointer to cloned list or NULL if the input is NULL or cloning fails
- */
-service_t *service_clone_list(service_t *head);
 
 /**
  * Free service structure allocated by service creation functions
@@ -304,26 +245,12 @@ void service_free_all(void);
 void service_hashmap_init(void);
 
 /**
- * Free the service lookup hashmap
- * Should be called during shutdown
- */
-void service_hashmap_free(void);
-
-/**
  * Add a service to the lookup hashmap
  * Should be called whenever a service is added to the global services list
  *
  * @param service Service to add to the hashmap
  */
 void service_hashmap_add(service_t *service);
-
-/**
- * Remove a service from the lookup hashmap
- * Should be called whenever a service is removed from the global services list
- *
- * @param service Service to remove from the hashmap
- */
-void service_hashmap_remove(service_t *service);
 
 /**
  * Lookup a service by URL in O(1) time using the hashmap
@@ -350,5 +277,20 @@ service_t *service_hashmap_get(const char *url);
  */
 int service_resolve_upstream_url(const char *url, const char *seek_param_name, const seek_parse_result_t *parse_result,
                                  char *output, size_t output_size);
+
+/**
+ * Find a query parameter, copy its URL-decoded value into the caller's buffer,
+ * and remove the parameter from the query string in place. If the parameter is
+ * present multiple times, only the first occurrence's value is returned and
+ * every subsequent duplicate is also stripped to prevent the leftover copies
+ * from leaking into the upstream URI (where they could even override the value
+ * we just extracted).
+ *
+ * @return  1 if the param was present and decoded successfully,
+ *          0 if the param was absent,
+ *         -1 on decode failure or value too long for the buffer (param is
+ *            still removed from the query in those cases).
+ */
+int service_extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size);
 
 #endif /* SERVICE_H */

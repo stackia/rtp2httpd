@@ -9,6 +9,7 @@ Sub-modules:
     ports       - per-worker listen-port allocation and wait_for_port
     http        - HTTP client helpers (http_get, http_request, stream_get)
     rtp         - RTP packet crafting and MulticastSender
+    rtp_fec     - Reed-Solomon FEC packets for groups of RTP packets
     r2h_process - R2HProcess server wrapper
     mock_rtsp   - MockRTSPServer / MockRTSPServerUDP
     mock_http   - MockHTTPUpstream
@@ -26,6 +27,7 @@ from .constants import (
 )
 from .http import (
     assert_etag_cache_behavior,
+    assert_head_matches_get,
     extract_catchup_source,
     get_header,
     get_status_payload,
@@ -49,7 +51,7 @@ from .mock_rtsp import (
     MockRTSPServerZTE,
 )
 from .mock_stun import MockSTUNServer
-from .native import run_native_test
+from .native import build_preload_env, run_native_test
 from .ports import (
     find_free_port,
     find_free_udp_port,
@@ -61,6 +63,7 @@ from .ports import (
 )
 from .r2h_process import R2HProcess, make_m3u_rtsp_config
 from .rtp import MulticastSender, make_rtp_packet
+from .rtp_fec import make_fec_packets
 
 __all__ = [
     "BINARY_PATH",
@@ -81,7 +84,9 @@ __all__ = [
     "MulticastSender",
     "R2HProcess",
     "assert_etag_cache_behavior",
+    "assert_head_matches_get",
     "build_config",
+    "build_preload_env",
     "build_single_service_config",
     "extract_catchup_source",
     "find_free_port",
@@ -93,6 +98,7 @@ __all__ = [
     "http_get",
     "http_request",
     "ipv6_loopback_available",
+    "make_fec_packets",
     "make_m3u_rtsp_config",
     "make_rtp_packet",
     "raw_http_request",

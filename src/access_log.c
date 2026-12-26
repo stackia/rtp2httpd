@@ -125,48 +125,29 @@ static void access_log_buffer_free(access_log_buffer_t *buf) {
   buf->cap = 0;
 }
 
-static int access_log_buffer_reserve(access_log_buffer_t *buf, size_t extra) {
-  if (buf->truncated)
-    return 0;
-
-  if (extra > ACCESS_LOG_MAX_LINE - buf->len - 1) {
-    extra = ACCESS_LOG_MAX_LINE - buf->len - 1;
-    buf->truncated = 1;
-  }
-
-  size_t need = buf->len + extra + 1;
-  if (need <= buf->cap)
-    return 0;
-
-  size_t next_cap = buf->cap;
-  while (next_cap < need && next_cap < ACCESS_LOG_MAX_LINE)
-    next_cap *= 2;
-  if (next_cap > ACCESS_LOG_MAX_LINE)
-    next_cap = ACCESS_LOG_MAX_LINE;
-
-  char *next = realloc(buf->data, next_cap);
-  if (!next)
-    return -1;
-  buf->data = next;
-  buf->cap = next_cap;
-  return 0;
-}
-
+/* Append text, truncating the line at ACCESS_LOG_MAX_LINE */
 static int access_log_append_mem(access_log_buffer_t *buf, const char *value, size_t len) {
   if (!value || len == 0 || buf->truncated)
     return 0;
 
-  size_t writable = len;
-  if (writable > ACCESS_LOG_MAX_LINE - buf->len - 1) {
-    writable = ACCESS_LOG_MAX_LINE - buf->len - 1;
+  if (len > ACCESS_LOG_MAX_LINE - buf->len - 1) {
+    len = ACCESS_LOG_MAX_LINE - buf->len - 1;
     buf->truncated = 1;
   }
 
-  if (access_log_buffer_reserve(buf, writable) < 0)
-    return -1;
+  size_t cap = buf->cap;
+  while (cap < buf->len + len + 1)
+    cap *= 2;
+  if (cap != buf->cap) {
+    char *data = realloc(buf->data, cap);
+    if (!data)
+      return -1;
+    buf->data = data;
+    buf->cap = cap;
+  }
 
-  memcpy(buf->data + buf->len, value, writable);
-  buf->len += writable;
+  memcpy(buf->data + buf->len, value, len);
+  buf->len += len;
   buf->data[buf->len] = '\0';
   return 0;
 }

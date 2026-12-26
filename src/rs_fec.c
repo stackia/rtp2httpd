@@ -25,6 +25,13 @@
 #define RS_BOUND 0x100
 #define RS_SIZE 0xFF
 
+#define SWAP(a, b)                                                                                                     \
+  {                                                                                                                    \
+    int temp = (a);                                                                                                    \
+    (a) = (b);                                                                                                         \
+    (b) = temp;                                                                                                        \
+  }
+
 /*
  * Hardcoded G matrix for k=100, m=5
  * Rows 0-3 follow XOR pattern: G[i][j] = G[0][(j/4)*4 + ((j%4) XOR i)]
@@ -86,13 +93,6 @@ static void generate_gf_tables(void) {
 
   for (i = 0; i <= RS_SIZE; ++i) {
     rs_log[rs_exp[i]] = i;
-  }
-}
-
-void rs_fec_init(void) {
-  if (!rs_fec_initialized) {
-    generate_gf_tables();
-    rs_fec_initialized = 1;
   }
 }
 
@@ -180,7 +180,8 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
   rs_fec_t *rs = NULL;
 
   if (!rs_fec_initialized) {
-    rs_fec_init();
+    generate_gf_tables();
+    rs_fec_initialized = 1;
   }
 
   int i, j;
@@ -193,7 +194,7 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
   rs->k = data_pkt_num;
 
   rs->en_GM = (uint8_t **)calloc(rs->m, sizeof(uint8_t *));
-  rs->en_GM_buf = (uint8_t *)calloc(rs->m * rs->k, sizeof(uint8_t));
+  rs->en_GM_buf = (uint8_t *)calloc((size_t)rs->m * rs->k, sizeof(uint8_t));
 
   if (rs->en_GM == NULL || rs->en_GM_buf == NULL) {
     goto bailout;
@@ -220,26 +221,21 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
     uint8_t **en_right = NULL;
     uint8_t *en_left_buf = NULL;
     uint8_t *en_right_buf = NULL;
-    int _i, ret;
+    int _i;
+    int ret = -1;
 
     en_left = (uint8_t **)calloc(rs->m, sizeof(uint8_t *));
     en_right = (uint8_t **)calloc(rs->k, sizeof(uint8_t *));
-    en_left_buf = (uint8_t *)calloc(rs->m * rs->k, sizeof(uint8_t));
-    en_right_buf = (uint8_t *)calloc(rs->k * rs->k, sizeof(uint8_t));
+    en_left_buf = (uint8_t *)calloc((size_t)rs->m * rs->k, sizeof(uint8_t));
+    en_right_buf = (uint8_t *)calloc((size_t)rs->k * rs->k, sizeof(uint8_t));
 
-    if (en_left == NULL || en_right == NULL || en_left_buf == NULL || en_right_buf == NULL) {
-      free(en_left_buf);
-      free(en_right_buf);
-      free(en_left);
-      free(en_right);
-      goto bailout;
-    }
+    if (en_left == NULL || en_right == NULL || en_left_buf == NULL || en_right_buf == NULL)
+      goto release;
 
     for (i = 0, _i = rs->k; i < rs->m; ++i, ++_i) {
       en_left[i] = en_left_buf + i * rs->k;
       for (j = 0; j < rs->k; ++j) {
         en_left[i][j] = rs_exp[(_i * j) % RS_SIZE];
-        rs->en_GM[i][j] = 0;
       }
     }
 
@@ -250,20 +246,16 @@ rs_fec_t *rs_fec_new(int data_pkt_num, int fec_pkt_num) {
     }
 
     ret = matrix_inv_gf256(en_right, rs->k);
-    if (ret != 0) {
-      free(en_left_buf);
-      free(en_right_buf);
-      free(en_left);
-      free(en_right);
-      goto bailout;
-    }
+    if (ret == 0)
+      matrix_mul_gf256(en_left, en_right, rs->en_GM, rs->m, rs->k, rs->k);
 
-    matrix_mul_gf256(en_left, en_right, rs->en_GM, rs->m, rs->k, rs->k);
-
+  release:
     free(en_left_buf);
     free(en_right_buf);
     free(en_left);
     free(en_right);
+    if (ret != 0)
+      goto bailout;
   }
 
   return rs;
@@ -292,34 +284,18 @@ int rs_fec_decode(rs_fec_t *code, uint8_t **data, uint8_t **fec_data, int lost_m
   int tmp_count = 0;
   int i, j, r, l;
   int lost_pkt_cnt = 0;
+  int result = -1;
 
   int lost_pkt_id[RS_SIZE + 1];
-  uint8_t *de_subGM_buf = NULL;
-  uint8_t **de_subGM = NULL;
-  uint8_t **recv_data = NULL;
+  uint8_t *de_subGM_buf = calloc((size_t)code->k * code->k, sizeof(uint8_t));
+  uint8_t **de_subGM = calloc(code->k, sizeof(uint8_t *));
+  uint8_t **recv_data = calloc(code->k, sizeof(uint8_t *));
 
-  for (i = 0; i < (int)(RS_SIZE + 1); i++) {
-    lost_pkt_id[i] = 0;
-  }
+  if (de_subGM_buf == NULL || de_subGM == NULL || recv_data == NULL)
+    goto done;
 
-  de_subGM = (uint8_t **)calloc(code->k, sizeof(uint8_t *));
-  if (de_subGM == NULL) {
-    return -1;
-  }
   for (i = 0; i < code->k; ++i)
-    de_subGM[i] = NULL;
-
-  de_subGM_buf = (uint8_t *)calloc(code->k * code->k, sizeof(uint8_t));
-  if (de_subGM_buf == NULL) {
-    free(de_subGM);
-    return -1;
-  }
-
-  for (i = 0; i < code->k; ++i) {
     de_subGM[i] = de_subGM_buf + code->k * i;
-    for (j = 0; j < code->k; ++j)
-      de_subGM[i][j] = 0;
-  }
 
   for (i = 0; i < code->k; ++i) {
     if (lost_map[i] == 1) {
@@ -328,9 +304,7 @@ int rs_fec_decode(rs_fec_t *code, uint8_t **data, uint8_t **fec_data, int lost_m
     } else if (lost_pkt_cnt < code->m) {
       lost_pkt_id[lost_pkt_cnt++] = i;
     } else {
-      free(de_subGM_buf);
-      free(de_subGM);
-      return -1;
+      goto done;
     }
   }
 
@@ -345,18 +319,8 @@ int rs_fec_decode(rs_fec_t *code, uint8_t **data, uint8_t **fec_data, int lost_m
     }
   }
 
-  if (matrix_inv_gf256(de_subGM, code->k) == -1) {
-    free(de_subGM);
-    free(de_subGM_buf);
-    return -1;
-  }
-
-  recv_data = (uint8_t **)calloc(code->k, sizeof(uint8_t *));
-  if (recv_data == NULL) {
-    free(de_subGM);
-    free(de_subGM_buf);
-    return -1;
-  }
+  if (matrix_inv_gf256(de_subGM, code->k) == -1)
+    goto done;
 
   for (i = 0; i < N; ++i) {
     if (lost_map[i]) {
@@ -382,9 +346,12 @@ int rs_fec_decode(rs_fec_t *code, uint8_t **data, uint8_t **fec_data, int lost_m
     }
   }
 
+  result = 0;
+
+done:
   free(recv_data);
   free(de_subGM);
   free(de_subGM_buf);
 
-  return 0;
+  return result;
 }

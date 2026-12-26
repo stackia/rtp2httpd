@@ -11,17 +11,13 @@
 #include "status.h"
 #include "utils.h"
 #include "worker.h"
-#include <arpa/inet.h>
 #include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
-#include <unistd.h>
 
 /*
  * HTTP Proxy Client Implementation
@@ -30,14 +26,8 @@
  * to upstream HTTP servers and streams the response back to clients.
  */
 
-/* Helper function prototypes */
-static int http_proxy_build_request(http_proxy_session_t *session);
-static int http_proxy_try_send_pending(http_proxy_session_t *session);
 static int http_proxy_try_receive_response(http_proxy_session_t *session);
 static int http_proxy_parse_response_headers(http_proxy_session_t *session);
-static int http_proxy_append_raw_headers(http_proxy_session_t *session, char **dest, size_t *remaining, int *total_len,
-                                         int filter_user_agent);
-static void http_proxy_pause_upstream(http_proxy_session_t *session);
 
 static void http_proxy_parse_transfer_encoding(http_proxy_session_t *session, const char *value) {
   const char *cursor = value;
@@ -140,11 +130,15 @@ void http_proxy_session_init(http_proxy_session_t *session) {
   session->status_index = -1;
   session->target_port = 80; /* Default HTTP port */
   session->content_length = -1;
-  session->bytes_received = 0;
-  session->headers_received = 0;
-  session->headers_forwarded = 0;
-  session->upstream_paused = 0;
-  session->cleanup_done = 0;
+}
+
+/* Transfer finished: close the upstream socket and let the client drain */
+static void http_proxy_finish(http_proxy_session_t *session) {
+  if (session->socket >= 0) {
+    worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
+    session->socket = -1;
+  }
+  connection_begin_drain_close(session->conn);
 }
 
 /* Pause/resume are flag-only.  We deliberately avoid `poller_mod` because on
@@ -159,7 +153,6 @@ static void http_proxy_pause_upstream(http_proxy_session_t *session) {
   if (!session || session->upstream_paused)
     return;
   session->upstream_paused = 1;
-  connection_record_pause(session->conn);
   connection_recompute_any_upstream_paused(session->conn);
   logger(LOG_DEBUG, "HTTP Proxy: Paused upstream reads (queued=%zu limit=%zu)",
          session->conn ? connection_queue_bytes(session->conn) : 0,
@@ -181,15 +174,9 @@ void http_proxy_resume_upstream(http_proxy_session_t *session) {
     if (ret <= 0)
       break;
   }
-  /* EOF discovered mid-drain: no further upstream events will arrive, so
-   * close the upstream socket here and start the client drain. */
-  if (session->state == HTTP_PROXY_STATE_COMPLETE) {
-    if (session->socket >= 0) {
-      worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
-      session->socket = -1;
-    }
-    connection_begin_drain_close(session->conn);
-  }
+  /* EOF discovered mid-drain: no further upstream events will arrive */
+  if (session->state == HTTP_PROXY_STATE_COMPLETE)
+    http_proxy_finish(session);
 }
 
 int http_proxy_parse_url(http_proxy_session_t *session, const char *url) {
@@ -239,11 +226,6 @@ int http_proxy_parse_url(http_proxy_session_t *session, const char *url) {
     }
   }
 
-  /* Validate port */
-  if (session->target_port <= 0 || session->target_port > 65535) {
-    session->target_port = 80;
-  }
-
   /* Extract path (including query string), but strip r2h-token to avoid
    * leaking credentials to upstream server */
   if (slash) {
@@ -275,12 +257,11 @@ int http_proxy_parse_url(http_proxy_session_t *session, const char *url) {
       }
     } else {
       /* No query string or no r2h-token configured, copy as-is */
-      strncpy(session->target_path, slash, HTTP_PROXY_PATH_SIZE - 1);
-      session->target_path[HTTP_PROXY_PATH_SIZE - 1] = '\0';
+      snprintf(session->target_path, sizeof(session->target_path), "%s", slash);
     }
   } else {
     /* No path, default to / */
-    strcpy(session->target_path, "/");
+    snprintf(session->target_path, sizeof(session->target_path), "/");
   }
 
   logger(LOG_DEBUG, "HTTP Proxy: Parsed URL - host=%s, port=%d, path=%s", session->target_host, session->target_port,
@@ -293,8 +274,7 @@ void http_proxy_set_method(http_proxy_session_t *session, const char *method) {
   if (!session || !method)
     return;
 
-  strncpy(session->method, method, sizeof(session->method) - 1);
-  session->method[sizeof(session->method) - 1] = '\0';
+  snprintf(session->method, sizeof(session->method), "%s", method);
 }
 
 void http_proxy_set_raw_headers(http_proxy_session_t *session, const char *raw_headers, size_t raw_headers_len) {
@@ -320,195 +300,94 @@ void http_proxy_set_request_headers(http_proxy_session_t *session, const char *h
   if (!session)
     return;
 
-  if (host_header) {
-    strncpy(session->host_header, host_header, sizeof(session->host_header) - 1);
-    session->host_header[sizeof(session->host_header) - 1] = '\0';
-  } else {
-    session->host_header[0] = '\0';
-  }
-
-  if (x_forwarded_host) {
-    strncpy(session->x_forwarded_host, x_forwarded_host, sizeof(session->x_forwarded_host) - 1);
-    session->x_forwarded_host[sizeof(session->x_forwarded_host) - 1] = '\0';
-  } else {
-    session->x_forwarded_host[0] = '\0';
-  }
-
-  if (x_forwarded_proto) {
-    strncpy(session->x_forwarded_proto, x_forwarded_proto, sizeof(session->x_forwarded_proto) - 1);
-    session->x_forwarded_proto[sizeof(session->x_forwarded_proto) - 1] = '\0';
-  } else {
-    session->x_forwarded_proto[0] = '\0';
-  }
+  snprintf(session->host_header, sizeof(session->host_header), "%s", host_header ? host_header : "");
+  snprintf(session->x_forwarded_host, sizeof(session->x_forwarded_host), "%s",
+           x_forwarded_host ? x_forwarded_host : "");
+  snprintf(session->x_forwarded_proto, sizeof(session->x_forwarded_proto), "%s",
+           x_forwarded_proto ? x_forwarded_proto : "");
 }
 
-/* Free the getaddrinfo candidate list (after success or final failure) */
-static void http_proxy_free_connect_results(http_proxy_session_t *session) {
-  if (session->connect_results) {
-    freeaddrinfo(session->connect_results);
-    session->connect_results = NULL;
-    session->connect_next = NULL;
-  }
-}
-
-/* Called when the current socket connected successfully: keep it, drop the
- * remaining candidates, and queue the HTTP request. */
-static int http_proxy_on_connected(http_proxy_session_t *session) {
-  http_proxy_free_connect_results(session);
-
-  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTED);
-
-  /* Build and queue HTTP request */
-  if (http_proxy_build_request(session) < 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Failed to build request");
-    http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
+/**
+ * Connect to the next resolved address.
+ * @return 0 if a connection is in progress, -1 when all addresses failed
+ */
+static int http_proxy_try_next_address(http_proxy_session_t *session) {
+  int sock = upstream_connect_next(&session->connect, session->upstream_ifname, session->epoll_fd, session->conn, NULL);
+  if (sock < 0)
     return -1;
-  }
 
-  http_proxy_set_state(session, HTTP_PROXY_STATE_SENDING_REQUEST);
+  session->socket = sock;
+  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
+  /* Restart the per-address timeout even if we were already in CONNECTING
+   * (set_state is a no-op for same-state transitions) */
+  session->last_state_change_ms = get_time_ms();
   return 0;
 }
 
 /**
- * Try connecting to the next candidate from the getaddrinfo result list
- * (sequential dual-stack fallback, IPv6/IPv4 in resolver order).
- * On EINPROGRESS the session enters CONNECTING and the poller drives
- * completion; on hard failure the next candidate is tried immediately.
- * @return 0 if a connection succeeded or is in progress, -1 when all
- * candidates are exhausted
- */
-static int http_proxy_try_next_candidate(http_proxy_session_t *session) {
-  while (session->connect_next) {
-    struct addrinfo *rp = session->connect_next;
-    session->connect_next = rp->ai_next;
-
-    int sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (sock < 0) {
-      session->connect_last_errno = errno;
-      continue;
-    }
-    platform_set_nosigpipe(sock);
-
-    if (connection_set_nonblocking(sock) < 0) {
-      session->connect_last_errno = errno;
-      close(sock);
-      continue;
-    }
-
-    /* Bind to upstream interface if configured */
-    bind_to_upstream_interface(sock, session->upstream_ifname);
-
-    int connect_result = connect(sock, rp->ai_addr, rp->ai_addrlen);
-
-    if (connect_result == 0) {
-      /* Immediate connection success (rare, but possible for localhost) */
-      logger(LOG_DEBUG, "HTTP Proxy: Connected immediately to %s:%d (%s)", session->target_host, session->target_port,
-             rp->ai_family == AF_INET6 ? "IPv6" : "IPv4");
-
-      session->socket = sock;
-      if (session->epoll_fd >= 0) {
-        if (poller_add(session->epoll_fd, session->socket,
-                       POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "HTTP Proxy: Failed to add socket to poller: %s", strerror(errno));
-          close(session->socket);
-          session->socket = -1;
-          return -1;
-        }
-        fdmap_set(session->socket, session->conn);
-      }
-
-      return http_proxy_on_connected(session);
-    }
-
-    if (errno == EINPROGRESS || errno == EWOULDBLOCK) {
-      /* Connection in progress - normal for non-blocking sockets */
-      logger(LOG_DEBUG, "HTTP Proxy: Connection to %s:%d in progress (async, %s)", session->target_host,
-             session->target_port, rp->ai_family == AF_INET6 ? "IPv6" : "IPv4");
-
-      session->socket = sock;
-      if (session->epoll_fd >= 0) {
-        if (poller_add(session->epoll_fd, session->socket,
-                       POLLER_OUT | POLLER_IN | POLLER_ERR | POLLER_HUP | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "HTTP Proxy: Failed to add socket to poller: %s", strerror(errno));
-          close(session->socket);
-          session->socket = -1;
-          return -1;
-        }
-        fdmap_set(session->socket, session->conn);
-      }
-
-      http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
-      /* Restart the per-candidate timeout even if we were already in
-       * CONNECTING (set_state is a no-op for same-state transitions) */
-      session->last_state_change_ms = get_time_ms();
-      return 0;
-    }
-
-    /* Hard failure - try next candidate */
-    session->connect_last_errno = errno;
-    logger(LOG_DEBUG, "HTTP Proxy: connect() to %s:%d failed (%s): %s", session->target_host, session->target_port,
-           rp->ai_family == AF_INET6 ? "IPv6" : "IPv4", strerror(errno));
-    close(sock);
-  }
-
-  logger(LOG_ERROR, "HTTP Proxy: Failed to connect to %s:%d: %s", session->target_host, session->target_port,
-         session->connect_last_errno ? strerror(session->connect_last_errno) : "no usable address");
-  http_proxy_free_connect_results(session);
-  return -1;
-}
-
-/**
- * Handle failure of the in-progress connect attempt: close the current
- * socket and fall back to the next address candidate if one remains.
- * @return 0 if another attempt was started, -1 if all candidates failed
+ * Handle failure of the in-progress connect attempt by moving on to the next
+ * address.
+ * @return 0 if another attempt was started, -1 if all addresses failed
  */
 static int http_proxy_handle_connect_failure(http_proxy_session_t *session, int error) {
-  session->connect_last_errno = error;
-  logger(LOG_DEBUG, "HTTP Proxy: Async connect to %s:%d failed: %s", session->target_host, session->target_port,
-         strerror(error));
-
-  if (session->socket >= 0) {
-    worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
-    session->socket = -1;
-  }
-
-  return http_proxy_try_next_candidate(session);
+  upstream_connect_fail(&session->connect, session->epoll_fd, session->socket, error);
+  session->socket = -1;
+  return http_proxy_try_next_address(session);
 }
 
 int http_proxy_connect(http_proxy_session_t *session) {
-  struct addrinfo hints;
-  char port_str[16];
-  int gai_result;
-
-  if (!session || session->socket >= 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Invalid session or already connected");
+  int result = upstream_connect_start(&session->connect, "HTTP Proxy", session->target_host, session->target_port,
+                                      session->epoll_fd, session->conn);
+  if (result < 0)
     return -1;
-  }
-
-  /* Resolve hostname (dual-stack: IPv6 and IPv4 candidates) */
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  snprintf(port_str, sizeof(port_str), "%d", session->target_port);
-
-  gai_result = getaddrinfo(session->target_host, port_str, &hints, &session->connect_results);
-  if (gai_result != 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Cannot resolve hostname %s: %s", session->target_host, gai_strerror(gai_result));
-    session->connect_results = NULL;
-    return -1;
-  }
-
-  session->connect_next = session->connect_results;
-  session->connect_last_errno = 0;
-
-  return http_proxy_try_next_candidate(session);
+  /* The connect timeout covers the lookup as well */
+  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
+  return result > 0 ? http_proxy_try_next_address(session) : 0;
 }
 
+int http_proxy_handle_resolver_event(http_proxy_session_t *session) {
+  int result = upstream_connect_resolved(&session->connect);
+
+  if (result == 0)
+    return 0;
+  if (result < 0 || http_proxy_try_next_address(session) < 0) {
+    http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
+    return -1;
+  }
+  return 0;
+}
+
+/* Copy the client's header lines, minus those the proxy sets itself */
+static int http_proxy_append_raw_headers(const http_proxy_session_t *session, char *buf, size_t size, size_t *len,
+                                         int filter_user_agent) {
+  const char *line = session->raw_headers;
+  const char *end = line + session->raw_headers_len;
+
+  while (line < end) {
+    const char *eol = line;
+
+    while (eol + 1 < end && !(eol[0] == '\r' && eol[1] == '\n'))
+      eol++;
+    if (eol + 1 >= end) {
+      logger(LOG_ERROR, "HTTP Proxy: Malformed raw headers");
+      return -1;
+    }
+
+    if (!(filter_user_agent && eol - line >= 11 && strncasecmp(line, "User-Agent:", 11) == 0) &&
+        str_appendf(buf, size, len, "%.*s\r\n", (int)(eol - line), line) < 0)
+      return -1;
+    line = eol + 2;
+  }
+  return 0;
+}
+
+/* Build the request head. The body is sent straight from request_body. */
 static int http_proxy_build_request(http_proxy_session_t *session) {
-  int len;
   char host_header[HTTP_PROXY_HOST_SIZE + 16];
-  char *p;
-  size_t remaining;
+  char *buf = session->pending_request;
+  const size_t size = sizeof(session->pending_request);
+  size_t len = 0;
+  int failed = 0;
   const char *override_user_agent = http_proxy_get_override_user_agent();
 
   /* Build Host header with port if non-standard (IPv6 hosts bracketed) */
@@ -517,169 +396,63 @@ static int http_proxy_build_request(http_proxy_session_t *session) {
     return -1;
   }
 
-  /* Use stored method or default to GET */
-  const char *method = session->method[0] ? session->method : "GET";
-
-  /* Build HTTP request - request line and mandatory headers */
-  len = snprintf(session->pending_request, sizeof(session->pending_request),
-                 "%s %s HTTP/1.1\r\n"
-                 "Host: %s\r\n"
-                 "Connection: close\r\n",
-                 method, session->target_path, host_header);
-
-  if (len < 0 || len >= (int)sizeof(session->pending_request)) {
-    logger(LOG_ERROR, "HTTP Proxy: Request too large");
+  failed |= str_appendf(buf, size, &len,
+                        "%s %s HTTP/1.1\r\n"
+                        "Host: %s\r\n"
+                        "Connection: close\r\n",
+                        session->method[0] ? session->method : "GET", session->target_path, host_header);
+  if (session->request_body_len > 0)
+    failed |= str_appendf(buf, size, &len, "Content-Length: %zu\r\n", session->request_body_len);
+  if (session->raw_headers_len > 0)
+    failed |= http_proxy_append_raw_headers(session, buf, size, &len, override_user_agent != NULL);
+  if (override_user_agent)
+    failed |= str_appendf(buf, size, &len, "User-Agent: %s\r\n", override_user_agent);
+  failed |= str_appendf(buf, size, &len, "\r\n");
+  if (failed) {
+    logger(LOG_ERROR, "HTTP Proxy: Invalid or too large request headers");
     return -1;
   }
 
-  p = session->pending_request + len;
-  remaining = sizeof(session->pending_request) - len;
-
-  /* Add Content-Length header if there's a request body */
-  if (session->request_body_len > 0) {
-    int cl_len = snprintf(p, remaining, "Content-Length: %zu\r\n", session->request_body_len);
-    if (cl_len < 0 || (size_t)cl_len >= remaining) {
-      logger(LOG_ERROR, "HTTP Proxy: Request too large (Content-Length)");
-      return -1;
-    }
-    len += cl_len;
-    p += cl_len;
-    remaining -= cl_len;
-  }
-
-  /* Add raw headers from client for full passthrough, filtering User-Agent
-   * when a configured override should take precedence. */
-  if (session->raw_headers_len > 0) {
-    if (http_proxy_append_raw_headers(session, &p, &remaining, &len, override_user_agent != NULL) < 0) {
-      return -1;
-    }
-  }
-
-  if (override_user_agent) {
-    int ua_len = snprintf(p, remaining, "User-Agent: %s\r\n", override_user_agent);
-    if (ua_len < 0 || (size_t)ua_len >= remaining) {
-      logger(LOG_ERROR, "HTTP Proxy: Request too large (User-Agent)");
-      return -1;
-    }
-    len += ua_len;
-    p += ua_len;
-    remaining -= ua_len;
-  }
-
-  /* Add final CRLF to end headers */
-  if (remaining < 3) {
-    logger(LOG_ERROR, "HTTP Proxy: Request too large (final CRLF)");
-    return -1;
-  }
-  strcpy(p, "\r\n");
-  len += 2;
-
-  /* Headers only in pending_request - body will be sent separately */
   session->pending_request_len = len;
   session->pending_request_sent = 0;
   session->request_body_sent = 0;
 
-  logger(LOG_DEBUG, "HTTP Proxy: Built request headers (%d bytes, body %zu bytes) for %s%s", len,
+  logger(LOG_DEBUG, "HTTP Proxy: Built request headers (%zu bytes, body %zu bytes) for %s%s", len,
          session->request_body_len, host_header, session->target_path);
 
   return 0;
 }
 
-static int http_proxy_append_raw_headers(http_proxy_session_t *session, char **dest, size_t *remaining, int *total_len,
-                                         int filter_user_agent) {
-  size_t offset = 0;
+/**
+ * Send what is left of a buffer until done or the socket would block, as
+ * edge-triggered pollers require.
+ * @return 0 on success (check *sent for completion), -1 on error
+ */
+static int http_proxy_send_buffer(http_proxy_session_t *session, const char *data, size_t len, size_t *sent) {
+  while (*sent < len) {
+    ssize_t result = send(session->socket, data + *sent, len - *sent, MSG_NOSIGNAL | MSG_DONTWAIT);
 
-  while (offset < session->raw_headers_len) {
-    size_t line_len = 0;
-    const char *line = session->raw_headers + offset;
-
-    while (offset + line_len + 1 < session->raw_headers_len &&
-           !(line[line_len] == '\r' && line[line_len + 1] == '\n')) {
-      line_len++;
-    }
-
-    if (offset + line_len + 1 >= session->raw_headers_len) {
-      logger(LOG_ERROR, "HTTP Proxy: Malformed raw headers");
+    if (result < 0) {
+      if (errno == EAGAIN)
+        return 0;
+      logger(LOG_ERROR, "HTTP Proxy: Send failed: %s", strerror(errno));
       return -1;
     }
-
-    if (!(filter_user_agent && line_len >= 11 && strncasecmp(line, "User-Agent:", 11) == 0)) {
-      if (line_len + 2 >= *remaining) {
-        logger(LOG_ERROR, "HTTP Proxy: Request too large (raw headers)");
-        return -1;
-      }
-
-      memcpy(*dest, line, line_len + 2);
-      *dest += line_len + 2;
-      *remaining -= line_len + 2;
-      *total_len += (int)(line_len + 2);
-    }
-
-    offset += line_len + 2;
+    if (result == 0)
+      return 0;
+    *sent += (size_t)result;
   }
-
   return 0;
 }
 
+/* Send the request headers, then the body */
 static int http_proxy_try_send_pending(http_proxy_session_t *session) {
-  ssize_t sent;
-  size_t remaining;
-  int total_sent = 0;
-
-  /* Phase 1: Send request headers from pending_request buffer.
-   * Loop to drain all writable data for edge-triggered pollers. */
-  while (session->pending_request_sent < session->pending_request_len) {
-    remaining = session->pending_request_len - session->pending_request_sent;
-    sent = send(session->socket, session->pending_request + session->pending_request_sent, remaining,
-                MSG_NOSIGNAL | MSG_DONTWAIT);
-
-    if (sent <= 0) {
-      if (sent < 0 && errno == EAGAIN) {
-        return total_sent > 0 ? total_sent : 0;
-      }
-      if (sent < 0) {
-        logger(LOG_ERROR, "HTTP Proxy: Send headers failed: %s", strerror(errno));
-        return -1;
-      }
-      break; /* sent == 0: no progress */
-    }
-
-    session->pending_request_sent += sent;
-    total_sent += (int)sent;
-    logger(LOG_DEBUG, "HTTP Proxy: Sent headers %zd bytes (%zu/%zu)", sent, session->pending_request_sent,
-           session->pending_request_len);
-  }
-
-  /* If headers not fully sent, wait for next writable event */
-  if (session->pending_request_sent < session->pending_request_len) {
-    return total_sent;
-  }
-
-  /* Phase 2: Send request body directly from request_body pointer.
-   * Loop to drain all writable data for edge-triggered pollers. */
-  while (session->request_body_len > 0 && session->request_body_sent < session->request_body_len) {
-    remaining = session->request_body_len - session->request_body_sent;
-    sent = send(session->socket, session->request_body + session->request_body_sent, remaining,
-                MSG_NOSIGNAL | MSG_DONTWAIT);
-
-    if (sent <= 0) {
-      if (sent < 0 && errno == EAGAIN) {
-        return total_sent > 0 ? total_sent : 0;
-      }
-      if (sent < 0) {
-        logger(LOG_ERROR, "HTTP Proxy: Send body failed: %s", strerror(errno));
-        return -1;
-      }
-      break; /* sent == 0: no progress */
-    }
-
-    session->request_body_sent += sent;
-    total_sent += (int)sent;
-    logger(LOG_DEBUG, "HTTP Proxy: Sent body %zd bytes (%zu/%zu)", sent, session->request_body_sent,
-           session->request_body_len);
-  }
-
-  return total_sent;
+  if (http_proxy_send_buffer(session, session->pending_request, session->pending_request_len,
+                             &session->pending_request_sent) < 0)
+    return -1;
+  if (session->pending_request_sent < session->pending_request_len)
+    return 0;
+  return http_proxy_send_buffer(session, session->request_body, session->request_body_len, &session->request_body_sent);
 }
 
 static int http_proxy_append_rewrite_body(http_proxy_session_t *session, const uint8_t *data, size_t len) {
@@ -716,6 +489,31 @@ static int http_proxy_append_rewrite_body(http_proxy_session_t *session, const u
 
 static int http_proxy_emit_decoded_body(void *opaque, const uint8_t *data, size_t len) {
   return http_proxy_append_rewrite_body((http_proxy_session_t *)opaque, data, len);
+}
+
+/* Queue optional r2h-token Set-Cookie, then the header-block terminator. */
+static int http_proxy_queue_cookie_and_end_headers(http_proxy_session_t *session) {
+  if (session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
+    char set_cookie_header[HTTP_COOKIE_BUFFER_SIZE];
+    int cookie_len =
+        http_build_r2h_token_cookie_header(set_cookie_header, sizeof(set_cookie_header), http_proxy_get_cookie_path());
+    if (cookie_len > 0 && cookie_len < (int)sizeof(set_cookie_header)) {
+      if (connection_queue_output(session->conn, (const uint8_t *)set_cookie_header, cookie_len) < 0) {
+        logger(LOG_ERROR, "HTTP Proxy: Failed to send Set-Cookie header");
+        return -1;
+      }
+      logger(LOG_DEBUG, "HTTP Proxy: Injected Set-Cookie header for r2h-token");
+    } else if (cookie_len < 0) {
+      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
+    }
+    session->conn->should_set_r2h_cookie = 0;
+  }
+
+  if (connection_queue_output(session->conn, (const uint8_t *)"\r\n", 2) < 0) {
+    logger(LOG_ERROR, "HTTP Proxy: Failed to send header terminator");
+    return -1;
+  }
+  return 0;
 }
 
 /**
@@ -765,70 +563,23 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
 
   /* Build and send response headers with new Content-Length
    * Passthrough original headers except Content-Length, Transfer-Encoding, and Trailer */
-  char headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE];
-  char *hdr_ptr = headers;
-  size_t hdr_remaining = sizeof(headers);
-  int headers_len = 0;
+  /* Room for a response that filled the receive buffer, plus the new
+   * Content-Length line */
+  char headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE + 64];
+  size_t headers_len = 0;
+  int failed = 0;
 
-  if (session->saved_response_headers) {
-    /* Rebuild headers in place; the saved copy is not needed after finalization. */
-    char *line = strtok(session->saved_response_headers, "\r\n");
-    while (line != NULL) {
-      /* Skip headers that need to be modified */
-      if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
-          strncasecmp(line, "Trailer:", 8) == 0) {
-        /* Skip - will add correct Content-Length later */
-      } else {
-        /* Pass through this header */
-        int written = snprintf(hdr_ptr, hdr_remaining, "%s\r\n", line);
-        if (written > 0 && (size_t)written < hdr_remaining) {
-          hdr_ptr += written;
-          hdr_remaining -= written;
-          headers_len += written;
-        }
-      }
-      line = strtok(NULL, "\r\n");
-    }
-
-    /* Add correct Content-Length */
-    int cl_written = snprintf(hdr_ptr, hdr_remaining, "Content-Length: %zu\r\n", rewritten_size);
-    if (cl_written > 0 && (size_t)cl_written < hdr_remaining) {
-      hdr_ptr += cl_written;
-      hdr_remaining -= cl_written;
-      headers_len += cl_written;
-    }
-  } else {
-    /* Fallback: build minimal headers */
-    headers_len = snprintf(headers, sizeof(headers),
-                           "HTTP/1.1 %d OK\r\n"
-                           "Content-Type: %s\r\n"
-                           "Content-Length: %zu\r\n"
-                           "Connection: close\r\n",
-                           session->response_status_code, session->response_content_type, rewritten_size);
-    hdr_ptr = headers + headers_len;
-    hdr_remaining = sizeof(headers) - headers_len;
+  /* Rebuild headers in place; the saved copy is not needed after finalization. */
+  for (char *line = strtok(session->saved_response_headers, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+    if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
+        strncasecmp(line, "Trailer:", 8) == 0)
+      continue;
+    failed |= str_appendf(headers, sizeof(headers), &headers_len, "%s\r\n", line);
   }
+  failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Length: %zu\r\n", rewritten_size);
 
-  /* Inject Set-Cookie header if needed */
-  if (session->conn && session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
-    int cookie_written = http_build_r2h_token_cookie_header(hdr_ptr, hdr_remaining, http_proxy_get_cookie_path());
-    if (cookie_written > 0 && (size_t)cookie_written < hdr_remaining) {
-      hdr_ptr += cookie_written;
-      hdr_remaining -= cookie_written;
-      headers_len += cookie_written;
-    } else if (cookie_written < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
-    }
-    session->conn->should_set_r2h_cookie = 0;
-  }
-
-  /* Add final CRLF to end headers */
-  int final_written = snprintf(hdr_ptr, hdr_remaining, "\r\n");
-  if (final_written > 0) {
-    headers_len += final_written;
-  }
-
-  if (connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0) {
+  if (failed || connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0 ||
+      http_proxy_queue_cookie_and_end_headers(session) < 0) {
     free(rewritten);
     logger(LOG_ERROR, "HTTP Proxy: Failed to send rewritten headers");
     return -1;
@@ -841,10 +592,7 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     return -1;
   }
 
-  session->headers_forwarded = 1;
-  if (session->conn) {
-    session->conn->headers_sent = 1;
-  }
+  session->conn->headers_sent = 1;
 
   bytes_forwarded = (int)(headers_len + rewritten_size);
   free(rewritten);
@@ -878,9 +626,13 @@ static int http_proxy_consume_rewrite_body(http_proxy_session_t *session, const 
 
 static int http_proxy_handle_upstream_end(http_proxy_session_t *session) {
   if (session->needs_body_rewrite) {
-    if (session->response_is_chunked &&
-        http_chunked_decoder_finish(&session->chunked_decoder) != HTTP_CHUNKED_DECODE_DONE) {
-      logger(LOG_ERROR, "HTTP Proxy: Truncated chunked M3U response body");
+    /* A shortened playlist would get a matching Content-Length and look
+     * complete to the player, so refuse it instead. */
+    int truncated = session->response_is_chunked
+                        ? http_chunked_decoder_finish(&session->chunked_decoder) != HTTP_CHUNKED_DECODE_DONE
+                        : session->bytes_received < session->content_length;
+    if (truncated) {
+      logger(LOG_ERROR, "HTTP Proxy: Truncated M3U response body");
       return -1;
     }
     return http_proxy_finalize_rewrite(session);
@@ -1007,20 +759,14 @@ static int http_proxy_try_receive_response(http_proxy_session_t *session) {
   session->response_buffer_pos += received;
   int socket_progress = (int)received;
 
-  /* Try to parse headers */
-  if (!session->headers_received) {
-    int result = http_proxy_parse_response_headers(session);
-    if (result < 0) {
-      return -1;
-    }
-    if (result == 0) {
-      return socket_progress; /* Progress: keep draining edge-triggered sockets */
-    }
-    /* result > 0 means headers complete, state is now STREAMING */
-  }
+  int result = http_proxy_parse_response_headers(session);
+  if (result < 0)
+    return -1;
+  if (result == 0)
+    return socket_progress; /* Progress: keep draining edge-triggered sockets */
 
   /* Forward any body data that came with headers (in response_buffer) */
-  if (session->headers_received && session->response_buffer_pos > 0) {
+  if (session->response_buffer_pos > 0) {
     if (session->needs_body_rewrite) {
       /* Buffer or decode initial body data for rewriting */
       size_t initial_size = session->response_buffer_pos;
@@ -1070,31 +816,6 @@ static void http_proxy_mark_redirect_seek_tz(const http_proxy_session_t *session
     return;
   if (service_append_seek_tz_utc(rewritten, rewritten_size) == 1)
     logger(LOG_DEBUG, "HTTP Proxy: Marked redirect seek times as UTC");
-}
-
-/* Queue optional r2h-token Set-Cookie, then the header-block terminator. */
-static int http_proxy_queue_cookie_and_end_headers(http_proxy_session_t *session) {
-  if (session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
-    char set_cookie_header[HTTP_COOKIE_BUFFER_SIZE];
-    int cookie_len =
-        http_build_r2h_token_cookie_header(set_cookie_header, sizeof(set_cookie_header), http_proxy_get_cookie_path());
-    if (cookie_len > 0 && cookie_len < (int)sizeof(set_cookie_header)) {
-      if (connection_queue_output(session->conn, (const uint8_t *)set_cookie_header, cookie_len) < 0) {
-        logger(LOG_ERROR, "HTTP Proxy: Failed to send Set-Cookie header");
-        return -1;
-      }
-      logger(LOG_DEBUG, "HTTP Proxy: Injected Set-Cookie header for r2h-token");
-    } else if (cookie_len < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
-    }
-    session->conn->should_set_r2h_cookie = 0;
-  }
-
-  if (connection_queue_output(session->conn, (const uint8_t *)"\r\n", 2) < 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Failed to send header terminator");
-    return -1;
-  }
-  return 0;
 }
 
 static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
@@ -1153,8 +874,6 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
     }
   }
 
-  session->headers_received = 1;
-
   /* Check if a successful response body needs rewriting (M3U content). URL
    * extension takes precedence; fall back to Content-Type only when the URL
    * is not M3U-like. Non-2xx responses must retain normal HTTP semantics,
@@ -1180,27 +899,27 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
       session->needs_body_rewrite = 1;
       logger(LOG_DEBUG, "HTTP Proxy: M3U content detected, will rewrite body");
     } else if (session->content_length == -1) {
-      /* Chunked or unknown length - try to buffer if reasonable */
       session->needs_body_rewrite = 1;
       logger(LOG_DEBUG, "HTTP Proxy: M3U content with unknown length, will buffer");
-    } else {
+    } else if (session->content_length != 0) {
       logger(LOG_WARN, "HTTP Proxy: M3U content too large for rewriting (%zd bytes)", session->content_length);
     }
 
     /* Save original response headers for passthrough during rewrite */
     if (session->needs_body_rewrite) {
       session->saved_response_headers = malloc(header_len + 1);
-      if (session->saved_response_headers) {
-        memcpy(session->saved_response_headers, session->response_buffer, header_len);
-        session->saved_response_headers[header_len] = '\0';
-        logger(LOG_DEBUG, "HTTP Proxy: Saved %zu bytes of response headers for rewrite", header_len);
+      if (!session->saved_response_headers) {
+        logger(LOG_ERROR, "HTTP Proxy: Failed to save response headers for rewrite");
+        return -1;
       }
+      memcpy(session->saved_response_headers, session->response_buffer, header_len);
+      session->saved_response_headers[header_len] = '\0';
     }
   }
 
   /* Forward response headers to client - flush immediately */
   /* Skip header forwarding if body needs rewriting (Content-Length may change) */
-  if (!session->headers_forwarded && session->conn && !session->needs_body_rewrite) {
+  if (!session->needs_body_rewrite) {
     /*
      * For redirect responses (30x), we need to rewrite the Location header
      * to point back through the proxy. We rebuild headers line by line.
@@ -1238,41 +957,27 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
        * Rebuild headers with modified Location from the structured parse.
        */
       char rebuilt_headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE];
-      char *rebuild_ptr = rebuilt_headers;
-      size_t rebuild_remaining = sizeof(rebuilt_headers);
-      int written;
+      size_t rebuilt_len = 0;
+      int failed;
 
-      if (msg_len > 0)
-        written =
-            snprintf(rebuild_ptr, rebuild_remaining, "HTTP/1.%d %d %.*s\r\n", minor_version, status, (int)msg_len, msg);
-      else
-        written = snprintf(rebuild_ptr, rebuild_remaining, "HTTP/1.%d %d\r\n", minor_version, status);
-      if (written < 0 || (size_t)written >= rebuild_remaining) {
-        logger(LOG_ERROR, "HTTP Proxy: Rebuilt headers too large");
-        return -1;
-      }
-      rebuild_ptr += written;
-      rebuild_remaining -= (size_t)written;
-
+      failed = str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "HTTP/1.%d %d%s%.*s\r\n",
+                           minor_version, status, msg_len > 0 ? " " : "", (int)msg_len, msg);
       for (size_t i = 0; i < num_headers; i++) {
         const struct phr_header *header = &headers[i];
         if (!header->name)
           continue;
         if (http_header_name_is(header, "Location"))
-          written = snprintf(rebuild_ptr, rebuild_remaining, "Location: %s\r\n", rewritten_location);
+          failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "Location: %s\r\n",
+                                rewritten_location);
         else
-          written = snprintf(rebuild_ptr, rebuild_remaining, "%.*s: %.*s\r\n", (int)header->name_len, header->name,
-                             (int)header->value_len, header->value);
-        if (written < 0 || (size_t)written >= rebuild_remaining) {
-          logger(LOG_ERROR, "HTTP Proxy: Rebuilt headers too large");
-          return -1;
-        }
-        rebuild_ptr += written;
-        rebuild_remaining -= (size_t)written;
+          failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "%.*s: %.*s\r\n",
+                                (int)header->name_len, header->name, (int)header->value_len, header->value);
+      }
+      if (failed) {
+        logger(LOG_ERROR, "HTTP Proxy: Rebuilt headers too large");
+        return -1;
       }
 
-      /* Send rebuilt headers */
-      size_t rebuilt_len = rebuild_ptr - rebuilt_headers;
       if (connection_queue_output(session->conn, (const uint8_t *)rebuilt_headers, rebuilt_len) < 0) {
         logger(LOG_ERROR, "HTTP Proxy: Failed to forward rebuilt headers");
         return -1;
@@ -1295,8 +1000,7 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
         return -1;
     }
 
-    session->headers_forwarded = 1;
-    session->conn->headers_sent = 1; /* Mark headers as sent */
+    session->conn->headers_sent = 1;
     logger(LOG_DEBUG, "HTTP Proxy: Forwarded %zu bytes of headers to client", header_len);
 
     /* Flush headers immediately - don't use queue_output_and_flush which sets
@@ -1330,37 +1034,26 @@ int http_proxy_handle_socket_event(http_proxy_session_t *session, uint32_t event
   }
 
   /* Handle in-progress connect FIRST - before generic error/HUP handling.
-   * A failed candidate (POLLER_ERR/HUP or SO_ERROR) falls back to the next
-   * address from the getaddrinfo list instead of erroring out. */
+   * A failed address falls back to the next one instead of erroring out. */
   if (session->state == HTTP_PROXY_STATE_CONNECTING) {
-    int sock_error = 0;
-    socklen_t error_len = sizeof(sock_error);
-
-    if (getsockopt(session->socket, SOL_SOCKET, SO_ERROR, &sock_error, &error_len) < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: getsockopt(SO_ERROR) failed: %s", strerror(errno));
+    int connect_error = upstream_connect_check(session->socket, events);
+    if (connect_error != 0) {
+      if (http_proxy_handle_connect_failure(session, connect_error) == 0)
+        return 0; /* Next attempt in progress */
       http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
       return -1;
     }
 
-    if (sock_error == 0 && (events & (POLLER_ERR | POLLER_HUP)) && !(events & POLLER_OUT)) {
-      /* Error/hangup event without a definite SO_ERROR - treat as failure */
-      sock_error = ECONNREFUSED;
-    }
-
-    if (sock_error != 0) {
-      if (http_proxy_handle_connect_failure(session, sock_error) < 0) {
-        http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
-        return -1;
-      }
-      return 0; /* Next candidate attempt in progress */
-    }
-
-    /* Connection succeeded */
+    upstream_connect_free(&session->connect);
     logger(LOG_INFO, "HTTP Proxy: Connected to %s:%d", session->target_host, session->target_port);
 
-    if (http_proxy_on_connected(session) < 0) {
+    http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTED);
+    if (http_proxy_build_request(session) < 0) {
+      logger(LOG_ERROR, "HTTP Proxy: Failed to build request");
+      http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
       return -1;
     }
+    http_proxy_set_state(session, HTTP_PROXY_STATE_SENDING_REQUEST);
   }
 
   /* Handle writable socket - send pending request */
@@ -1471,18 +1164,9 @@ int http_proxy_handle_socket_event(http_proxy_session_t *session, uint32_t event
     }
   }
 
-  /* When transfer is complete, clean up proxy socket and begin draining
-   * the client connection's output queue. */
   if (session->state == HTTP_PROXY_STATE_COMPLETE) {
-    if (session->socket >= 0) {
-      worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
-      session->socket = -1;
-    }
-    if (session->conn && session->conn->state != CONN_CLOSING) {
-      logger(LOG_DEBUG, "HTTP Proxy: Transfer complete");
-      session->conn->state = CONN_CLOSING;
-      connection_schedule_write(session->conn);
-    }
+    logger(LOG_DEBUG, "HTTP Proxy: Transfer complete");
+    http_proxy_finish(session);
   }
 
   return progress;
@@ -1490,10 +1174,6 @@ int http_proxy_handle_socket_event(http_proxy_session_t *session, uint32_t event
 
 int http_proxy_session_cleanup(http_proxy_session_t *session) {
   if (!session || !session->initialized) {
-    return 0;
-  }
-
-  if (session->cleanup_done) {
     return 0;
   }
 
@@ -1505,24 +1185,13 @@ int http_proxy_session_cleanup(http_proxy_session_t *session) {
     session->socket = -1;
   }
 
-  /* Free pending connect candidates if any */
-  http_proxy_free_connect_results(session);
+  upstream_connect_free(&session->connect);
 
-  /* Free rewrite body buffer if allocated */
-  if (session->rewrite_body_buffer) {
-    free(session->rewrite_body_buffer);
-    session->rewrite_body_buffer = NULL;
-    session->rewrite_body_buffer_size = 0;
-    session->rewrite_body_buffer_used = 0;
-  }
+  free(session->rewrite_body_buffer);
+  session->rewrite_body_buffer = NULL;
+  free(session->saved_response_headers);
+  session->saved_response_headers = NULL;
 
-  /* Free saved response headers if allocated */
-  if (session->saved_response_headers) {
-    free(session->saved_response_headers);
-    session->saved_response_headers = NULL;
-  }
-
-  session->cleanup_done = 1;
   session->initialized = 0;
   session->state = HTTP_PROXY_STATE_CLOSING;
 
@@ -1543,7 +1212,7 @@ int http_proxy_session_tick(http_proxy_session_t *session, int64_t now) {
   int64_t elapsed = now - session->last_state_change_ms;
   if (elapsed >= HTTP_PROXY_TIMEOUT_SEC * 1000) {
     /* Connect timeout: fall back to the next address candidate if any */
-    if (session->state == HTTP_PROXY_STATE_CONNECTING && session->connect_next) {
+    if (session->state == HTTP_PROXY_STATE_CONNECTING && session->connect.next) {
       logger(LOG_INFO, "HTTP Proxy: Connect to %s:%d timed out, trying next address", session->target_host,
              session->target_port);
       if (http_proxy_handle_connect_failure(session, ETIMEDOUT) == 0) {

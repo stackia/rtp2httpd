@@ -9,9 +9,12 @@ from urllib.parse import quote
 
 import pytest
 from helpers import (
+    MockHTTPUpstream,
     R2HProcess,
     find_free_port,
+    get_header,
     http_get,
+    raw_http_request,
 )
 
 SECRET = "semi;and&tilde~dollar$token"
@@ -161,6 +164,57 @@ class TestAuthUserAgent:
             headers={"User-Agent": "R2HTOKEN/wrong"},
         )
         assert status == 401
+
+    @pytest.mark.http_proxy
+    @pytest.mark.parametrize(
+        ("user_agent", "forwarded"),
+        [
+            (f"R2HTOKEN/{SECRET}", ""),
+            (f"TestPlayer/1.0 R2HTOKEN/{SECRET}", "TestPlayer/1.0"),
+        ],
+    )
+    def test_user_agent_token_not_forwarded_upstream(self, token_r2h, user_agent, forwarded):
+        upstream = MockHTTPUpstream(routes={"/data": {"status": 200, "body": b"ok"}})
+        upstream.start()
+        try:
+            status, _, body = http_get(
+                "127.0.0.1",
+                token_r2h.port,
+                f"/http/127.0.0.1:{upstream.port}/data",
+                headers={"User-Agent": user_agent},
+            )
+            assert status == 200
+            assert body == b"ok"
+            assert get_header(upstream.requests_log[0]["headers"], "User-Agent") == forwarded
+        finally:
+            upstream.stop()
+
+
+# ---------------------------------------------------------------------------
+# Long tokens
+# ---------------------------------------------------------------------------
+
+
+def test_long_token_cookie_keeps_stream_headers_terminated(r2h_binary):
+    """The longest token, fully percent-encoded in Set-Cookie, next to every optional stream header."""
+    token = "!" * 255
+    origin = f"https://{'a' * 200}.example"
+    port = find_free_port()
+    r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-T", token, "-O", origin])
+    try:
+        r2h.start()
+        filename = quote("\u9891" * 55)
+        status, headers, _ = raw_http_request(
+            "127.0.0.1", port, "HEAD", f"/rtp/239.0.0.1:1234?r2h-filename={filename}&r2h-token={token}"
+        )
+        assert status == 200
+        assert quote(token, safe="") in headers["set-cookie"]
+        assert headers["access-control-allow-origin"] == origin
+        assert filename in headers["content-disposition"]
+        assert "r2h-upstream-protocol" in headers
+        assert "R2H-FCC-Status" in headers["access-control-expose-headers"]
+    finally:
+        r2h.stop()
 
 
 # ---------------------------------------------------------------------------

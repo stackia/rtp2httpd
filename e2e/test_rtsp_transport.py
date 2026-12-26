@@ -347,7 +347,7 @@ class TestRTSPTCPStream:
             "t=0 0\r\nm=video 0 RTP/AVP 33\r\n"
             "a=range:npt=0-42.5\r\na=control:*\r\n"
         )
-        rtsp = MockRTSPServer(custom_sdp=sdp, challenge_describe_once=True)
+        rtsp = MockRTSPServer(custom_sdp=sdp, challenge_once="DESCRIBE")
         rtsp.start()
         try:
             status, headers, body = http_request(

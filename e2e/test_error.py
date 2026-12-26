@@ -119,9 +119,7 @@ class TestMethodHandling:
     def test_head_status_200(self, basic_r2h):
         """HEAD should also work on the status page."""
         status, _, _body = http_request("127.0.0.1", basic_r2h.port, "HEAD", "/status")
-        # HEAD on status might return 200 with empty body
-        # or the implementation might not support HEAD explicitly
-        assert status in (200, 501)
+        assert status == 200
 
     def test_post_on_status_rejected(self, basic_r2h):
         """POST to a non-API endpoint should be rejected or ignored."""
@@ -132,8 +130,7 @@ class TestMethodHandling:
             "/nonexistent",
             body=b"test",
         )
-        # Should get 404 or 501
-        assert status in (400, 404, 501)
+        assert status == 404
 
 
 # ---------------------------------------------------------------------------

@@ -186,6 +186,18 @@ def raw_http_request(
     return _parse_raw_http_response(data, lower_header_names=True)
 
 
+def assert_head_matches_get(host: str, port: int, path: str) -> None:
+    """Assert that HEAD returns the headers of GET, including Content-Length, but no content."""
+    get_status, get_headers, get_body = raw_http_request(host, port, "GET", path)
+    assert get_status == 200
+    assert int(get_headers["content-length"]) == len(get_body) > 0
+
+    head_status, head_headers, head_body = raw_http_request(host, port, "HEAD", path)
+    assert head_status == 200
+    assert head_headers == get_headers
+    assert head_body == b""
+
+
 def unix_http_request(
     socket_path: str,
     method: str,

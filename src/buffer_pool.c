@@ -13,20 +13,13 @@
 #include <sys/mman.h>
 #endif
 
-#define WORKER_STATS_INC(field)                                                                                        \
-  do {                                                                                                                 \
-    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
-      status_shared->worker_stats[worker_id].field++;                                                                  \
-    }                                                                                                                  \
-  } while (0)
-
 static uint64_t buffer_pool_time_us(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 
-void buffer_pool_update_stats(buffer_pool_t *pool) {
+static void buffer_pool_update_stats(buffer_pool_t *pool) {
   if (!status_shared || worker_id < 0 || worker_id >= STATUS_MAX_WORKERS)
     return;
 
@@ -201,11 +194,9 @@ void buffer_ref_put(buffer_ref_t *ref) {
       ref->shared_fd = -1;
     }
 
-    buffer_pool_t *pool = ref->segment ? ref->segment->parent : &send_buffer_state.pool;
-
-    if (ref->segment) {
-      ref->segment->num_free++;
-    }
+    /* Without an owner, memory buffers always come from a pool segment */
+    buffer_pool_t *pool = ref->segment->parent;
+    ref->segment->num_free++;
 
     ref->free_next = pool->free_list;
     pool->free_list = ref;
@@ -287,22 +278,7 @@ void buffer_ref_snapshot(buffer_ref_t *ref) {
 #endif
 }
 
-buffer_ref_t *buffer_pool_alloc_batch(void) {
-  buffer_pool_t *pool = &send_buffer_state.batch_pool;
-  if (!pool->segments) {
-    size_t max_buffers = (size_t)config.buffer_pool_max_size * BUFFER_POOL_BUFFER_SIZE / BUFFER_POOL_BATCH_SIZE;
-    if (max_buffers < 4)
-      max_buffers = 4;
-    if (buffer_pool_init(pool, BUFFER_POOL_BATCH_SIZE, 4, max_buffers, 4, 2, 12) < 0)
-      return NULL;
-  }
-  return buffer_pool_alloc_from(pool);
-}
-
-buffer_ref_t *buffer_pool_alloc_from(buffer_pool_t *pool) {
-  if (!pool)
-    return NULL;
-
+static buffer_ref_t *buffer_pool_alloc_from(buffer_pool_t *pool) {
   if (!pool->free_list) {
     if (pool == &send_buffer_state.pool) {
       WORKER_STATS_INC(pool_exhaustions);
@@ -335,9 +311,7 @@ buffer_ref_t *buffer_pool_alloc_from(buffer_pool_t *pool) {
   pool->free_list = ref->free_next;
   pool->num_free--;
 
-  if (ref->segment) {
-    ref->segment->num_free--;
-  }
+  ref->segment->num_free--;
 
   ref->refcount = 1;
   ref->data_offset = 0;
@@ -347,6 +321,18 @@ buffer_ref_t *buffer_pool_alloc_from(buffer_pool_t *pool) {
   buffer_pool_update_stats(pool);
 
   return ref;
+}
+
+buffer_ref_t *buffer_pool_alloc_batch(void) {
+  buffer_pool_t *pool = &send_buffer_state.batch_pool;
+  if (!pool->segments) {
+    size_t max_buffers = (size_t)config.buffer_pool_max_size * BUFFER_POOL_BUFFER_SIZE / BUFFER_POOL_BATCH_SIZE;
+    if (max_buffers < 4)
+      max_buffers = 4;
+    if (buffer_pool_init(pool, BUFFER_POOL_BATCH_SIZE, 4, max_buffers, 4, 2, 12) < 0)
+      return NULL;
+  }
+  return buffer_pool_alloc_from(pool);
 }
 
 buffer_ref_t *buffer_pool_alloc(void) { return buffer_pool_alloc_from(&send_buffer_state.pool); }

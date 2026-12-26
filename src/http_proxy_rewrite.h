@@ -46,9 +46,10 @@ int rewrite_is_m3u_content_type(const char *content_type);
 /**
  * Rewrite all URLs in M3U content
  * Handles:
- * - http:// URLs -> proxy format
+ * - Absolute http://, rtsp://, rtp:// and udp:// URLs -> proxy format
  * - Relative URLs -> absolute proxy format
  * - URI attributes in HLS tags (#EXT-X-KEY, #EXT-X-MAP, etc.)
+ * Any other scheme (https://, data:, ...) is left untouched.
  *
  * @param ctx Rewrite context
  * @param input Original M3U content (null-terminated)
@@ -57,37 +58,5 @@ int rewrite_is_m3u_content_type(const char *content_type);
  * @return 0 on success, -1 on error
  */
 int rewrite_m3u_content(const rewrite_context_t *ctx, const char *input, char **output, size_t *output_size);
-
-/* ========== Generic URL Rewriting Helpers ========== */
-
-/**
- * Resolve a relative URL to absolute http:// URL
- * @param relative_url Relative URL (e.g., "segment.ts" or "/path/file.ts")
- * @param base_host Upstream hostname
- * @param base_port Upstream port
- * @param base_path Upstream path (for extracting directory)
- * @param output Output buffer
- * @param output_size Output buffer size
- * @return 0 on success, -1 on error
- */
-int rewrite_resolve_relative_url(const char *relative_url, const char *base_host, int base_port, const char *base_path,
-                                 char *output, size_t output_size);
-
-/**
- * Rewrite a single URL to proxy format
- * Supports http://, relative paths, and absolute paths
- *
- * @param ctx Rewrite context
- * @param url Original URL
- * @param output Output buffer
- * @param output_size Output buffer size
- * @return 0 on success, -1 on error (e.g., https:// URLs return -1)
- */
-int rewrite_url_to_proxy_format(const rewrite_context_t *ctx, const char *url, char *output, size_t output_size);
-
-/* ========== Future Extensions ========== */
-/* int rewrite_is_html_content_type(const char *content_type); */
-/* int rewrite_html_content(const rewrite_context_t *ctx, ...); */
-/* int rewrite_css_content(const rewrite_context_t *ctx, ...); */
 
 #endif /* __HTTP_PROXY_REWRITE_H__ */
