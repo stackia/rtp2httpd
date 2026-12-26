@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { type H264Pps, type H264Sps, parsePps, parseSps } from "./params";
 import { type GuardResult, type GuardUnit, H264ReferenceGuard } from "./ref-guard";
 import { findRecoveryPoint } from "./sei";
-import { type H264SliceHeader, parseSliceHeader } from "./slice-header";
+import { type H264SliceHeader, parseSliceHeader, type RplmOp } from "./slice-header";
 import { buildPps, buildSlice, buildSps, type SliceOptions } from "./test-helpers";
 
 type SliceSpec = Omit<SliceOptions, "sps" | "pps">;
@@ -288,80 +288,84 @@ describe("H264ReferenceGuard: progressive streams", () => {
     expect(h.mmco).toEqual([{ op: 1, diffMinus1: 1 }]);
   });
 
-  it("remaps repeated references in a modified list", () => {
-    const s = stream({ ...SPS, maxNumRefFrames: 4 });
-    const guard = new H264ReferenceGuard();
-    guard.process(
-      s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0 }], { pts: 0, keyframe: true, extra: s.paramUnits }),
-    );
-    guard.process(s.sample([{ sliceType: 5, frameNum: 1, pocLsb: 2 }], { pts: 40 }));
-    guard.process(s.sample([{ sliceType: 5, frameNum: 2, pocLsb: 4 }], { pts: 80 }));
-    // Both modifications resolve to frame 1: the second one repeats the
-    // current prediction (picNumLXPred), which still names a valid picture.
-    const out = guard.process(
-      s.sample(
-        [
-          {
-            sliceType: 5,
-            frameNum: 3,
-            pocLsb: 6,
-            override: [2],
-            rplm0: [
-              { idc: 0, value: 1 },
-              { idc: 0, value: 15 },
-            ],
-          },
-        ],
-        { pts: 120 },
-      ),
-    );
-    expect(s.headers(out)[0].rplm[0]).toEqual([
-      { idc: 0, value: 1 },
-      { idc: 0, value: 15 },
-    ]);
-  });
+  describe("reference lists with repeated entries", () => {
+    /** Buffers frames 0 to 2, then returns the output for a P picture with frame_num 3. */
+    const decode = (active: number, rplm0?: RplmOp[], longTermReference = false) => {
+      const s = stream({ ...SPS, maxNumRefFrames: 4 });
+      const guard = new H264ReferenceGuard();
+      guard.process(
+        s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0, longTermReference }], {
+          pts: 0,
+          keyframe: true,
+          extra: s.paramUnits,
+        }),
+      );
+      guard.process(s.sample([{ sliceType: 5, frameNum: 1, pocLsb: 2 }], { pts: 40 }));
+      guard.process(s.sample([{ sliceType: 5, frameNum: 2, pocLsb: 4 }], { pts: 80 }));
+      const input = s.sample([{ sliceType: 5, frameNum: 3, pocLsb: 6, override: [active], rplm0 }], { pts: 120 });
+      return { input, output: guard.process(input) };
+    };
+    // Each modification is relative to the previous target, starting at frame 3.
+    const frame1 = { idc: 0, value: 1 };
+    const sameAgain = { idc: 0, value: 15 };
+    const next = { idc: 1, value: 0 };
+    const previous = { idc: 0, value: 0 };
+    const long0 = { idc: 2, value: 0 };
 
-  it("accepts duplicated references that fill more active slots than unique references", () => {
-    const s = stream({ ...SPS, maxNumRefFrames: 4 });
-    const guard = new H264ReferenceGuard();
-    guard.process(
-      s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0 }], { pts: 0, keyframe: true, extra: s.paramUnits }),
-    );
-    guard.process(s.sample([{ sliceType: 5, frameNum: 1, pocLsb: 2 }], { pts: 40 }));
-    guard.process(s.sample([{ sliceType: 1, frameNum: 2, pocLsb: 4 }], { pts: 80 }));
-    // Three unique references (frames 0..2) but four active list entries.
-    // The modifications move frame 1 twice (the second via a full PicNum
-    // wrap), then frame 2 and frame 0 into the four list positions.
-    const out = guard.process(
-      s.sample(
-        [
-          {
-            sliceType: 0,
-            frameNum: 3,
-            pocLsb: 8,
-            override: [4],
-            rplm0: [
-              { idc: 0, value: 1 },
-              { idc: 0, value: 15 },
-              { idc: 1, value: 0 },
-              { idc: 0, value: 1 },
-            ],
-          },
-        ],
-        { pts: 120 },
-      ),
-    );
-    expect(s.headers(out)[0]).toMatchObject({
-      numRefIdxActive: [4, 0],
-      rplm: [
-        [
-          { idc: 0, value: 1 },
-          { idc: 0, value: 15 },
-          { idc: 1, value: 0 },
-          { idc: 0, value: 1 },
-        ],
-        null,
-      ],
+    it.each([
+      ["modifications cover every entry", 4, [frame1, sameAgain, next, frame1]],
+      ["default entries follow the modifications", 4, [frame1, sameAgain]],
+      ["the repeat is not consecutive", 4, [frame1, next, previous]],
+      ["one picture is repeated several times", 5, [frame1, sameAgain, sameAgain]],
+    ])("passes the picture through when %s", (_, active, rplm0) => {
+      const { input, output } = decode(active, rplm0);
+      expect(output?.units).toEqual(input.units);
+    });
+
+    it("counts repeated long-term references", () => {
+      const { input, output } = decode(4, [long0, long0], true);
+      expect(output?.units).toEqual(input.units);
+      expect(decode(4, [long0], true).output).toBeNull();
+    });
+
+    it.each([
+      ["the list is not modified", 4, undefined],
+      ["modifications only reorder", 4, [frame1, next]],
+      ["repeats leave an entry empty", 5, [frame1, sameAgain]],
+      ["there are more modifications than entries", 1, [frame1, sameAgain]],
+    ])("drops the picture when %s", (_, active, rplm0) => {
+      expect(decode(active, rplm0).output).toBeNull();
+    });
+
+    it("re-targets repeats to renumbered pictures", () => {
+      const s = stream({ ...SPS, maxNumRefFrames: 4 });
+      const guard = new H264ReferenceGuard();
+      guard.process(
+        s.sample([{ sliceType: 7, frameNum: 3, pocLsb: 8 }], { pts: 0, keyframe: true, extra: s.paramUnits }),
+      );
+      // Frame 4 is dropped, so frames 3, 5 and 6 become 0, 1 and 2.
+      expect(
+        guard.process(s.sample([{ sliceType: 5, frameNum: 4, pocLsb: 10, override: [2] }], { pts: 40 })),
+      ).toBeNull();
+      guard.process(s.sample([{ sliceType: 5, frameNum: 5, pocLsb: 12 }], { pts: 80 }));
+      guard.process(s.sample([{ sliceType: 5, frameNum: 6, pocLsb: 14 }], { pts: 120 }));
+      // Frames 5, 3, 3 and 6.
+      const rplm0 = [
+        { idc: 0, value: 1 },
+        { idc: 0, value: 1 },
+        { idc: 0, value: 15 },
+        { idc: 1, value: 2 },
+      ];
+      const out = guard.process(
+        s.sample([{ sliceType: 5, frameNum: 7, pocLsb: 16, override: [4], rplm0 }], { pts: 160 }),
+      );
+      expect(s.headers(out)[0]).toMatchObject({ frameNum: 3, numRefIdxActive: [4, 0] });
+      expect(s.headers(out)[0].rplm[0]).toEqual([
+        { idc: 0, value: 1 },
+        { idc: 0, value: 0 },
+        { idc: 0, value: 15 },
+        { idc: 1, value: 1 },
+      ]);
     });
   });
 

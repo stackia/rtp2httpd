@@ -7,8 +7,8 @@
  * fatal decode error. Joining an open-GOP stream (no IDR pictures, or a stream
  * whose head was cut anywhere but at an IDR) produces exactly those
  * inconsistencies: memory management operations on pictures the decoder never
- * saw, frame_num gaps, reference lists longer than the decoded buffer and
- * leading pictures that predict from the missing previous GOP.
+ * saw, frame_num gaps, reference list entries without a picture and leading
+ * pictures that predict from the missing previous GOP.
  *
  * The guard mirrors FFmpeg's reference picture marking and rewrites slice
  * headers so the decoder only ever sees a self-consistent stream:
@@ -796,20 +796,10 @@ export class H264ReferenceGuard {
         return false;
       }
       const available = this.countReferences(field);
-      for (const list of [0, 1] as const) {
-        const active = h.numRefIdxActive[list];
-        const ops = h.rplm[list];
-        // FFmpeg's default list holds at most one entry per reference. Modified
-        // lists may repeat a reference to fill more active slots, but then the
-        // modifications must cover every slot or some are left empty.
-        if ((ops && ops.length > active) || (active > available && (ops === null || ops.length < active))) {
-          return false; // "Missing reference picture"
-        }
-      }
-      const l0 = this.remapRplm(h.rplm[0], ctx);
-      const l1 = this.remapRplm(h.rplm[1], ctx);
+      const l0 = this.remapRplm(h.rplm[0], h.numRefIdxActive[0], available, ctx);
+      const l1 = this.remapRplm(h.rplm[1], h.numRefIdxActive[1], available, ctx);
       if (l0 === undefined || l1 === undefined) {
-        return false; // "reference picture missing during reorder"
+        return false;
       }
       rplmPatches.push(sameRplm(l0, h.rplm[0]) && sameRplm(l1, h.rplm[1]) ? undefined : [l0, l1]);
     }
@@ -929,12 +919,22 @@ export class H264ReferenceGuard {
 
   /**
    * Re-target a ref_pic_list_modification to decoder numbering.
-   * Returns undefined when a target is not available to the decoder.
+   * Returns undefined when FFmpeg would reject the list: a target is not
+   * available, or some of the `active` entries are left without a picture.
    */
-  private remapRplm(ops: RplmOp[] | null, ctx: PicContext): RplmOp[] | null | undefined {
+  private remapRplm(
+    ops: RplmOp[] | null,
+    active: number,
+    available: number,
+    ctx: PicContext,
+  ): RplmOp[] | null | undefined {
     if (!ops) {
-      return null;
+      return active <= available ? null : undefined;
     }
+    if (ops.length > active) {
+      return undefined; // "reference count overflow"
+    }
+    const targets = new Set<string>();
     let predSrc = ctx.curPicNumSrc;
     let predDec = ctx.curPicNumDec;
     const out: RplmOp[] = [];
@@ -946,6 +946,7 @@ export class H264ReferenceGuard {
         if (!pic || (ctx.field ? (pic.reference & parity) === 0 : pic.reference !== PICT_FRAME)) {
           return undefined;
         }
+        targets.add(`long ${op.value}`);
         out.push(op);
         continue;
       }
@@ -964,13 +965,15 @@ export class H264ReferenceGuard {
       }
       const targetDec = this.decoderPicNum(target.pic, target.parity, ctx);
       const diff = op.idc === 0 ? mod(predDec - targetDec, ctx.maxPicNum) : mod(targetDec - predDec, ctx.maxPicNum);
-      // A zero difference repeats the current prediction (valid duplicate
-      // reference); encode one full PicNum wrap so the syntax value stays
-      // non-negative.
-      out.push({ idc: op.idc, value: diff === 0 ? ctx.maxPicNum - 1 : diff - 1 });
+      targets.add(`short ${targetDec}`);
+      // Repeating the previous target takes a full PicNum wrap: a difference of 0 has no code.
+      out.push({ idc: op.idc, value: (diff || ctx.maxPicNum) - 1 });
       predDec = targetDec;
     }
-    return out;
+    // The default list holds each reference once. A modification moves its
+    // target forward, or adds an entry when the target was already moved.
+    const repeats = ops.length - targets.size;
+    return active <= available + repeats ? out : undefined; // "Missing reference picture"
   }
 
   /** Resolve MMCO operations against the buffer, dropping those whose short-term target is gone. */
