@@ -131,21 +131,6 @@ typedef struct {
 extern config_t config;
 extern bindaddr_t *bind_addresses;
 
-/* Configuration parsing functions */
-void parse_bind_sec(char *line);
-void parse_services_sec(char *line);
-void parse_global_sec(char *line);
-
-/**
- * Parse configuration file
- * @param path Path to configuration file
- * @return 0 on success, -1 on error (file not found or parse error)
- */
-int parse_config_file(const char *path);
-
-void usage(FILE *f, char *progname);
-void parse_bind_cmd(char *optarg);
-
 /* Command line parsing */
 void parse_cmd_line(int argc, char *argv[]);
 
@@ -157,17 +142,9 @@ bindaddr_t *bindaddr_copy(bindaddr_t *);
 /* Configuration lifecycle */
 
 /**
- * Initialize configuration with default values
- * Sets all config values to defaults. Respects cmd_*_set flags -
- * values set by command line are NOT reset.
- */
-void config_init(void);
-
-/**
  * Cleanup all configuration resources
- * Frees services, EPG cache, M3U cache, bind addresses, and config strings.
- * Respects cmd_*_set flags - resources set by command line are NOT freed.
- * If force_free is true, all resources are freed regardless of cmd_*_set flags.
+ * Frees services, EPG cache, bind addresses, and config strings. Values given on
+ * the command line are kept unless force_free is true.
  */
 void config_cleanup(bool force_free);
 
@@ -196,31 +173,13 @@ void config_snapshot_free(config_t *snapshot);
 void config_restore_snapshot(config_t *snapshot);
 
 /**
- * Reload configuration from file
- * Sequence: config_cleanup() -> config_init() -> parse_config_file()
- * Respects command line overrides (cmd_*_set flags).
+ * Reload configuration from file. Values given on the command line keep
+ * precedence over the file.
  *
  * @param out_bind_changed If non-NULL, set to 1 if bind addresses changed
- * @return 0 on success, -1 on error (keeps old config)
+ * @return 0 on success, -1 if the file cannot be opened (current configuration
+ *         left untouched)
  */
 int config_reload(int *out_bind_changed);
-
-/**
- * Get the config file path used during startup
- * @return Config file path or NULL if no config file
- */
-const char *get_config_file_path(void);
-
-/**
- * Set the config file path (stores a copy)
- * @param path Config file path or NULL to clear
- */
-void set_config_file_path(const char *path);
-
-/**
- * Compare two bind address lists for equality
- * @return 1 if equal, 0 if different
- */
-int bind_addresses_equal(bindaddr_t *a, bindaddr_t *b);
 
 #endif /* __CONFIGURATION_H__ */

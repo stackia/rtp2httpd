@@ -7,6 +7,8 @@
 #include <strings.h>
 #include <time.h>
 
+/* Placeholders come in two forms: ${...} with long time patterns (yyyyMMdd) and
+ * {...} with short ones (Ymd). */
 typedef struct {
   const char *long_name;
   const char *short_name;
@@ -14,6 +16,56 @@ typedef struct {
 
 static const time_component_def_t time_components[] = {{"yyyy", "Y"}, {"MM", "m"}, {"dd", "d"}, {"HH", "H"},
                                                        {"mm", "M"},   {"ss", "S"}, {NULL, NULL}};
+
+typedef enum {
+  KEYWORD_NONE = 0,
+  KEYWORD_BEGIN,     /* Begin time, optionally with ":pattern" */
+  KEYWORD_END,       /* End time, optionally with ":pattern" */
+  KEYWORD_NOW,       /* Current time, optionally with ":pattern" */
+  KEYWORD_NOW_EPOCH, /* Current Unix timestamp, or current time with ":pattern" */
+  KEYWORD_DURATION,
+  KEYWORD_OFFSET,
+  KEYWORD_COMPONENT /* A single component of the begin time */
+} keyword_t;
+
+static const struct {
+  const char *name;
+  keyword_t keyword;
+} keywords[] = {{"utc", KEYWORD_BEGIN},
+                {"start", KEYWORD_BEGIN},
+                {"utcend", KEYWORD_END},
+                {"end", KEYWORD_END},
+                {"lutc", KEYWORD_NOW},
+                {"now", KEYWORD_NOW},
+                {"timestamp", KEYWORD_NOW_EPOCH},
+                {"duration", KEYWORD_DURATION},
+                {"offset", KEYWORD_OFFSET}};
+
+static int find_time_component(const char *name, size_t name_len, int use_short) {
+  for (int i = 0; time_components[i].long_name; i++) {
+    const char *candidate = use_short ? time_components[i].short_name : time_components[i].long_name;
+    if (strlen(candidate) == name_len && memcmp(candidate, name, name_len) == 0)
+      return i;
+  }
+  return -1;
+}
+
+static keyword_t find_keyword(const char *name, size_t name_len, int use_short) {
+  for (size_t i = 0; i < ARRAY_SIZE(keywords); i++) {
+    if (strlen(keywords[i].name) == name_len && memcmp(keywords[i].name, name, name_len) == 0)
+      return keywords[i].keyword;
+  }
+  return find_time_component(name, name_len, use_short) >= 0 ? KEYWORD_COMPONENT : KEYWORD_NONE;
+}
+
+static int keyword_takes_pattern(keyword_t keyword) {
+  return keyword == KEYWORD_BEGIN || keyword == KEYWORD_END || keyword == KEYWORD_NOW || keyword == KEYWORD_NOW_EPOCH;
+}
+
+/* Is inner (the text after the opening brace) a "(b)pattern" or "(e)pattern"? */
+static int is_be_placeholder(const char *inner) {
+  return inner[0] == '(' && (inner[1] == 'b' || inner[1] == 'e') && inner[2] == ')';
+}
 
 static int append_template_fragment(char *buffer, size_t buffer_size, size_t *buffer_len, const char *fragment_start,
                                     size_t fragment_len) {
@@ -40,474 +92,174 @@ static int copy_template_value(char *buffer, size_t buffer_size, const char *val
   return 0;
 }
 
-static int query_param_name_equals(const char *param_start, const char *equals_pos, const char *name) {
-  size_t param_len;
+/* Which seek times a piece of a URL refers to */
+typedef struct {
+  int has_begin;
+  int has_end;
+  int needs_begin; /* Includes duration and offset, which render no time themselves */
+  int needs_end;
+} template_usage_t;
 
-  if (!param_start || !equals_pos || !name || equals_pos <= param_start)
-    return 0;
+static void classify_placeholder(const char *inner, size_t inner_len, int use_short, template_usage_t *usage) {
+  keyword_t keyword;
 
-  param_len = (size_t)(equals_pos - param_start);
-  return strlen(name) == param_len && strncasecmp(param_start, name, param_len) == 0;
-}
+  if (inner_len >= 3 && is_be_placeholder(inner)) {
+    keyword = inner[1] == 'b' ? KEYWORD_BEGIN : KEYWORD_END;
+  } else {
+    const char *colon = memchr(inner, ':', inner_len);
+    size_t name_len = colon ? (size_t)(colon - inner) : inner_len;
 
-static int is_seek_param_name_builtin(const char *name) {
-  if (!name)
-    return 0;
-
-  return strcasecmp(name, "playseek") == 0 || strcasecmp(name, "tvdr") == 0;
-}
-
-static int copy_selected_seek_param_name(url_template_analysis_t *analysis, const char *query_param_name,
-                                         int query_param_has_range, const char *explicit_seek_name) {
-  if (!analysis)
-    return -1;
-
-  analysis->seek_param_name[0] = '\0';
-
-  if (!query_param_has_range || !query_param_name || query_param_name[0] == '\0')
-    return 0;
-
-  if (explicit_seek_name && explicit_seek_name[0] != '\0') {
-    if (strcasecmp(query_param_name, explicit_seek_name) != 0)
-      return 0;
-  } else if (!is_seek_param_name_builtin(query_param_name)) {
-    return 0;
+    keyword = find_keyword(inner, name_len, use_short);
+    /* {yyyy} and the other long components count as begin times here, although
+     * rendering leaves them in place for the player to fill in. */
+    if (keyword == KEYWORD_NONE && use_short)
+      keyword = find_keyword(inner, name_len, 0);
   }
 
-  if (strlen(query_param_name) >= sizeof(analysis->seek_param_name))
-    return -1;
-
-  strncpy(analysis->seek_param_name, query_param_name, sizeof(analysis->seek_param_name) - 1);
-  analysis->seek_param_name[sizeof(analysis->seek_param_name) - 1] = '\0';
-  return 0;
+  memset(usage, 0, sizeof(*usage));
+  usage->has_begin = keyword == KEYWORD_BEGIN || keyword == KEYWORD_COMPONENT;
+  usage->has_end = keyword == KEYWORD_END;
+  usage->needs_begin = usage->has_begin || keyword == KEYWORD_DURATION || keyword == KEYWORD_OFFSET;
+  usage->needs_end = usage->has_end || keyword == KEYWORD_DURATION;
 }
 
-static int classify_template_placeholder(const char *inner, int is_short_syntax, int *is_known_template, int *is_begin,
-                                         int *is_end, int *needs_begin, int *needs_end) {
-  char normalized[128];
-  char *colon;
+/* Find the next ${...} or {...} in [*cursor, end) and advance the cursor past
+ * it. start is the beginning of the scanned text. Returns the placeholder's
+ * first character, or NULL when there are no more. */
+static const char *next_placeholder(const char *start, const char *end, const char **cursor, template_usage_t *usage) {
+  const char *p = *cursor;
 
-  if (!inner || !is_known_template || !is_begin || !is_end || !needs_begin || !needs_end)
-    return -1;
+  while (p < end) {
+    int dollar = *p == '$' && p + 1 < end && p[1] == '{';
 
-  *is_known_template = 0;
-  *is_begin = 0;
-  *is_end = 0;
-  *needs_begin = 0;
-  *needs_end = 0;
+    if (dollar || (*p == '{' && (p == start || p[-1] != '$'))) {
+      const char *inner = p + (dollar ? 2 : 1);
+      const char *closing = memchr(inner, '}', (size_t)(end - inner));
 
-  if (inner[0] == '(' && inner[2] == ')' && (inner[1] == 'b' || inner[1] == 'e')) {
-    *is_known_template = 1;
-    if (inner[1] == 'b') {
-      *is_begin = 1;
-      *needs_begin = 1;
-    } else {
-      *is_end = 1;
-      *needs_end = 1;
+      if (closing) {
+        classify_placeholder(inner, (size_t)(closing - inner), !dollar, usage);
+        *cursor = closing + 1;
+        return p;
+      }
     }
-    return 0;
-  }
-
-  strncpy(normalized, inner, sizeof(normalized) - 1);
-  normalized[sizeof(normalized) - 1] = '\0';
-  colon = strchr(normalized, ':');
-  if (colon)
-    *colon = '\0';
-
-  if (strcmp(normalized, "utc") == 0 || strcmp(normalized, "start") == 0 || strcmp(normalized, "yyyy") == 0 ||
-      strcmp(normalized, "MM") == 0 || strcmp(normalized, "dd") == 0 || strcmp(normalized, "HH") == 0 ||
-      strcmp(normalized, "mm") == 0 || strcmp(normalized, "ss") == 0) {
-    *is_known_template = 1;
-    *is_begin = 1;
-    *needs_begin = 1;
-  } else if (strcmp(normalized, "utcend") == 0 || strcmp(normalized, "end") == 0) {
-    *is_known_template = 1;
-    *is_end = 1;
-    *needs_end = 1;
-  } else if (strcmp(normalized, "duration") == 0) {
-    *is_known_template = 1;
-    *needs_begin = 1;
-    *needs_end = 1;
-  } else if (strcmp(normalized, "offset") == 0) {
-    *is_known_template = 1;
-    *needs_begin = 1;
-  } else if (strcmp(normalized, "lutc") == 0 || strcmp(normalized, "now") == 0 ||
-             strcmp(normalized, "timestamp") == 0) {
-    *is_known_template = 1;
-  } else if (is_short_syntax &&
-             (strcmp(normalized, "Y") == 0 || strcmp(normalized, "m") == 0 || strcmp(normalized, "d") == 0 ||
-              strcmp(normalized, "H") == 0 || strcmp(normalized, "M") == 0 || strcmp(normalized, "S") == 0)) {
-    *is_known_template = 1;
-    *is_begin = 1;
-    *needs_begin = 1;
-  }
-
-  return 0;
-}
-
-static int template_substring_requirements(const char *input, size_t input_len, int *has_template, int *has_begin,
-                                           int *has_end, int *needs_begin, int *needs_end) {
-  const char *p;
-  const char *input_end;
-
-  if (!input || !has_template || !has_begin || !has_end || !needs_begin || !needs_end)
-    return -1;
-
-  *has_template = 0;
-  *has_begin = 0;
-  *has_end = 0;
-  *needs_begin = 0;
-  *needs_end = 0;
-  input_end = input + input_len;
-  p = input;
-
-  while (p < input_end) {
-    if (*p == '$' && p + 1 < input_end && *(p + 1) == '{') {
-      const char *closing = strchr(p + 2, '}');
-      const char *inner_start = p + 2;
-      size_t inner_len;
-      char inner[128];
-      int is_known_template = 0;
-      int is_begin = 0;
-      int is_end = 0;
-      int local_needs_begin = 0;
-      int local_needs_end = 0;
-
-      if (!closing || closing >= input_end) {
-        p++;
-        continue;
-      }
-
-      inner_len = (size_t)(closing - inner_start);
-      if (inner_len >= sizeof(inner)) {
-        p = closing + 1;
-        continue;
-      }
-
-      memcpy(inner, inner_start, inner_len);
-      inner[inner_len] = '\0';
-
-      if (classify_template_placeholder(inner, 0, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
-        return -1;
-
-      if (is_known_template)
-        *has_template = 1;
-      if (is_begin)
-        *has_begin = 1;
-      if (is_end)
-        *has_end = 1;
-      *needs_begin |= local_needs_begin;
-      *needs_end |= local_needs_end;
-
-      p = closing + 1;
-      continue;
-    }
-
-    if (*p == '{' && (p == input || *(p - 1) != '$')) {
-      const char *closing = strchr(p + 1, '}');
-      const char *inner_start = p + 1;
-      size_t inner_len;
-      char inner[128];
-      int is_known_template = 0;
-      int is_begin = 0;
-      int is_end = 0;
-      int local_needs_begin = 0;
-      int local_needs_end = 0;
-
-      if (!closing || closing >= input_end) {
-        p++;
-        continue;
-      }
-
-      inner_len = (size_t)(closing - inner_start);
-      if (inner_len >= sizeof(inner)) {
-        p = closing + 1;
-        continue;
-      }
-
-      memcpy(inner, inner_start, inner_len);
-      inner[inner_len] = '\0';
-
-      if (classify_template_placeholder(inner, 1, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
-        return -1;
-
-      if (is_known_template)
-        *has_template = 1;
-      if (is_begin)
-        *has_begin = 1;
-      if (is_end)
-        *has_end = 1;
-      *needs_begin |= local_needs_begin;
-      *needs_end |= local_needs_end;
-
-      p = closing + 1;
-      continue;
-    }
-
     p++;
   }
 
-  return 0;
-}
-
-static const char *find_template_range_separator(const char *value, size_t value_len) {
-  const char *separator;
-  const char *value_end;
-
-  if (!value)
-    return NULL;
-
-  value_end = value + value_len;
-  separator = value;
-  while ((separator = strchr(separator, '-')) != NULL && separator < value_end) {
-    int left_has_template = 0;
-    int left_has_begin = 0;
-    int left_has_end = 0;
-    int left_needs_begin = 0;
-    int left_needs_end = 0;
-    int right_has_template = 0;
-    int right_has_begin = 0;
-    int right_has_end = 0;
-    int right_needs_begin = 0;
-    int right_needs_end = 0;
-
-    if (template_substring_requirements(value, (size_t)(separator - value), &left_has_template, &left_has_begin,
-                                        &left_has_end, &left_needs_begin, &left_needs_end) == 0 &&
-        template_substring_requirements(separator + 1, (size_t)(value_end - (separator + 1)), &right_has_template,
-                                        &right_has_begin, &right_has_end, &right_needs_begin, &right_needs_end) == 0) {
-      if (left_has_begin && !left_has_end && right_has_end)
-        return separator;
-    }
-
-    separator++;
-  }
-
+  *cursor = end;
   return NULL;
 }
 
-static int template_path_requirements(const char *url, int *has_template, int *needs_begin, int *needs_end,
-                                      char *begin_template, size_t begin_template_size, char *end_template,
-                                      size_t end_template_size) {
-  const char *query;
-  size_t path_len;
-  const char *p;
+static void add_usage(template_usage_t *total, const template_usage_t *usage) {
+  total->has_begin |= usage->has_begin;
+  total->has_end |= usage->has_end;
+  total->needs_begin |= usage->needs_begin;
+  total->needs_end |= usage->needs_end;
+}
+
+static template_usage_t scan_usage(const char *start, const char *end) {
+  template_usage_t total = {0};
+  template_usage_t usage;
+  const char *cursor = start;
+
+  while (next_placeholder(start, end, &cursor, &usage))
+    add_usage(&total, &usage);
+  return total;
+}
+
+/* Find the '-' of a "begin-end" value */
+static const char *find_template_range_separator(const char *value, const char *end) {
+  for (const char *p = value; (p = memchr(p, '-', (size_t)(end - p))) != NULL; p++) {
+    template_usage_t left = scan_usage(value, p);
+    if (left.has_begin && !left.has_end && scan_usage(p + 1, end).has_end)
+      return p;
+  }
+  return NULL;
+}
+
+/* Collect the begin and end placeholders of the path, dropping the text around
+ * them. */
+static int analyze_path(const char *path, const char *end, url_template_analysis_t *analysis, template_usage_t *total) {
+  const char *cursor = path;
+  const char *placeholder;
+  template_usage_t usage;
   size_t begin_len = 0;
   size_t end_len = 0;
 
-  if (!url || !has_template || !needs_begin || !needs_end || !begin_template || !end_template)
-    return -1;
+  while ((placeholder = next_placeholder(path, end, &cursor, &usage)) != NULL) {
+    size_t len = (size_t)(cursor - placeholder);
 
-  *has_template = 0;
-  *needs_begin = 0;
-  *needs_end = 0;
-  begin_template[0] = '\0';
-  end_template[0] = '\0';
-
-  query = strchr(url, '?');
-  path_len = query ? (size_t)(query - url) : strlen(url);
-  p = url;
-
-  while (p < url + path_len) {
-    if (*p == '$' && p + 1 < url + path_len && *(p + 1) == '{') {
-      const char *closing = strchr(p + 2, '}');
-      const char *inner_start = p + 2;
-      size_t inner_len;
-      char inner[128];
-      int is_known_template = 0;
-      int is_begin = 0;
-      int is_end = 0;
-      int local_needs_begin = 0;
-      int local_needs_end = 0;
-
-      if (!closing || (size_t)(closing - url) >= path_len) {
-        p++;
-        continue;
-      }
-
-      inner_len = (size_t)(closing - inner_start);
-      if (inner_len >= sizeof(inner)) {
-        p = closing + 1;
-        continue;
-      }
-
-      memcpy(inner, inner_start, inner_len);
-      inner[inner_len] = '\0';
-
-      if (classify_template_placeholder(inner, 0, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
-        return -1;
-
-      if (is_known_template)
-        *has_template = 1;
-      *needs_begin |= local_needs_begin;
-      *needs_end |= local_needs_end;
-
-      if (is_begin) {
-        if (append_template_fragment(begin_template, begin_template_size, &begin_len, p, (size_t)(closing - p + 1)) !=
-            0)
-          return -1;
-      } else if (is_end) {
-        if (append_template_fragment(end_template, end_template_size, &end_len, p, (size_t)(closing - p + 1)) != 0)
-          return -1;
-      }
-
-      p = closing + 1;
-      continue;
-    }
-
-    if (*p == '{' && (p == url || *(p - 1) != '$')) {
-      const char *closing = strchr(p + 1, '}');
-      const char *inner_start = p + 1;
-      size_t inner_len;
-      char inner[128];
-      int is_known_template = 0;
-      int is_begin = 0;
-      int is_end = 0;
-      int local_needs_begin = 0;
-      int local_needs_end = 0;
-
-      if (!closing || (size_t)(closing - url) >= path_len) {
-        p++;
-        continue;
-      }
-
-      inner_len = (size_t)(closing - inner_start);
-      if (inner_len >= sizeof(inner)) {
-        p = closing + 1;
-        continue;
-      }
-
-      memcpy(inner, inner_start, inner_len);
-      inner[inner_len] = '\0';
-
-      if (classify_template_placeholder(inner, 1, &is_known_template, &is_begin, &is_end, &local_needs_begin,
-                                        &local_needs_end) != 0)
-        return -1;
-
-      if (is_known_template)
-        *has_template = 1;
-      *needs_begin |= local_needs_begin;
-      *needs_end |= local_needs_end;
-
-      if (is_begin) {
-        if (append_template_fragment(begin_template, begin_template_size, &begin_len, p, (size_t)(closing - p + 1)) !=
-            0)
-          return -1;
-      } else if (is_end) {
-        if (append_template_fragment(end_template, end_template_size, &end_len, p, (size_t)(closing - p + 1)) != 0)
-          return -1;
-      }
-
-      p = closing + 1;
-      continue;
-    }
-
-    p++;
+    add_usage(total, &usage);
+    if (usage.has_begin && append_template_fragment(analysis->begin_template, sizeof(analysis->begin_template),
+                                                    &begin_len, placeholder, len) != 0)
+      return -1;
+    if (usage.has_end && append_template_fragment(analysis->end_template, sizeof(analysis->end_template), &end_len,
+                                                  placeholder, len) != 0)
+      return -1;
   }
-
   return 0;
 }
 
-static int template_query_requirements(const char *url, int *has_template, int *needs_begin, int *needs_end,
-                                       char *begin_template, size_t begin_template_size, char *end_template,
-                                       size_t end_template_size, char *query_param_name, size_t query_param_name_size,
-                                       int *query_param_has_range, char *explicit_seek_name,
-                                       size_t explicit_seek_name_size) {
-  const char *query_start;
-  const char *param_start;
+/* Take the begin and end templates from the first query parameters that carry
+ * them; they override those of the path. */
+static int analyze_query(const char *query, url_template_analysis_t *analysis, template_usage_t *total) {
+  static const char seek_name_param[] = "r2h-seek-name";
+  char range_name[sizeof(analysis->seek_param_name)] = "";
+  char explicit_name[sizeof(analysis->seek_param_name)] = "";
+  int found_begin = 0;
+  int found_end = 0;
 
-  if (!url || !has_template || !needs_begin || !needs_end || !begin_template || !end_template || !query_param_name ||
-      !query_param_has_range || !explicit_seek_name)
-    return -1;
+  while (*query) {
+    const char *end = query + strcspn(query, "&");
+    const char *equals = memchr(query, '=', (size_t)(end - query));
 
-  *has_template = 0;
-  *needs_begin = 0;
-  *needs_end = 0;
-  begin_template[0] = '\0';
-  end_template[0] = '\0';
-  query_param_name[0] = '\0';
-  *query_param_has_range = 0;
-  explicit_seek_name[0] = '\0';
+    if (equals) {
+      const char *value = equals + 1;
+      size_t name_len = (size_t)(equals - query);
+      template_usage_t usage = scan_usage(value, end);
+      const char *begin_end = end;
+      const char *end_start = value;
 
-  query_start = strchr(url, '?');
-  if (!query_start) {
-    if (url[0] == '?') {
-      query_start = url;
-    } else {
-      return 0;
-    }
-  }
-
-  param_start = query_start + 1;
-  while (*param_start) {
-    const char *param_end = strchr(param_start, '&');
-    const char *equals_pos;
-    const char *value_start;
-    size_t value_len;
-    int local_has_template = 0;
-    int has_begin = 0;
-    int has_end = 0;
-    int local_needs_begin = 0;
-    int local_needs_end = 0;
-
-    if (!param_end)
-      param_end = param_start + strlen(param_start);
-
-    equals_pos = strchr(param_start, '=');
-    if (!equals_pos || equals_pos >= param_end) {
-      if (*param_end == '\0')
-        break;
-      param_start = param_end + 1;
-      continue;
-    }
-
-    value_start = equals_pos + 1;
-    value_len = (size_t)(param_end - value_start);
-
-    if (!explicit_seek_name[0] && query_param_name_equals(param_start, equals_pos, "r2h-seek-name")) {
-      if (copy_template_value(explicit_seek_name, explicit_seek_name_size, value_start, value_len) != 0)
+      if (!explicit_name[0] && name_len == sizeof(seek_name_param) - 1 &&
+          strncasecmp(query, seek_name_param, name_len) == 0 &&
+          copy_template_value(explicit_name, sizeof(explicit_name), value, (size_t)(end - value)) != 0)
         return -1;
-    }
 
-    if (template_substring_requirements(value_start, value_len, &local_has_template, &has_begin, &has_end,
-                                        &local_needs_begin, &local_needs_end) != 0)
-      return -1;
+      add_usage(total, &usage);
 
-    if (local_has_template)
-      *has_template = 1;
-    *needs_begin |= local_needs_begin;
-    *needs_end |= local_needs_end;
-
-    if (has_begin && has_end) {
-      const char *separator = find_template_range_separator(value_start, value_len);
-      if (separator) {
-        if (!begin_template[0] && copy_template_value(begin_template, begin_template_size, value_start,
-                                                      (size_t)(separator - value_start)) != 0)
-          return -1;
-        if (!end_template[0] && copy_template_value(end_template, end_template_size, separator + 1,
-                                                    (size_t)(param_end - (separator + 1))) != 0)
-          return -1;
-        if (!query_param_name[0]) {
-          if (copy_template_value(query_param_name, query_param_name_size, param_start,
-                                  (size_t)(equals_pos - param_start)) == 0)
-            *query_param_has_range = 1;
+      if (usage.has_begin && usage.has_end) {
+        const char *separator = find_template_range_separator(value, end);
+        if (separator) {
+          begin_end = separator;
+          end_start = separator + 1;
+          if (!range_name[0])
+            copy_template_value(range_name, sizeof(range_name), query, name_len);
+        } else {
+          usage.has_begin = usage.has_end = 0;
         }
       }
-    } else if (has_begin && !has_end) {
-      if (!begin_template[0] && copy_template_value(begin_template, begin_template_size, value_start, value_len) != 0)
-        return -1;
-    } else if (has_end && !has_begin) {
-      if (!end_template[0] && copy_template_value(end_template, end_template_size, value_start, value_len) != 0)
-        return -1;
+
+      if (usage.has_begin && !found_begin) {
+        if (copy_template_value(analysis->begin_template, sizeof(analysis->begin_template), value,
+                                (size_t)(begin_end - value)) != 0)
+          return -1;
+        found_begin = 1;
+      }
+      if (usage.has_end && !found_end) {
+        if (copy_template_value(analysis->end_template, sizeof(analysis->end_template), end_start,
+                                (size_t)(end - end_start)) != 0)
+          return -1;
+        found_end = 1;
+      }
     }
 
-    if (*param_end == '\0')
-      break;
-    param_start = param_end + 1;
+    query = *end ? end + 1 : end;
   }
 
+  /* The parameter holding the range is the seek parameter only if it is named
+   * as such, explicitly or by convention. */
+  if (explicit_name[0] ? strcasecmp(range_name, explicit_name) == 0
+                       : strcasecmp(range_name, "playseek") == 0 || strcasecmp(range_name, "tvdr") == 0)
+    snprintf(analysis->seek_param_name, sizeof(analysis->seek_param_name), "%s", range_name);
   return 0;
 }
 
@@ -584,224 +336,136 @@ static int format_time_by_pattern(const struct tm *t, const char *fmt, int use_s
   return 0;
 }
 
-static int render_be_format(const char *fmt, size_t fmt_len, int is_begin, int use_short,
-                            const seek_parse_result_t *ctx, char *val, size_t val_size) {
+/* Render "(b)pattern" or "(e)pattern". inner is modified. */
+static int render_be_format(char *inner, int use_short, const seek_parse_result_t *ctx, char *val, size_t val_size) {
+  int is_begin = inner[1] == 'b';
+  char *pattern = inner + 3;
+  size_t pattern_len = strlen(pattern);
   const struct tm *tm_utc = is_begin ? &ctx->begin_tm_utc : &ctx->end_tm_utc;
-  time_t epoch = is_begin ? ctx->begin_utc : ctx->end_utc;
+  const struct tm *tm = is_begin ? &ctx->begin_tm_local : &ctx->end_tm_local;
 
-  if ((is_begin && !ctx->begin_parsed) || (!is_begin && !ctx->end_parsed)) {
+  if (is_begin ? !ctx->begin_parsed : !ctx->end_parsed) {
     logger(LOG_ERROR, "Template requires %s time but seek value does not provide it", is_begin ? "begin" : "end");
     return -1;
   }
 
-  if (fmt_len == 0)
+  if (pattern_len == 0)
     return timezone_format_time_iso8601(tm_utc, 0, "Z", val, val_size);
 
-  {
-    int force_utc = 0;
-    char clean_fmt[128];
-    size_t clean_len;
-    const struct tm *which;
-
-    strncpy(clean_fmt, fmt, sizeof(clean_fmt) - 1);
-    clean_fmt[sizeof(clean_fmt) - 1] = '\0';
-    clean_len = strlen(clean_fmt);
-    /* "|UTC" and ":utc" both force UTC output. */
-    if (clean_len >= 4 &&
-        (strcasecmp(clean_fmt + clean_len - 4, "|UTC") == 0 || strcasecmp(clean_fmt + clean_len - 4, ":UTC") == 0)) {
-      clean_fmt[clean_len - 4] = '\0';
-      force_utc = 1;
-    }
-
-    if (strcmp(clean_fmt, "timestamp") == 0) {
-      if (snprintf(val, val_size, "%lld", (long long)epoch) >= (int)val_size)
-        return -1;
-      return 0;
-    }
-
-    which = force_utc ? tm_utc : (is_begin ? &ctx->begin_tm_local : &ctx->end_tm_local);
-    return format_time_by_pattern(which, clean_fmt, use_short, val, val_size);
+  /* "|UTC" and ":utc" both force UTC output. */
+  if (pattern_len >= 4 &&
+      (strcasecmp(pattern + pattern_len - 4, "|UTC") == 0 || strcasecmp(pattern + pattern_len - 4, ":UTC") == 0)) {
+    pattern[pattern_len - 4] = '\0';
+    tm = tm_utc;
   }
-}
 
-static int render_keyword(const char *inner, int use_short, const seek_parse_result_t *ctx, const struct tm *now_tm,
-                          char *val, size_t val_size) {
-  char buf[128];
-  char *colon;
-
-  strncpy(buf, inner, sizeof(buf) - 1);
-  buf[sizeof(buf) - 1] = '\0';
-
-  colon = strchr(buf, ':');
-  if (colon) {
-    const struct tm *tm_target = NULL;
-
-    *colon = '\0';
-    if (strcmp(buf, "utc") == 0 || strcmp(buf, "start") == 0) {
-      if (!ctx->begin_parsed)
-        return -1;
-      tm_target = &ctx->begin_tm_utc;
-    } else if (strcmp(buf, "utcend") == 0 || strcmp(buf, "end") == 0) {
-      if (!ctx->end_parsed)
-        return -1;
-      tm_target = &ctx->end_tm_utc;
-    } else if (strcmp(buf, "lutc") == 0 || strcmp(buf, "now") == 0 || strcmp(buf, "timestamp") == 0) {
-      tm_target = now_tm;
-    }
-
-    if (tm_target) {
-      if (format_time_by_pattern(tm_target, colon + 1, use_short, val, val_size) != 0)
-        return -1;
-      return 1;
-    }
+  if (strcmp(pattern, "timestamp") == 0) {
+    snprintf(val, val_size, "%lld", (long long)(is_begin ? ctx->begin_utc : ctx->end_utc));
     return 0;
   }
 
-  if (strcmp(inner, "utc") == 0 || strcmp(inner, "start") == 0) {
-    if (!ctx->begin_parsed || timezone_format_time_iso8601(&ctx->begin_tm_utc, 0, "Z", val, val_size) != 0)
-      return -1;
-    return 1;
-  }
-  if (strcmp(inner, "utcend") == 0 || strcmp(inner, "end") == 0) {
-    if (!ctx->end_parsed || timezone_format_time_iso8601(&ctx->end_tm_utc, 0, "Z", val, val_size) != 0)
-      return -1;
-    return 1;
-  }
-  if (strcmp(inner, "lutc") == 0 || strcmp(inner, "now") == 0) {
-    if (timezone_format_time_iso8601(now_tm, 0, "Z", val, val_size) != 0)
-      return -1;
-    return 1;
-  }
-  if (strcmp(inner, "timestamp") == 0) {
-    if (snprintf(val, val_size, "%lld", (long long)ctx->now_utc) >= (int)val_size)
-      return -1;
-    return 1;
-  }
-  if (strcmp(inner, "duration") == 0) {
-    if (!ctx->begin_parsed || !ctx->end_parsed)
-      return -1;
-    if (snprintf(val, val_size, "%lld", (long long)(ctx->end_utc - ctx->begin_utc)) >= (int)val_size)
-      return -1;
-    return 1;
-  }
-  if (strcmp(inner, "offset") == 0) {
-    if (!ctx->begin_parsed)
-      return -1;
-    if (snprintf(val, val_size, "%lld", (long long)(ctx->now_utc - ctx->begin_utc)) >= (int)val_size)
-      return -1;
-    return 1;
-  }
-
-  {
-    int i;
-
-    for (i = 0; time_components[i].long_name; i++) {
-      const char *name = use_short ? time_components[i].short_name : time_components[i].long_name;
-      if (strcmp(inner, name) == 0) {
-        int comp;
-        int width;
-
-        if (!ctx->begin_parsed)
-          return -1;
-        comp = get_tm_component(&ctx->begin_tm_utc, i);
-        width = (i == 0) ? 4 : 2;
-        if (snprintf(val, val_size, "%0*d", width, comp) >= (int)val_size)
-          return -1;
-        return 1;
-      }
-    }
-  }
-
-  return 0;
+  return format_time_by_pattern(tm, pattern, use_short, val, val_size);
 }
 
-static int render_placeholder(const char *p, int inner_offset, int be_char_offset, int fmt_offset, int use_short,
-                              const seek_parse_result_t *ctx, const struct tm *now_tm, char *output, size_t output_size,
-                              size_t *output_pos) {
-  if (p[inner_offset] == '(' && (p[be_char_offset] == 'b' || p[be_char_offset] == 'e') && p[inner_offset + 2] == ')') {
-    const char *fmt_start = p + fmt_offset;
-    const char *closing = strchr(fmt_start, '}');
+/* Render "keyword" or "keyword:pattern". inner is modified. Returns 1 if
+ * rendered, 0 if inner is not a known placeholder, -1 on error. */
+static int render_keyword(char *inner, int use_short, const seek_parse_result_t *ctx, const struct tm *now_tm,
+                          char *val, size_t val_size) {
+  char *pattern = strchr(inner, ':');
+  const struct tm *tm = now_tm;
+  keyword_t keyword;
+  int rc;
 
-    if (closing) {
-      size_t fmt_len = (size_t)(closing - fmt_start);
-      char fmt[128];
-      char val[128];
+  if (pattern)
+    *pattern++ = '\0';
 
-      if (fmt_len >= sizeof(fmt))
-        return -1;
-      memcpy(fmt, fmt_start, fmt_len);
-      fmt[fmt_len] = '\0';
+  keyword = find_keyword(inner, strlen(inner), use_short);
+  if (keyword == KEYWORD_NONE || (pattern && !keyword_takes_pattern(keyword)))
+    return 0;
 
-      if (render_be_format(fmt, fmt_len, p[be_char_offset] == 'b', use_short, ctx, val, sizeof(val)) != 0)
-        return -1;
-      if (append_output_string(output, output_size, output_pos, val) != 0)
-        return -1;
-      return (int)(closing + 1 - p);
-    }
+  if ((keyword == KEYWORD_END || keyword == KEYWORD_DURATION) && !ctx->end_parsed)
+    return -1;
+  if ((keyword == KEYWORD_BEGIN || keyword == KEYWORD_COMPONENT || keyword == KEYWORD_DURATION ||
+       keyword == KEYWORD_OFFSET) &&
+      !ctx->begin_parsed)
+    return -1;
+
+  if (keyword == KEYWORD_DURATION) {
+    snprintf(val, val_size, "%lld", (long long)(ctx->end_utc - ctx->begin_utc));
+    return 1;
+  }
+  if (keyword == KEYWORD_OFFSET) {
+    snprintf(val, val_size, "%lld", (long long)(ctx->now_utc - ctx->begin_utc));
+    return 1;
+  }
+  if (keyword == KEYWORD_NOW_EPOCH && !pattern) {
+    snprintf(val, val_size, "%lld", (long long)ctx->now_utc);
+    return 1;
   }
 
-  {
-    const char *closing = strchr(p + inner_offset, '}');
+  if (keyword == KEYWORD_BEGIN || keyword == KEYWORD_COMPONENT)
+    tm = &ctx->begin_tm_utc;
+  else if (keyword == KEYWORD_END)
+    tm = &ctx->end_tm_utc;
 
-    if (closing) {
-      size_t inner_len = (size_t)(closing - (p + inner_offset));
-      char inner[128];
-      char val[128];
-      int rc;
+  /* A lone component is a pattern of its own */
+  if (keyword == KEYWORD_COMPONENT)
+    pattern = inner;
 
-      if (inner_len >= sizeof(inner))
-        return -1;
-      memcpy(inner, p + inner_offset, inner_len);
-      inner[inner_len] = '\0';
+  rc = pattern ? format_time_by_pattern(tm, pattern, use_short, val, val_size)
+               : timezone_format_time_iso8601(tm, 0, "Z", val, val_size);
+  return rc == 0 ? 1 : -1;
+}
 
-      rc = render_keyword(inner, use_short, ctx, now_tm, val, sizeof(val));
-      if (rc < 0)
-        return -1;
-      if (rc > 0) {
-        if (append_output_string(output, output_size, output_pos, val) != 0)
-          return -1;
-        return (int)(closing + 1 - p);
-      }
-    }
+/* Render the placeholder whose text starts at inner. Returns the number of
+ * characters consumed from inner up to and including the closing brace, 0 if it
+ * is not a known placeholder, -1 on error. */
+static int render_placeholder(const char *inner_start, int use_short, const seek_parse_result_t *ctx,
+                              const struct tm *now_tm, char *output, size_t output_size, size_t *output_pos) {
+  const char *closing = strchr(inner_start, '}');
+  char inner[128];
+  char val[128];
+
+  if (!closing)
+    return 0;
+  if (copy_template_value(inner, sizeof(inner), inner_start, (size_t)(closing - inner_start)) != 0)
+    return -1;
+
+  if (is_be_placeholder(inner)) {
+    if (render_be_format(inner, use_short, ctx, val, sizeof(val)) != 0)
+      return -1;
+  } else {
+    int rc = render_keyword(inner, use_short, ctx, now_tm, val, sizeof(val));
+    if (rc <= 0)
+      return rc;
   }
 
-  return 0;
+  if (append_output_string(output, output_size, output_pos, val) != 0)
+    return -1;
+  return (int)(closing + 1 - inner_start);
 }
 
 static int render_template_url(const char *url, const seek_parse_result_t *ctx, char *output, size_t output_size) {
   size_t output_pos = 0;
-  const char *p;
+  const char *p = url;
   struct tm now_tm;
+  const struct tm *tmp = gmtime(&ctx->now_utc);
 
-  if (!url || !ctx || !output || output_size == 0)
+  if (!tmp)
     return -1;
+  now_tm = *tmp;
 
   output[0] = '\0';
-  {
-    struct tm *tmp = gmtime(&ctx->now_utc);
-    if (!tmp)
-      return -1;
-    now_tm = *tmp;
-  }
-
-  p = url;
   while (*p) {
-    if (p[0] == '$' && p[1] == '{') {
-      int consumed = render_placeholder(p, 2, 3, 5, 0, ctx, &now_tm, output, output_size, &output_pos);
-      if (consumed < 0)
-        return -1;
-      if (consumed > 0) {
-        p += consumed;
-        continue;
-      }
-    }
+    int dollar = p[0] == '$' && p[1] == '{';
 
-    if (*p == '{' && (p == url || *(p - 1) != '$')) {
-      int consumed = render_placeholder(p, 1, 2, 4, 1, ctx, &now_tm, output, output_size, &output_pos);
+    if (dollar || (*p == '{' && (p == url || p[-1] != '$'))) {
+      const char *inner = p + (dollar ? 2 : 1);
+      int consumed = render_placeholder(inner, !dollar, ctx, &now_tm, output, output_size, &output_pos);
       if (consumed < 0)
         return -1;
       if (consumed > 0) {
-        p += consumed;
+        p = inner + consumed;
         continue;
       }
     }
@@ -818,98 +482,46 @@ static int render_template_url(const char *url, const seek_parse_result_t *ctx, 
 }
 
 int url_template_analyze(const char *url, url_template_analysis_t *analysis) {
-  int path_has_template = 0;
-  int query_has_template = 0;
-  int path_needs_begin = 0;
-  int path_needs_end = 0;
-  int query_needs_begin = 0;
-  int query_needs_end = 0;
-  char path_begin_template[URL_TEMPLATE_FRAGMENT_SIZE];
-  char path_end_template[URL_TEMPLATE_FRAGMENT_SIZE];
-  char query_begin_template[URL_TEMPLATE_FRAGMENT_SIZE];
-  char query_end_template[URL_TEMPLATE_FRAGMENT_SIZE];
-  char query_param_name[128];
-  int query_param_has_range;
-  char explicit_seek_name[128];
+  template_usage_t total = {0};
+  const char *path_end;
 
   if (!url || !analysis)
     return -1;
 
   memset(analysis, 0, sizeof(*analysis));
 
-  if (template_path_requirements(url, &path_has_template, &path_needs_begin, &path_needs_end, path_begin_template,
-                                 sizeof(path_begin_template), path_end_template, sizeof(path_end_template)) != 0)
+  path_end = url + strcspn(url, "?");
+  if (analyze_path(url, path_end, analysis, &total) != 0)
+    return -1;
+  if (*path_end == '?' && analyze_query(path_end + 1, analysis, &total) != 0)
     return -1;
 
-  if (template_query_requirements(url, &query_has_template, &query_needs_begin, &query_needs_end, query_begin_template,
-                                  sizeof(query_begin_template), query_end_template, sizeof(query_end_template),
-                                  query_param_name, sizeof(query_param_name), &query_param_has_range,
-                                  explicit_seek_name, sizeof(explicit_seek_name)) != 0)
-    return -1;
-
-  analysis->has_template = path_has_template || query_has_template;
-  analysis->needs_begin = path_needs_begin || query_needs_begin;
-  analysis->needs_end = path_needs_end || query_needs_end;
-  if (copy_selected_seek_param_name(analysis, query_param_name, query_param_has_range, explicit_seek_name) != 0)
-    return -1;
-
-  if (query_begin_template[0]) {
-    strncpy(analysis->begin_template, query_begin_template, sizeof(analysis->begin_template) - 1);
-    analysis->begin_template[sizeof(analysis->begin_template) - 1] = '\0';
-  } else if (path_begin_template[0]) {
-    strncpy(analysis->begin_template, path_begin_template, sizeof(analysis->begin_template) - 1);
-    analysis->begin_template[sizeof(analysis->begin_template) - 1] = '\0';
-  }
-
-  if (query_end_template[0]) {
-    strncpy(analysis->end_template, query_end_template, sizeof(analysis->end_template) - 1);
-    analysis->end_template[sizeof(analysis->end_template) - 1] = '\0';
-  } else if (path_end_template[0]) {
-    strncpy(analysis->end_template, path_end_template, sizeof(analysis->end_template) - 1);
-    analysis->end_template[sizeof(analysis->end_template) - 1] = '\0';
-  }
-
+  analysis->needs_begin = total.needs_begin;
+  analysis->needs_end = total.needs_end;
   return 0;
 }
 
 int url_template_has_placeholders(const char *url) {
-  const char *p;
-
   if (!url)
     return 0;
 
-  /* Quick scan for ${...} patterns */
+  /* Any ${...} counts, known or not */
   if (strstr(url, "${"))
     return 1;
 
-  /* Check for known simple placeholders */
-  static const char *tokens[] = {"{utc}",    "{start}", "{lutc}",      "{end}", "{duration}", "{offset}",
-                                 "{utcend}", "{now}",   "{timestamp}", "{Y}",   "{m}",        "{d}",
-                                 "{H}",      "{M}",     "{S}",         NULL};
-  for (int i = 0; tokens[i]; i++) {
-    if (strstr(url, tokens[i]))
-      return 1;
-  }
+  for (const char *p = url; (p = strchr(p, '{')) != NULL;) {
+    size_t name_len;
+    keyword_t keyword;
 
-  /* Check for {(b)...} or {(e)...} without $ prefix */
-  p = url;
-  while ((p = strstr(p, "{(")) != NULL) {
-    if (p == url || *(p - 1) != '$') {
-      if ((p[2] == 'b' || p[2] == 'e') && p[3] == ')')
-        return 1;
-    }
     p++;
-  }
+    if (is_be_placeholder(p))
+      return 1;
 
-  /* Check for {keyword:FORMAT} patterns */
-  static const char *keyword_prefixes[] = {
-      "{utc:", "{start:", "{lutc:", "{end:", "{utcend:", "{now:", "{timestamp:", NULL};
-  for (int i = 0; keyword_prefixes[i]; i++) {
-    const char *found = strstr(url, keyword_prefixes[i]);
-    if (found && (found == url || *(found - 1) != '$')) {
-      if (strchr(found + 1, '}'))
-        return 1;
-    }
+    name_len = strcspn(p, ":}");
+    keyword = find_keyword(p, name_len, 1);
+    if (keyword != KEYWORD_NONE &&
+        (p[name_len] == '}' || (p[name_len] == ':' && keyword_takes_pattern(keyword) && strchr(p, '}'))))
+      return 1;
   }
 
   return 0;

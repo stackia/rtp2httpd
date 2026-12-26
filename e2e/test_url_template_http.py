@@ -1260,3 +1260,74 @@ class TestHTTPQueryAppendTimezoneAndFormat:
             )
         finally:
             upstream.stop()
+
+
+@pytest.mark.http_proxy
+class TestHTTPSeekValueValidation:
+    """Seek values that cannot be interpreted, and how the seek parameter is found."""
+
+    @pytest.mark.parametrize(
+        "playseek",
+        [
+            pytest.param("20241301120000-20240101130000", id="month-13"),
+            pytest.param("20240132120000-20240201130000", id="january-32"),
+        ],
+    )
+    def test_out_of_range_date_is_not_rolled_over(self, shared_r2h, playseek):
+        """An impossible date must not reach the upstream as a different, valid date."""
+        upstream = _make_upstream()
+        upstream.start()
+        try:
+            url = f"/http/127.0.0.1:{upstream.port}/${{(b)yyyyMMddHHmmss}}/file.ts?playseek={playseek}"
+            status, _, _ = http_get("127.0.0.1", shared_r2h.port, url, timeout=_TIMEOUT)
+            assert status == 503
+            assert upstream.requests_log == []
+        finally:
+            upstream.stop()
+
+    @pytest.mark.parametrize(
+        "playseek, expected",
+        [
+            pytest.param("2024-1-1T12:0:0Z", "2024-01-01T12:01:00Z", id="utc"),
+            pytest.param("2024-1-1T1:2:3%2B08:00", "2024-01-01T01:03:03+08:00", id="offset"),
+        ],
+    )
+    def test_unpadded_iso8601_keeps_its_zone(self, shared_r2h, playseek, expected):
+        """The zone suffix is found right after the time, whatever the width of its fields."""
+        upstream = _make_upstream("/file.ts")
+        upstream.start()
+        try:
+            url = f"/http/127.0.0.1:{upstream.port}/file.ts?playseek={playseek}&r2h-seek-offset=60&r2h-seek-tz=UTC-5"
+            http_get("127.0.0.1", shared_r2h.port, url, timeout=_TIMEOUT)
+            assert _extract_query_param(_get_upstream_path(upstream), "playseek") == expected
+        finally:
+            upstream.stop()
+
+    def test_undecodable_seek_value_rejected(self, shared_r2h):
+        """A broken percent-escape is refused, as it is for RTSP services."""
+        upstream = _make_upstream("/file.ts")
+        upstream.start()
+        try:
+            url = f"/http/127.0.0.1:{upstream.port}/file.ts?playseek=%zz"
+            status, _, _ = http_get("127.0.0.1", shared_r2h.port, url, timeout=_TIMEOUT)
+            assert status == 404
+            assert upstream.requests_log == []
+        finally:
+            upstream.stop()
+
+    @pytest.mark.parametrize("name", ["playseek", "tvdr"])
+    def test_seek_param_found_after_lookalike(self, shared_r2h, name):
+        """A parameter whose name merely ends in the seek name does not hide the real one."""
+        upstream = _make_upstream("/file.ts")
+        upstream.start()
+        try:
+            url = (
+                f"/http/127.0.0.1:{upstream.port}/file.ts?x{name}=1&{name}=20240101120000-20240101130000"
+                "&r2h-seek-tz=UTC%2B8"
+            )
+            http_get("127.0.0.1", shared_r2h.port, url, timeout=_TIMEOUT)
+            path = _get_upstream_path(upstream)
+            assert _extract_query_param(path, name) == "20240101040000-20240101050000"
+            assert _extract_query_param(path, f"x{name}") == "1"
+        finally:
+            upstream.stop()

@@ -39,7 +39,6 @@ typedef struct seek_parse_result_s {
 #endif
 
 struct url_template_analysis_s {
-  int has_template;
   int needs_begin;
   int needs_end;
   char begin_template[URL_TEMPLATE_FRAGMENT_SIZE];
