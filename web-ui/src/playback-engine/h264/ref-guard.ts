@@ -796,8 +796,15 @@ export class H264ReferenceGuard {
         return false;
       }
       const available = this.countReferences(field);
-      if (h.numRefIdxActive[0] > available || h.numRefIdxActive[1] > available) {
-        return false; // "Missing reference picture"
+      for (const list of [0, 1] as const) {
+        const active = h.numRefIdxActive[list];
+        const ops = h.rplm[list];
+        // FFmpeg's default list holds at most one entry per reference. Modified
+        // lists may repeat a reference to fill more active slots, but then the
+        // modifications must cover every slot or some are left empty.
+        if ((ops && ops.length > active) || (active > available && (ops === null || ops.length < active))) {
+          return false; // "Missing reference picture"
+        }
       }
       const l0 = this.remapRplm(h.rplm[0], ctx);
       const l1 = this.remapRplm(h.rplm[1], ctx);
@@ -957,10 +964,10 @@ export class H264ReferenceGuard {
       }
       const targetDec = this.decoderPicNum(target.pic, target.parity, ctx);
       const diff = op.idc === 0 ? mod(predDec - targetDec, ctx.maxPicNum) : mod(targetDec - predDec, ctx.maxPicNum);
-      if (diff === 0) {
-        return undefined;
-      }
-      out.push({ idc: op.idc, value: diff - 1 });
+      // A zero difference repeats the current prediction (valid duplicate
+      // reference); encode one full PicNum wrap so the syntax value stays
+      // non-negative.
+      out.push({ idc: op.idc, value: diff === 0 ? ctx.maxPicNum - 1 : diff - 1 });
       predDec = targetDec;
     }
     return out;
