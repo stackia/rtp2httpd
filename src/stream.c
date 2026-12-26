@@ -490,7 +490,7 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
     logger(LOG_ERROR, "RTSP: Failed to resolve upstream URL");
     return -1;
   }
-  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url, NULL, NULL) < 0) {
+  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url) < 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse URL");
     return -1;
   }

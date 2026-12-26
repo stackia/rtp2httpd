@@ -8,18 +8,17 @@
 #include "platform_compat.h"
 #include "poller.h"
 #include "rtp.h"
+#include "service.h"
 #include "status.h"
 #include "stream.h"
 #include "utils.h"
 #include "vendor/md5/md5.h"
 #include "worker.h"
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
-#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +34,7 @@
 /* RTSP version and user agent */
 #define RTSP_VERSION "RTSP/1.0"
 static const char rtsp_default_user_agent[] = "rtp2httpd/" VERSION;
+#define RTSP_DEFAULT_PORT 554
 #define RTSP_MAX_REDIRECTS 5
 #define RTSP_KEEPALIVE_INTERVAL_MS 30000
 
@@ -60,22 +60,17 @@ static int rtsp_try_receive_response(rtsp_session_t *session);
 static int rtsp_parse_response_header(rtsp_session_t *session, const char *response, size_t response_buflen,
                                       size_t *response_offset, size_t *response_len, struct phr_header *headers,
                                       size_t *num_headers);
+static int rtsp_state_machine_advance(rtsp_session_t *session);
 static int rtsp_setup_udp_sockets(rtsp_session_t *session);
 static void rtsp_close_udp_sockets(rtsp_session_t *session, const char *reason);
 static void rtsp_parse_transport_header(rtsp_session_t *session, const char *transport);
 static void rtsp_send_udp_nat_probe(rtsp_session_t *session);
-static int rtsp_capture_control_endpoints(rtsp_session_t *session);
 static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t *conn);
+static int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, connection_t *conn);
 static int rtsp_handle_redirect(rtsp_session_t *session, const char *location);
 static void rtsp_parse_describe_sdp(rtsp_session_t *session, const struct phr_header *headers, size_t num_headers,
                                     const char *sdp_body);
 static void rtsp_parse_play_metadata(rtsp_session_t *session, const struct phr_header *headers, size_t num_headers);
-static int rtsp_initiate_teardown(rtsp_session_t *session);
-static int rtsp_reconnect_for_teardown(rtsp_session_t *session);
-static int rtsp_base64_encode(const uint8_t *input, size_t input_len, char *output, size_t output_size);
-static int rtsp_parse_www_authenticate(rtsp_session_t *session, const char *www_auth_header);
-static int rtsp_build_basic_auth_header(rtsp_session_t *session, char *output, size_t output_size);
-static int rtsp_handle_terminal_socket_event(rtsp_session_t *session, uint32_t events);
 
 /**
  * Return the metadata block this session should update, or NULL when there is
@@ -123,89 +118,41 @@ static int rtsp_base64_encode(const uint8_t *input, size_t input_len, char *outp
   return (int)required;
 }
 
+/* Copy the value of a quoted parameter, e.g. prefix `realm="`. The output is
+ * left unchanged when the parameter is missing or does not fit. */
+static void rtsp_copy_quoted_param(const char *header, const char *prefix, char *out, size_t out_size) {
+  const char *start = strcasestr(header, prefix);
+  if (!start)
+    return;
+  start += strlen(prefix);
+
+  const char *end = strchr(start, '"');
+  if (end && (size_t)(end - start) < out_size)
+    snprintf(out, out_size, "%.*s", (int)(end - start), start);
+}
+
 /*
  * Parse WWW-Authenticate header to extract authentication parameters
  * Supports both Basic and Digest authentication
  */
-static int rtsp_parse_www_authenticate(rtsp_session_t *session, const char *www_auth_header) {
-  if (!session || !www_auth_header)
-    return -1;
-
-  /* Check if it's Basic auth */
-  if (strncasecmp(www_auth_header, "Basic", 5) == 0) {
+static int rtsp_parse_www_authenticate(rtsp_session_t *session, const char *header) {
+  if (strncasecmp(header, "Basic", 5) == 0) {
     session->auth_type = RTSP_AUTH_BASIC;
     logger(LOG_DEBUG, "RTSP: Server requires Basic authentication");
-
-    /* Extract realm if present */
-    const char *realm_start = strcasestr(www_auth_header, "realm=\"");
-    if (realm_start) {
-      realm_start += 7; /* Skip 'realm="' */
-      const char *realm_end = strchr(realm_start, '"');
-      if (realm_end) {
-        size_t realm_len = realm_end - realm_start;
-        if (realm_len < sizeof(session->auth_realm)) {
-          memcpy(session->auth_realm, realm_start, realm_len);
-          session->auth_realm[realm_len] = '\0';
-          logger(LOG_DEBUG, "RTSP: Basic realm: %s", session->auth_realm);
-        }
-      }
-    }
     return 0;
   }
 
-  /* Check if it's Digest auth */
-  if (strncasecmp(www_auth_header, "Digest", 6) == 0) {
+  if (strncasecmp(header, "Digest", 6) == 0) {
     session->auth_type = RTSP_AUTH_DIGEST;
-    logger(LOG_DEBUG, "RTSP: Server requires Digest authentication");
-
-    /* Extract realm */
-    const char *realm_start = strcasestr(www_auth_header, "realm=\"");
-    if (realm_start) {
-      realm_start += 7; /* Skip 'realm="' */
-      const char *realm_end = strchr(realm_start, '"');
-      if (realm_end) {
-        size_t realm_len = realm_end - realm_start;
-        if (realm_len < sizeof(session->auth_realm)) {
-          memcpy(session->auth_realm, realm_start, realm_len);
-          session->auth_realm[realm_len] = '\0';
-        }
-      }
-    }
-
-    /* Extract nonce */
-    const char *nonce_start = strcasestr(www_auth_header, "nonce=\"");
-    if (nonce_start) {
-      nonce_start += 7; /* Skip 'nonce="' */
-      const char *nonce_end = strchr(nonce_start, '"');
-      if (nonce_end) {
-        size_t nonce_len = nonce_end - nonce_start;
-        if (nonce_len < sizeof(session->auth_nonce)) {
-          memcpy(session->auth_nonce, nonce_start, nonce_len);
-          session->auth_nonce[nonce_len] = '\0';
-        }
-      }
-    }
-
-    /* Extract opaque (optional) */
-    const char *opaque_start = strcasestr(www_auth_header, "opaque=\"");
-    if (opaque_start) {
-      opaque_start += 8; /* Skip 'opaque="' */
-      const char *opaque_end = strchr(opaque_start, '"');
-      if (opaque_end) {
-        size_t opaque_len = opaque_end - opaque_start;
-        if (opaque_len < sizeof(session->auth_opaque)) {
-          memcpy(session->auth_opaque, opaque_start, opaque_len);
-          session->auth_opaque[opaque_len] = '\0';
-        }
-      }
-    }
-
-    logger(LOG_DEBUG, "RTSP: Digest realm=%s, nonce=%s", session->auth_realm, session->auth_nonce);
-
+    rtsp_copy_quoted_param(header, "realm=\"", session->auth_realm, sizeof(session->auth_realm));
+    rtsp_copy_quoted_param(header, "nonce=\"", session->auth_nonce, sizeof(session->auth_nonce));
+    rtsp_copy_quoted_param(header, "opaque=\"", session->auth_opaque, sizeof(session->auth_opaque));
+    logger(LOG_DEBUG, "RTSP: Server requires Digest authentication, realm=%s, nonce=%s", session->auth_realm,
+           session->auth_nonce);
     return 0;
   }
 
-  logger(LOG_ERROR, "RTSP: Unsupported authentication type: %s", www_auth_header);
+  logger(LOG_ERROR, "RTSP: Unsupported authentication type: %s", header);
   return -1;
 }
 
@@ -268,7 +215,7 @@ static int rtsp_build_basic_auth_header(rtsp_session_t *session, char *output, s
 }
 
 void rtsp_session_init(rtsp_session_t *session) {
-  memset(session, 0, sizeof(rtsp_session_t));
+  memset(session, 0, sizeof(*session));
   session->initialized = 1;
   session->state = RTSP_STATE_INIT;
   session->socket = -1;
@@ -277,61 +224,31 @@ void rtsp_session_init(rtsp_session_t *session) {
   session->rtp_socket = -1;
   session->rtcp_socket = -1;
   session->cseq = 1;
-  session->server_port = 554; /* Default RTSP port */
+  session->server_port = RTSP_DEFAULT_PORT;
   session->upstream_family = AF_INET;
-  session->redirect_count = 0;
-  session->r2h_start[0] = '\0';
-  session->playseek_range_start[0] = '\0';
-  session->use_playseek_range = 0;
-  session->r2h_duration = 0;
   session->r2h_duration_value = -1;
-  session->metadata_probe = 0;
-  session->peer_closed = 0;
-  session->connect_generation = 0;
-  session->control_local_ip4.s_addr = INADDR_ANY;
-  session->control_peer_ip4.s_addr = INADDR_ANY;
-  session->control_local_ip[0] = '\0';
-  session->control_local_port = 0;
-  session->control_endpoints_valid = 0;
-  session->zte_nat_active = 0;
-  session->describe_waiting_for_stun = 0;
 
-  /* Initialize transport parameters - mode will be negotiated during SETUP */
-  session->transport_mode = RTSP_TRANSPORT_TCP;    /* Default preference */
-  session->transport_protocol = RTSP_PROTOCOL_RTP; /* Default protocol */
+  /* Preferences until SETUP negotiates the transport */
+  session->transport_mode = RTSP_TRANSPORT_TCP;
+  session->transport_protocol = RTSP_PROTOCOL_RTP;
   session->rtp_channel = 0;
   session->rtcp_channel = 1;
 
-  /* Initialize authentication state */
-  session->auth_type = RTSP_AUTH_NONE;
-  session->auth_retry_count = 0;
+  session->use_get_parameter = 1;
+}
 
-  /* Initialize statistics */
-  session->packets_dropped = 0;
+/* Update control socket interest: always readable and hangup, writable only
+ * while a request is waiting to be sent */
+static int rtsp_poll_control(rtsp_session_t *session, int want_write) {
+  uint32_t events = POLLER_IN | POLLER_HUP | POLLER_ERR | POLLER_RDHUP;
 
-  /* Initialize cleanup state */
-  session->cleanup_done = 0;
-
-  /* Initialize non-blocking I/O state */
-  session->pending_request_len = 0;
-  session->pending_request_sent = 0;
-  session->response_buffer_pos = 0;
-  session->awaiting_response = 0;
-
-  /* Initialize keepalive state */
-  session->keepalive_interval_ms = 0;
-  session->last_keepalive_ms = 0;
-  session->keepalive_pending = 0;
-  session->awaiting_keepalive_response = 0;
-  session->use_get_parameter = 1; /* Start with GET_PARAMETER, fallback to OPTIONS if not supported */
-
-  /* Initialize teardown state */
-  session->teardown_requested = 0;
-  session->teardown_reconnect_done = 0;
-  session->state_before_teardown = RTSP_STATE_INIT;
-
-  /* Initialize flow control state (TCP transport only) */
-  session->upstream_paused = 0;
+  if (want_write)
+    events |= POLLER_OUT;
+  if (poller_mod(session->epoll_fd, session->socket, events) < 0) {
+    logger(LOG_ERROR, "RTSP: Failed to modify control socket poller events: %s", strerror(errno));
+    return -1;
+  }
+  return 0;
 }
 
 /* Pause/resume are flag-only.  We deliberately avoid `poller_mod` because on
@@ -401,7 +318,6 @@ static void rtsp_session_set_state(rtsp_session_t *session, rtsp_state_t new_sta
       [RTSP_STATE_SENDING_TEARDOWN] = CLIENT_STATE_RTSP_SENDING_TEARDOWN,
       [RTSP_STATE_AWAITING_TEARDOWN] = CLIENT_STATE_RTSP_AWAITING_TEARDOWN,
       [RTSP_STATE_TEARDOWN_COMPLETE] = CLIENT_STATE_RTSP_TEARDOWN_COMPLETE,
-      [RTSP_STATE_PAUSED] = CLIENT_STATE_RTSP_PAUSED,
       [RTSP_STATE_ERROR] = CLIENT_STATE_ERROR};
 
   if (session->state == new_state) {
@@ -416,306 +332,106 @@ static void rtsp_session_set_state(rtsp_session_t *session, rtsp_state_t new_sta
     status_update_client_state(session->status_index, rtsp_to_client_state[new_state]);
   }
 
-  /* Auto-cleanup on ERROR state transition (if not already done) */
-  if (new_state == RTSP_STATE_ERROR && !session->cleanup_done) {
+  /* ERROR is only ever reported to the client status: cleanup returns the
+   * session to INIT right away */
+  if (new_state == RTSP_STATE_ERROR) {
     logger(LOG_DEBUG, "RTSP: Auto-cleanup triggered on ERROR state");
     rtsp_force_cleanup(session);
   }
 }
 
-int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url, const char *fallback_username,
-                          const char *fallback_password) {
-  char url_copy[RTSP_URL_COPY_SIZE];
-  char host_buffer[RTSP_SERVER_HOST_SIZE];
-  char decoded_user[RTSP_CREDENTIAL_SIZE];
-  char decoded_pass[RTSP_CREDENTIAL_SIZE];
-  char *authority;
-  char *path_start;
+static int rtsp_decode_credential(char *encoded, char *out, size_t out_size) {
+  if (http_url_decode(encoded) != 0 || strlen(encoded) >= out_size)
+    return -1;
+  snprintf(out, out_size, "%s", encoded);
+  return 0;
+}
+
+int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url) {
+  char authority[RTSP_URL_COPY_SIZE];
+  char url_authority[RTSP_SERVER_HOST_SIZE + 16];
+  char value[RTSP_TIME_STRING_SIZE];
+  const char *url;
+  const char *path;
   char *hostport;
-  char *userinfo;
-  char *port_str = NULL;
-  char fallback_user_copy[RTSP_CREDENTIAL_SIZE];
-  char fallback_pass_copy[RTSP_CREDENTIAL_SIZE];
-  const char *fallback_user_source = NULL;
-  const char *fallback_pass_source = NULL;
-  /* Check for NULL parameters */
-  if (!session || !rtsp_url) {
-    logger(LOG_ERROR, "RTSP: Invalid parameters to rtsp_parse_server_url");
+  char *at_sign;
+  char *query;
+  size_t host_len;
+  int len;
+
+  if (strncmp(rtsp_url, "rtsp://", 7) != 0) {
+    logger(LOG_ERROR, "RTSP: Invalid URL format, must start with rtsp://: %s", rtsp_url);
     return -1;
   }
 
-  /* Copy URL to avoid modifying original */
-  strncpy(url_copy, rtsp_url, sizeof(url_copy) - 1);
-  url_copy[sizeof(url_copy) - 1] = '\0';
-
-  if (fallback_username) {
-    strncpy(fallback_user_copy, fallback_username, sizeof(fallback_user_copy) - 1);
-    fallback_user_copy[sizeof(fallback_user_copy) - 1] = '\0';
-    fallback_user_source = fallback_user_copy;
-
-    if (fallback_password) {
-      strncpy(fallback_pass_copy, fallback_password, sizeof(fallback_pass_copy) - 1);
-      fallback_pass_copy[sizeof(fallback_pass_copy) - 1] = '\0';
-      fallback_pass_source = fallback_pass_copy;
-    } else {
-      fallback_pass_copy[0] = '\0';
-      fallback_pass_source = fallback_pass_copy;
-    }
-  }
-
-  session->username[0] = '\0';
-  session->password[0] = '\0';
-
-  if (fallback_user_source) {
-    strncpy(session->username, fallback_user_source, sizeof(session->username) - 1);
-    session->username[sizeof(session->username) - 1] = '\0';
-
-    if (fallback_pass_source) {
-      strncpy(session->password, fallback_pass_source, sizeof(session->password) - 1);
-      session->password[sizeof(session->password) - 1] = '\0';
-    } else {
-      session->password[0] = '\0';
-    }
-  }
-
-  /* Parse rtsp://host:port/path?query format */
-  if (strncmp(url_copy, "rtsp://", 7) != 0) {
-    logger(LOG_DEBUG, "RTSP: Invalid URL format, must start with rtsp://: %s", rtsp_url);
+  /* Split into [user[:password]@]host[:port] and /path?query */
+  url = rtsp_url + 7;
+  path = url + strcspn(url, "/");
+  len = snprintf(authority, sizeof(authority), "%.*s", (int)(path - url), url);
+  if (len < 0 || (size_t)len >= sizeof(authority)) {
+    logger(LOG_ERROR, "RTSP: URL too long");
     return -1;
   }
 
-  authority = url_copy + 7;
-  if (*authority == '\0') {
-    logger(LOG_ERROR, "RTSP: No hostname specified in URL");
-    return -1;
-  }
-
-  path_start = strchr(authority, '/');
-  if (path_start) {
-    *path_start = '\0';
-  }
-
-  userinfo = NULL;
   hostport = authority;
-  char *at_sign = strrchr(authority, '@');
+  at_sign = strrchr(authority, '@');
   if (at_sign) {
+    char *password;
+
     *at_sign = '\0';
-    userinfo = authority;
     hostport = at_sign + 1;
-    if (*hostport == '\0') {
-      logger(LOG_ERROR, "RTSP: Host missing after credentials in URL");
+    password = strchr(authority, ':');
+    if (password)
+      *password++ = '\0';
+
+    session->password[0] = '\0';
+    if (rtsp_decode_credential(authority, session->username, sizeof(session->username)) < 0 ||
+        (password && rtsp_decode_credential(password, session->password, sizeof(session->password)) < 0)) {
+      logger(LOG_ERROR, "RTSP: Invalid or too long credentials in URL");
       return -1;
     }
   }
 
-  if (hostport[0] == '\0') {
-    logger(LOG_ERROR, "RTSP: Missing host in URL");
+  /* The path may be missing altogether: rtsp://host:554?query */
+  host_len = strcspn(hostport, "?");
+  if (hostport[host_len] != '\0') {
+    path = url + (hostport - authority) + host_len;
+    hostport[host_len] = '\0';
+  }
+
+  session->server_port = RTSP_DEFAULT_PORT;
+  if (parse_host_port(hostport, session->server_host, sizeof(session->server_host), &session->server_port) < 0) {
+    logger(LOG_ERROR, "RTSP: Invalid host or port in URL: %s", hostport);
     return -1;
   }
 
-  if (hostport[0] == '[') {
-    char *closing = strchr(hostport, ']');
-    if (!closing) {
-      logger(LOG_ERROR, "RTSP: Invalid IPv6 literal in URL");
-      return -1;
-    }
-    size_t host_len = (size_t)(closing - hostport - 1);
-    if (host_len >= sizeof(host_buffer)) {
-      logger(LOG_ERROR, "RTSP: Hostname too long");
-      return -1;
-    }
-    memcpy(host_buffer, hostport + 1, host_len);
-    host_buffer[host_len] = '\0';
-
-    if (*(closing + 1) == ':') {
-      port_str = closing + 2;
-    }
-    hostport = host_buffer;
-  } else {
-    char *colon = strrchr(hostport, ':');
-    if (colon) {
-      *colon = '\0';
-      port_str = colon + 1;
-    }
-  }
-
-  if (strlen(hostport) >= sizeof(session->server_host)) {
-    logger(LOG_ERROR, "RTSP: Hostname too long");
+  len = snprintf(session->server_path, sizeof(session->server_path), "%s%s", *path == '/' ? "" : "/", path);
+  if (len < 0 || (size_t)len >= sizeof(session->server_path)) {
+    logger(LOG_ERROR, "RTSP: URL too long");
     return -1;
   }
-  strncpy(session->server_host, hostport, sizeof(session->server_host) - 1);
-  session->server_host[sizeof(session->server_host) - 1] = '\0';
 
-  if (port_str && *port_str) {
-    session->server_port = atoi(port_str);
-  } else {
-    session->server_port = 554;
+  query = strchr(session->server_path, '?');
+  if (session->r2h_start[0] == '\0' && service_extract_query_param(&query, "r2h-start", value, sizeof(value)) == 1) {
+    snprintf(session->r2h_start, sizeof(session->r2h_start), "%s", value);
+    logger(LOG_DEBUG, "RTSP: Found r2h-start parameter: %s", session->r2h_start);
   }
-
-  if (userinfo) {
-    char *password_part = strchr(userinfo, ':');
-    char *user_part = userinfo;
-    char *pass_part = NULL;
-
-    if (password_part) {
-      *password_part = '\0';
-      pass_part = password_part + 1;
-    }
-
-    if (http_url_decode(user_part) != 0) {
-      logger(LOG_ERROR, "RTSP: Failed to decode username in URL");
-      return -1;
-    }
-    if (strlen(user_part) >= sizeof(decoded_user)) {
-      logger(LOG_ERROR, "RTSP: Decoded username too long");
-      return -1;
-    }
-    strncpy(decoded_user, user_part, sizeof(decoded_user) - 1);
-    decoded_user[sizeof(decoded_user) - 1] = '\0';
-
-    if (pass_part) {
-      if (http_url_decode(pass_part) != 0) {
-        logger(LOG_ERROR, "RTSP: Failed to decode password in URL");
-        return -1;
-      }
-      if (strlen(pass_part) >= sizeof(decoded_pass)) {
-        logger(LOG_ERROR, "RTSP: Decoded password too long");
-        return -1;
-      }
-      strncpy(decoded_pass, pass_part, sizeof(decoded_pass) - 1);
-      decoded_pass[sizeof(decoded_pass) - 1] = '\0';
-    } else {
-      decoded_pass[0] = '\0';
-    }
-
-    strncpy(session->username, decoded_user, sizeof(session->username) - 1);
-    session->username[sizeof(session->username) - 1] = '\0';
-    strncpy(session->password, decoded_pass, sizeof(session->password) - 1);
-    session->password[sizeof(session->password) - 1] = '\0';
-  }
-
-  if (path_start) {
-    *path_start = '/';
-
-    char *query_start = strstr(path_start, "?");
-    if (session->r2h_start[0] == '\0' && query_start) {
-      /* Extract r2h-start parameter if present */
-      char *r2h_start = strstr(query_start, "r2h-start=");
-
-      /* Check if at parameter boundary */
-      if (r2h_start && (r2h_start == query_start + 1 || *(r2h_start - 1) == '&')) {
-        /* Extract value */
-        char *value_start = r2h_start + 10; /* Skip "r2h-start=" */
-        char *value_end = strchr(value_start, '&');
-        if (!value_end) {
-          value_end = value_start + strlen(value_start);
-        }
-
-        size_t value_len = value_end - value_start;
-        char *start_str = malloc(value_len + 1);
-        if (start_str) {
-          strncpy(start_str, value_start, value_len);
-          start_str[value_len] = '\0';
-
-          /* URL decode */
-          if (http_url_decode(start_str) == 0) {
-            snprintf(session->r2h_start, sizeof(session->r2h_start), "%s", start_str);
-            logger(LOG_DEBUG, "Found r2h-start parameter: %s", session->r2h_start);
-          } else {
-            logger(LOG_ERROR, "Failed to decode r2h-start parameter");
-          }
-
-          free(start_str);
-        }
-
-        /* Remove r2h-start parameter from URL */
-        char *param_start = (r2h_start > query_start + 1) ? (r2h_start - 1) : r2h_start;
-        if (r2h_start == query_start + 1) {
-          if (*value_end == '&') {
-            memmove(query_start + 1, value_end + 1, strlen(value_end + 1) + 1);
-          } else {
-            *query_start = '\0';
-            query_start = NULL;
-          }
-        } else {
-          if (*value_end == '&') {
-            memmove(param_start, value_end, strlen(value_end) + 1);
-          } else {
-            *param_start = '\0';
-          }
-        }
-      }
-    }
-
-    if (!session->r2h_duration && query_start) {
-      /* Extract r2h-duration parameter if present */
-      char *r2h_duration = strstr(query_start, "r2h-duration=");
-
-      /* Check if at parameter boundary */
-      if (r2h_duration && (r2h_duration == query_start + 1 || *(r2h_duration - 1) == '&')) {
-        /* Extract value */
-        char *value_start = r2h_duration + 13; /* Skip "r2h-start=" */
-        char *value_end = strchr(value_start, '&');
-        if (!value_end) {
-          value_end = value_start + strlen(value_start);
-        }
-        size_t value_len = value_end - value_start;
-        char *duration_str = malloc(value_len + 1);
-        if (duration_str) {
-          strncpy(duration_str, value_start, value_len);
-          duration_str[value_len] = '\0';
-          if (strcmp(duration_str, "1") == 0) {
-            session->r2h_duration = 1;
-            logger(LOG_INFO,
-                   "Duration request detected via query "
-                   "parameter(r2h-duration) for URL: %s",
-                   rtsp_url);
-          }
-          free(duration_str);
-        }
-
-        /* Remove r2h-duration parameter from URL */
-        char *param_start = (r2h_duration > query_start + 1) ? (r2h_duration - 1) : r2h_duration;
-        if (r2h_duration == query_start + 1) {
-          if (*value_end == '&') {
-            memmove(query_start + 1, value_end + 1, strlen(value_end + 1) + 1);
-          } else {
-            *query_start = '\0';
-            query_start = NULL;
-          }
-        } else {
-          if (*value_end == '&') {
-            memmove(param_start, value_end, strlen(value_end) + 1);
-          } else {
-            *param_start = '\0';
-          }
-        }
-      }
-    }
-  }
-
-  /* Extract path and query string (playseek already removed by http.c) */
-  if (path_start) {
-    strncpy(session->server_path, path_start, sizeof(session->server_path) - 1);
-    session->server_path[sizeof(session->server_path) - 1] = '\0';
-  } else {
-    strcpy(session->server_path, "/");
+  if (!session->r2h_duration && service_extract_query_param(&query, "r2h-duration", value, sizeof(value)) == 1 &&
+      strcmp(value, "1") == 0) {
+    session->r2h_duration = 1;
+    logger(LOG_INFO, "RTSP: Duration request detected via query parameter(r2h-duration) for URL: %s", rtsp_url);
   }
 
   /* Build server_url without credentials (for RTSP requests and Digest auth).
-   * IPv6 hosts are bracketed; default port 554 is omitted. */
-  char url_authority[RTSP_SERVER_HOST_SIZE + 16];
-  if (format_host_port_for_url(session->server_host, session->server_port, 554, url_authority, sizeof(url_authority)) <
-      0) {
+   * IPv6 hosts are bracketed; the default port is omitted. */
+  if (format_host_port_for_url(session->server_host, session->server_port, RTSP_DEFAULT_PORT, url_authority,
+                               sizeof(url_authority)) < 0) {
     logger(LOG_ERROR, "RTSP: Server authority too long");
     return -1;
   }
-
-  int url_len =
-      snprintf(session->server_url, sizeof(session->server_url), "rtsp://%s%s", url_authority, session->server_path);
-
-  if (url_len >= (int)sizeof(session->server_url)) {
-    logger(LOG_ERROR, "RTSP: Server URL too long, truncated");
+  len = snprintf(session->server_url, sizeof(session->server_url), "rtsp://%s%s", url_authority, session->server_path);
+  if (len < 0 || (size_t)len >= sizeof(session->server_url)) {
+    logger(LOG_ERROR, "RTSP: Server URL too long");
     return -1;
   }
 
@@ -893,10 +609,7 @@ static int rtsp_handle_terminal_socket_event(rtsp_session_t *session, uint32_t e
   if (session->state == RTSP_STATE_PLAYING) {
     logger(LOG_INFO, "RTSP: Upstream closed during PLAYING, draining client");
     rtsp_force_cleanup(session);
-    if (session->conn && session->conn->state != CONN_CLOSING) {
-      session->conn->state = CONN_CLOSING;
-      connection_schedule_write(session->conn);
-    }
+    connection_begin_drain_close(session->conn);
     return STREAM_EVENT_OK;
   }
 
@@ -923,16 +636,6 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
     logger(LOG_INFO, "RTSP: Connected to %s:%d", session->server_host, session->server_port);
     rtsp_capture_control_endpoints(session);
 
-    /* Update poller to monitor both read and write */
-    if (session->epoll_fd >= 0) {
-      if (poller_mod(session->epoll_fd, session->socket,
-                     POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-        logger(LOG_ERROR, "RTSP: Failed to modify socket poller events: %s", strerror(errno));
-        rtsp_session_set_state(session, RTSP_STATE_ERROR);
-        return -1;
-      }
-    }
-
     /* Determine next state based on whether this is initial connect or
      * reconnect */
     if (session->state == RTSP_STATE_RECONNECTING) {
@@ -943,7 +646,7 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
       rtsp_session_set_state(session, RTSP_STATE_CONNECTED);
     }
 
-    /* Advance state machine to prepare next request (DESCRIBE or TEARDOWN) */
+    /* Advance state machine to prepare next request (OPTIONS or TEARDOWN) */
     result = rtsp_state_machine_advance(session);
     if (result < 0) {
       if (result == -2)
@@ -976,20 +679,10 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
         return -1;
       }
 
-      /* If send completed, switch to waiting for response and stop monitoring
-       * POLLER_OUT */
-      if (session->pending_request_sent >= session->pending_request_len) {
-        session->awaiting_response = 1;
-
-        /* Modify poller to only monitor POLLER_IN to avoid busy loop */
-        if (session->epoll_fd >= 0) {
-          if (poller_mod(session->epoll_fd, session->socket, POLLER_IN | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-            logger(LOG_ERROR, "RTSP: Failed to modify poller events: %s", strerror(errno));
-            rtsp_session_set_state(session, RTSP_STATE_ERROR);
-            return -1;
-          }
-        }
-        logger(LOG_DEBUG, "RTSP: Request sent completely, waiting for response");
+      /* Stop monitoring POLLER_OUT once the request is out */
+      if (session->pending_request_len == 0 && rtsp_poll_control(session, 0) < 0) {
+        rtsp_session_set_state(session, RTSP_STATE_ERROR);
+        return -1;
       }
     }
   }
@@ -1037,13 +730,9 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
       }
 
       /* Re-enable POLLER_OUT for next request */
-      if (response_result == RTSP_RESPONSE_ADVANCE && session->epoll_fd >= 0) {
-        if (poller_mod(session->epoll_fd, session->socket,
-                       POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "RTSP: Failed to modify poller events: %s", strerror(errno));
-          rtsp_session_set_state(session, RTSP_STATE_ERROR);
-          return -1;
-        }
+      if (response_result == RTSP_RESPONSE_ADVANCE && rtsp_poll_control(session, 1) < 0) {
+        rtsp_session_set_state(session, RTSP_STATE_ERROR);
+        return -1;
       }
 
       if (response_result == RTSP_RESPONSE_KEEPALIVE &&
@@ -1095,10 +784,7 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
         logger(LOG_DEBUG, "RTSP: TCP interleaved upstream closed during PLAYING, "
                           "draining client");
         rtsp_force_cleanup(session);
-        if (session->conn && session->conn->state != CONN_CLOSING) {
-          session->conn->state = CONN_CLOSING;
-          connection_schedule_write(session->conn);
-        }
+        connection_begin_drain_close(session->conn);
         return 0;
       }
       return result; /* Return number of bytes forwarded to client */
@@ -1191,18 +877,13 @@ static int rtsp_prepare_request(rtsp_session_t *session, const char *method, con
   return 0;
 }
 
-int rtsp_send_keepalive(rtsp_session_t *session) {
-  if (!session || session->socket < 0) {
+/**
+ * Queue a keepalive request if the session is idle.
+ * @return 0 if queued, 1 if another request is still in flight, -1 on error
+ */
+static int rtsp_send_keepalive(rtsp_session_t *session) {
+  if (session->socket < 0)
     return -1;
-  }
-
-  if (session->keepalive_interval_ms <= 0) {
-    return 1; /* Keepalive not required */
-  }
-
-  if (session->session_id[0] == '\0') {
-    return 1; /* Session not fully established yet */
-  }
 
   if (session->pending_request_len > 0 || session->awaiting_response || session->keepalive_pending ||
       session->awaiting_keepalive_response) {
@@ -1219,15 +900,11 @@ int rtsp_send_keepalive(rtsp_session_t *session) {
 
   session->keepalive_pending = 1;
 
-  if (session->epoll_fd >= 0) {
-    if (poller_mod(session->epoll_fd, session->socket,
-                   POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to enable POLLER_OUT for %s keepalive: %s", method, strerror(errno));
-      session->pending_request_len = 0;
-      session->pending_request_sent = 0;
-      session->keepalive_pending = 0;
-      return -1;
-    }
+  if (rtsp_poll_control(session, 1) < 0) {
+    session->pending_request_len = 0;
+    session->pending_request_sent = 0;
+    session->keepalive_pending = 0;
+    return -1;
   }
 
   /* Send NAT probe packets to maintain UDP hole-punching (UDP only) */
@@ -1241,7 +918,7 @@ int rtsp_send_keepalive(rtsp_session_t *session) {
 
 /**
  * Try to send pending request (non-blocking)
- * Returns: 0 = complete, -1 = error, EAGAIN = would block (handled internally)
+ * Returns: 0 = complete or would block, -1 = error
  */
 static int rtsp_try_send_pending(rtsp_session_t *session) {
   if (session->pending_request_sent >= session->pending_request_len) {
@@ -1587,42 +1264,26 @@ static void rtsp_nat_endpoint(const rtsp_session_t *session, rtsp_nat_endpoint_t
 }
 
 /*
- * Append a formatted chunk to a header buffer, keeping *len in sync.  Writes
- * are clamped to the buffer so callers can chain appends without repeating the
- * remaining-space arithmetic.
- */
-static void rtsp_append_header(char *buf, size_t size, size_t *len, const char *fmt, ...)
-    __attribute__((format(printf, 4, 5)));
-
-static void rtsp_append_header(char *buf, size_t size, size_t *len, const char *fmt, ...) {
-  va_list args;
-  int written;
-
-  if (*len + 1 >= size)
-    return;
-
-  va_start(args, fmt);
-  written = vsnprintf(buf + *len, size - *len, fmt, args);
-  va_end(args);
-
-  if (written < 0)
-    return;
-  *len += (size_t)written;
-  if (*len >= size)
-    *len = size - 1;
-}
-
-/*
  * Append the ZTE "x-NAT: <ip>:<port>" header naming the endpoint the server
  * should treat as ours.  No-op on IPv6 control connections.
  */
-static void rtsp_append_x_nat_header(const rtsp_session_t *session, char *buf, size_t size, size_t *len) {
+static int rtsp_append_x_nat_header(const rtsp_session_t *session, char *buf, size_t size, size_t *len) {
   rtsp_nat_endpoint_t nat;
 
   if (!session->zte_nat_active)
-    return;
+    return 0;
   rtsp_nat_endpoint(session, &nat);
-  rtsp_append_header(buf, size, len, "x-NAT: %s:%u\r\n", nat.ip, nat.control_port);
+  return str_appendf(buf, size, len, "x-NAT: %s:%u\r\n", nat.ip, nat.control_port);
+}
+
+/* Queue TEARDOWN on the current control connection */
+static int rtsp_prepare_teardown(rtsp_session_t *session) {
+  if (rtsp_prepare_request(session, RTSP_METHOD_TEARDOWN, NULL, NULL) < 0) {
+    logger(LOG_ERROR, "RTSP: Failed to prepare TEARDOWN request");
+    return -1;
+  }
+  rtsp_session_set_state(session, RTSP_STATE_SENDING_TEARDOWN);
+  return 0;
 }
 
 /*
@@ -1632,13 +1293,14 @@ static void rtsp_append_x_nat_header(const rtsp_session_t *session, char *buf, s
  * once the server has actually confirmed UDP.  The UDP alternatives carry
  * client_address/mode=PLAY, matching what ZTE ZXV10 set-top boxes send.
  */
-static void rtsp_build_setup_transport(const rtsp_session_t *session, char *buf, size_t size, size_t *len,
-                                       int offer_tcp, int offer_udp, int rtp_port, int rtcp_port) {
+static int rtsp_build_setup_transport(const rtsp_session_t *session, char *buf, size_t size, size_t *len, int offer_tcp,
+                                      int offer_udp, int rtp_port, int rtcp_port) {
   static const char *const tcp_profiles[] = {"MP2T/RTP/TCP", "MP2T/TCP", "RTP/AVP/TCP"};
   static const char *const udp_profiles[] = {"MP2T/RTP/UDP", "MP2T/UDP", "RTP/AVP"};
   char udp_address[sizeof("client_address=;") + INET6_ADDRSTRLEN] = "";
   const char *udp_mode = "";
   const char *separator = "";
+  int failed = 0;
   size_t i;
 
   if (session->zte_nat_active) {
@@ -1648,33 +1310,38 @@ static void rtsp_build_setup_transport(const rtsp_session_t *session, char *buf,
     udp_mode = ";mode=PLAY";
   }
 
-  rtsp_append_header(buf, size, len, "Transport: ");
+  failed |= str_appendf(buf, size, len, "Transport: ");
   if (offer_tcp) {
     for (i = 0; i < ARRAY_SIZE(tcp_profiles); i++) {
-      rtsp_append_header(buf, size, len, "%s%s;unicast;interleaved=%d-%d", separator, tcp_profiles[i],
-                         session->rtp_channel, session->rtcp_channel);
+      failed |= str_appendf(buf, size, len, "%s%s;unicast;interleaved=%d-%d", separator, tcp_profiles[i],
+                            session->rtp_channel, session->rtcp_channel);
       separator = ",";
     }
   }
   if (offer_udp) {
     for (i = 0; i < ARRAY_SIZE(udp_profiles); i++) {
-      rtsp_append_header(buf, size, len, "%s%s;unicast;%sclient_port=%d-%d%s", separator, udp_profiles[i], udp_address,
-                         rtp_port, rtcp_port, udp_mode);
+      failed |= str_appendf(buf, size, len, "%s%s;unicast;%sclient_port=%d-%d%s", separator, udp_profiles[i],
+                            udp_address, rtp_port, rtcp_port, udp_mode);
       separator = ",";
     }
   }
-  rtsp_append_header(buf, size, len, "\r\n");
+  failed |= str_appendf(buf, size, len, "\r\n");
+  return failed;
 }
 
-int rtsp_state_machine_advance(rtsp_session_t *session) {
-  char extra_headers[RTSP_HEADERS_BUFFER_SIZE];
+/**
+ * Advance the state machine after a response, a new connection or STUN.
+ * @return 0 on success, -1 on error, -2 when TEARDOWN completed and the session
+ * has been released
+ */
+static int rtsp_state_machine_advance(rtsp_session_t *session) {
+  char extra_headers[RTSP_HEADERS_BUFFER_SIZE] = "";
   size_t headers_len = 0;
 
   switch (session->state) {
   case RTSP_STATE_CONNECTED:
     /* Ready to send OPTIONS (RFC 2326 requires OPTIONS before DESCRIBE) */
-    extra_headers[0] = '\0'; /* No extra headers needed for OPTIONS */
-    if (rtsp_prepare_request(session, RTSP_METHOD_OPTIONS, NULL, extra_headers) < 0) {
+    if (rtsp_prepare_request(session, RTSP_METHOD_OPTIONS, NULL, NULL) < 0) {
       logger(LOG_ERROR, "RTSP: Failed to prepare OPTIONS request");
       return -1;
     }
@@ -1699,10 +1366,9 @@ int rtsp_state_machine_advance(rtsp_session_t *session) {
     }
     session->describe_waiting_for_stun = 0;
 
-    extra_headers[0] = '\0';
-    rtsp_append_header(extra_headers, sizeof(extra_headers), &headers_len, "Accept: application/sdp\r\n");
-    rtsp_append_x_nat_header(session, extra_headers, sizeof(extra_headers), &headers_len);
-    if (rtsp_prepare_request(session, RTSP_METHOD_DESCRIBE, NULL, extra_headers) < 0) {
+    if (str_appendf(extra_headers, sizeof(extra_headers), &headers_len, "Accept: application/sdp\r\n") < 0 ||
+        rtsp_append_x_nat_header(session, extra_headers, sizeof(extra_headers), &headers_len) < 0 ||
+        rtsp_prepare_request(session, RTSP_METHOD_DESCRIBE, NULL, extra_headers) < 0) {
       logger(LOG_ERROR, "RTSP: Failed to prepare DESCRIBE request");
       return -1;
     }
@@ -1735,13 +1401,11 @@ int rtsp_state_machine_advance(rtsp_session_t *session) {
       logger(LOG_DEBUG, "RTSP: Failed to setup UDP sockets, will only offer TCP transport");
     }
 
-    extra_headers[0] = '\0';
-    rtsp_build_setup_transport(session, extra_headers, sizeof(extra_headers), &headers_len,
-                               !udp_setup_ok || !RTSP_DISABLE_TCP_TRANSPORT, udp_setup_ok, advertised_rtp_port,
-                               advertised_rtcp_port);
-    rtsp_append_x_nat_header(session, extra_headers, sizeof(extra_headers), &headers_len);
-
-    if (rtsp_prepare_request(session, RTSP_METHOD_SETUP, session->setup_url[0] ? session->setup_url : NULL,
+    if (rtsp_build_setup_transport(session, extra_headers, sizeof(extra_headers), &headers_len,
+                                   !udp_setup_ok || !RTSP_DISABLE_TCP_TRANSPORT, udp_setup_ok, advertised_rtp_port,
+                                   advertised_rtcp_port) < 0 ||
+        rtsp_append_x_nat_header(session, extra_headers, sizeof(extra_headers), &headers_len) < 0 ||
+        rtsp_prepare_request(session, RTSP_METHOD_SETUP, session->setup_url[0] ? session->setup_url : NULL,
                              extra_headers) < 0) {
       logger(LOG_ERROR, "RTSP: Failed to prepare SETUP request");
       return -1;
@@ -1755,8 +1419,6 @@ int rtsp_state_machine_advance(rtsp_session_t *session) {
       snprintf(extra_headers, sizeof(extra_headers), "Range: clock=%s-\r\n", session->playseek_range_start);
     } else if (session->r2h_start[0] != '\0') {
       snprintf(extra_headers, sizeof(extra_headers), "Range: npt=%s-\r\n", session->r2h_start);
-    } else {
-      extra_headers[0] = '\0';
     }
     if (rtsp_prepare_request(session, RTSP_METHOD_PLAY, NULL, extra_headers) < 0) {
       logger(LOG_ERROR, "RTSP: Failed to prepare PLAY request");
@@ -1774,19 +1436,8 @@ int rtsp_state_machine_advance(rtsp_session_t *session) {
     return 0;
 
   case RTSP_STATE_RECONNECTING:
-    /* Reconnection completed, now send TEARDOWN */
-    if (session->teardown_requested) {
-      if (rtsp_prepare_request(session, RTSP_METHOD_TEARDOWN, NULL, NULL) < 0) {
-        logger(LOG_ERROR, "RTSP: Failed to prepare TEARDOWN after reconnect");
-        return -1;
-      }
-      rtsp_session_set_state(session, RTSP_STATE_SENDING_TEARDOWN);
-      logger(LOG_DEBUG, "RTSP: TEARDOWN prepared after reconnect");
-      return 0;
-    }
-    /* Should not reach here */
-    logger(LOG_ERROR, "RTSP: In RECONNECTING state but teardown not requested");
-    return -1;
+    /* Only ever entered to deliver TEARDOWN */
+    return rtsp_prepare_teardown(session);
 
   case RTSP_STATE_TEARDOWN_COMPLETE:
     /* TEARDOWN response received, now force cleanup */
@@ -1798,6 +1449,17 @@ int rtsp_state_machine_advance(rtsp_session_t *session) {
     /* Other states don't need automatic advancement */
     return 0;
   }
+}
+
+/* Send the DESCRIBE that was held back until STUN settled, if any */
+static int rtsp_resume_after_stun(rtsp_session_t *session) {
+  if (!session->describe_waiting_for_stun)
+    return 0;
+  if (rtsp_state_machine_advance(session) < 0 || rtsp_poll_control(session, 1) < 0) {
+    rtsp_session_set_state(session, RTSP_STATE_ERROR);
+    return -1;
+  }
+  return 0;
 }
 
 int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
@@ -1857,19 +1519,9 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
   }
 
   /* Check STUN timeout if waiting for STUN response */
-  if (session->stun.in_progress && session->describe_waiting_for_stun) {
-    if (stun_check_timeout(&session->stun, session->rtp_socket) > 0) {
-      /* STUN finally timed out, advance state machine to continue with the
-       * local endpoint */
-      if (rtsp_state_machine_advance(session) == 0) {
-        /* Re-arm POLLER_OUT so the pending DESCRIBE request gets sent */
-        if (session->epoll_fd >= 0) {
-          poller_mod(session->epoll_fd, session->socket,
-                     POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP);
-        }
-      }
-    }
-  }
+  if (session->describe_waiting_for_stun && stun_check_timeout(&session->stun, session->rtp_socket) > 0 &&
+      rtsp_resume_after_stun(session) < 0)
+    return -1;
 
   /* Send periodic keepalive to prevent server session timeout */
   if (session->state == RTSP_STATE_PLAYING && session->keepalive_interval_ms > 0 && session->session_id[0] != '\0') {
@@ -1883,7 +1535,7 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
       if (ka_status == 0) {
         session->last_keepalive_ms = now;
       } else if (ka_status < 0) {
-        logger(LOG_WARN, "RTSP: Failed to queue OPTIONS keepalive");
+        logger(LOG_WARN, "RTSP: Failed to queue keepalive");
       }
     }
   }
@@ -2005,7 +1657,6 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
             bytes_forwarded += pb;
           buffer_ref_put(packet_buf);
         } else {
-          session->packets_dropped++;
           logger(LOG_DEBUG, "RTSP TCP: Buffer pool exhausted, dropping packet");
         }
       } else if (channel == session->rtcp_channel) {
@@ -2020,7 +1671,12 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
   return bytes_forwarded;
 }
 
-int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, connection_t *conn) {
+/**
+ * Receive and forward interleaved media until the socket is drained or the
+ * client falls behind.
+ * @return bytes forwarded, negative when the upstream is gone
+ */
+static int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, connection_t *conn) {
   int total_forwarded = 0;
 
   /* Outer loop: drain all available data for edge-triggered pollers
@@ -2098,16 +1754,8 @@ int rtsp_handle_udp_rtp_data(rtsp_session_t *session, connection_t *conn) {
       if (stun_len > 0) {
         if (stun_parse_response(&session->stun, stun_buf, stun_len) == 0) {
           logger(LOG_INFO, "RTSP: STUN discovery completed, mapped RTP port: %d", stun_get_mapped_port(&session->stun));
-          /* If state machine was waiting for STUN, advance it now */
-          if (session->describe_waiting_for_stun) {
-            if (rtsp_state_machine_advance(session) == 0) {
-              /* Re-arm POLLER_OUT so the pending DESCRIBE request gets sent */
-              if (session->epoll_fd >= 0) {
-                poller_mod(session->epoll_fd, session->socket,
-                           POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP);
-              }
-            }
-          }
+          if (rtsp_resume_after_stun(session) < 0)
+            return -1;
         }
       }
       return 0; /* STUN packet consumed, not RTP data */
@@ -2122,7 +1770,6 @@ int rtsp_handle_udp_rtp_data(rtsp_session_t *session, connection_t *conn) {
     if (!rtp_buf) {
       /* Buffer pool exhausted - drop this packet */
       logger(LOG_DEBUG, "RTSP UDP: Buffer pool exhausted, dropping packet");
-      session->packets_dropped++;
       /* Drain the socket to prevent event loop spinning */
       uint8_t dummy[BUFFER_POOL_BUFFER_SIZE];
       recv(session->rtp_socket, dummy, sizeof(dummy), 0);
@@ -2177,32 +1824,7 @@ void rtsp_force_cleanup(rtsp_session_t *session) {
 
   upstream_connect_free(&session->connect);
 
-  /* Reset response buffer position */
-  session->response_buffer_pos = 0;
-
-  /* Reset pending request state */
-  session->pending_request_len = 0;
-  session->pending_request_sent = 0;
-  session->awaiting_response = 0;
-  session->keepalive_interval_ms = 0;
-  session->last_keepalive_ms = 0;
-  session->keepalive_pending = 0;
-  session->awaiting_keepalive_response = 0;
-  session->use_get_parameter = 1;
-
-  /* Reset teardown state */
-  session->teardown_requested = 0;
-  session->teardown_reconnect_done = 0;
-  session->state_before_teardown = RTSP_STATE_INIT;
-
-  /* Clear session ID and server info */
-  session->session_id[0] = '\0';
-  session->server_url[0] = '\0';
-
-  /* Mark cleanup as done and reset initialized flag */
-  session->cleanup_done = 1;
   session->initialized = 0;
-
   session->state = RTSP_STATE_INIT;
   logger(LOG_DEBUG, "RTSP: Session cleanup complete");
 }
@@ -2212,153 +1834,65 @@ void rtsp_force_cleanup(rtsp_session_t *session) {
  * Returns: 0 on success (reconnection initiated), -1 on failure
  */
 static int rtsp_reconnect_for_teardown(rtsp_session_t *session) {
-  /* Mark that we've attempted reconnect */
-  session->teardown_reconnect_done = 1;
-
   logger(LOG_INFO, "RTSP: Reconnecting to %s:%d to send TEARDOWN", session->server_host, session->server_port);
 
-  /* Close current socket if open properly */
   if (session->socket >= 0) {
     worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
     session->socket = -1;
   }
 
-  /* Attempt to reconnect */
-  if (rtsp_connect(session) < 0) {
-    logger(LOG_ERROR, "RTSP: Failed to reconnect for TEARDOWN");
+  if (rtsp_connect(session) < 0)
     return -1;
-  }
 
-  /* Set state to RECONNECTING */
+  /* The state machine sends TEARDOWN once connected */
   rtsp_session_set_state(session, RTSP_STATE_RECONNECTING);
-
-  /* Connection is now in progress (async) or completed */
-  /* State machine will handle sending TEARDOWN when connected */
   return 0;
 }
 
 /**
- * Initiate TEARDOWN sequence
- * Returns: 0 if TEARDOWN initiated, 1 if reconnect needed, -1 on error
+ * Start sending TEARDOWN, reconnecting first if the control connection is gone
+ * Returns: 0 if TEARDOWN is under way, -1 on error
  */
 static int rtsp_initiate_teardown(rtsp_session_t *session) {
-  /* Check if socket is still valid */
-  if (session->socket >= 0) {
-    int sock_error = 0;
-    socklen_t error_len = sizeof(sock_error);
+  int sock_error = 0;
+  socklen_t error_len = sizeof(sock_error);
 
-    if (getsockopt(session->socket, SOL_SOCKET, SO_ERROR, &sock_error, &error_len) == 0 && sock_error == 0) {
-      /* Socket is valid, prepare and send TEARDOWN */
+  if (session->socket < 0 || getsockopt(session->socket, SOL_SOCKET, SO_ERROR, &sock_error, &error_len) < 0 ||
+      sock_error != 0)
+    return rtsp_reconnect_for_teardown(session);
 
-      /* Cancel any pending keepalive that hasn't been responded to yet.
-       * Without this, the keepalive response would be received first and
-       * consume the awaiting_response flag, preventing the TEARDOWN
-       * response from being read. */
-      session->keepalive_pending = 0;
-      session->awaiting_keepalive_response = 0;
-      session->awaiting_response = 0;
-      session->response_buffer_pos = 0;
-      session->interleaved_skip = 0;
+  /* Forget any keepalive in flight. Its response would otherwise be handled as
+   * a keepalive and clear awaiting_response while TEARDOWN is outstanding. */
+  session->keepalive_pending = 0;
+  session->awaiting_keepalive_response = 0;
+  session->awaiting_response = 0;
+  session->response_buffer_pos = 0;
+  session->interleaved_skip = 0;
 
-      if (rtsp_prepare_request(session, RTSP_METHOD_TEARDOWN, NULL, NULL) < 0) {
-        logger(LOG_ERROR, "RTSP: Failed to prepare TEARDOWN request");
-        return -1;
-      }
-
-      rtsp_session_set_state(session, RTSP_STATE_SENDING_TEARDOWN);
-      logger(LOG_DEBUG, "RTSP: TEARDOWN request prepared, will send asynchronously");
-
-      if (session->epoll_fd >= 0) {
-        if (poller_mod(session->epoll_fd, session->socket,
-                       POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "RTSP: Failed to modify socket poller events: %s", strerror(errno));
-          rtsp_session_set_state(session, RTSP_STATE_ERROR);
-          return -1;
-        }
-      }
-
-      return 0; /* TEARDOWN prepared, will be sent by state machine */
-    }
-  }
-
-  /* Socket is invalid or closed - need to reconnect */
-  logger(LOG_DEBUG, "RTSP: Socket closed, need to reconnect for TEARDOWN");
-  return 1; /* Indicate reconnect needed */
+  if (rtsp_prepare_teardown(session) < 0)
+    return -1;
+  return rtsp_poll_control(session, 1);
 }
 
 int rtsp_session_cleanup(rtsp_session_t *session) {
-  /* Skip cleanup if session was never initialized */
-  if (!session || !session->initialized) {
-    return 0; /* Nothing to clean up */
-  }
+  if (!session || !session->initialized)
+    return 0;
 
-  /* Prevent re-entry: if cleanup already done, skip */
-  if (session->cleanup_done) {
-    logger(LOG_DEBUG, "RTSP: Cleanup already completed, skipping");
-    return 0; /* Cleanup already done */
-  }
-
-  /* Prevent re-entry: if already in cleanup/teardown states, don't process
-   * again */
-  if (session->state == RTSP_STATE_INIT || session->state == RTSP_STATE_ERROR ||
-      session->state == RTSP_STATE_SENDING_TEARDOWN || session->state == RTSP_STATE_AWAITING_TEARDOWN ||
-      session->state == RTSP_STATE_TEARDOWN_COMPLETE || session->state == RTSP_STATE_RECONNECTING) {
-    logger(LOG_DEBUG,
-           "RTSP: Cleanup called in state %d, skipping (already cleaning up or "
-           "done)",
-           session->state);
-    /* If already in INIT or ERROR, ensure everything is cleaned up (only once)
-     */
-    if ((session->state == RTSP_STATE_INIT || session->state == RTSP_STATE_ERROR) && !session->cleanup_done) {
-      rtsp_force_cleanup(session);
-    }
-    return 0; /* No async operation */
-  }
-
-  /* Check if we need to send TEARDOWN */
+  /* The server only holds a session to release once SETUP has succeeded */
   if (session->state == RTSP_STATE_PLAYING || session->state == RTSP_STATE_SETUP) {
-    /* Mark that TEARDOWN has been requested */
-    session->teardown_requested = 1;
-    session->state_before_teardown = session->state;
-
     logger(LOG_INFO, "RTSP: Cleanup requested in state %d, initiating TEARDOWN", session->state);
+    session->teardown_requested = 1;
 
     /* Close UDP sockets to stop processing RTP traffic */
     rtsp_close_udp_sockets(session, "teardown");
 
-    /* Try to initiate TEARDOWN */
-    int result = rtsp_initiate_teardown(session);
-
-    if (result == 0) {
-      /* TEARDOWN prepared successfully, will be sent asynchronously */
-      /* State machine will handle the rest */
-      logger(LOG_DEBUG, "RTSP: TEARDOWN initiated, waiting for async completion");
-      return 1; /* Async TEARDOWN in progress */
-    } else if (result == 1) {
-      /* Need to reconnect */
-      if (!session->teardown_reconnect_done) {
-        /* Attempt reconnect (only once) */
-        if (rtsp_reconnect_for_teardown(session) == 0) {
-          logger(LOG_DEBUG, "RTSP: Reconnecting for TEARDOWN");
-          return 1; /* Async reconnect in progress */
-        }
-      }
-
-      /* Reconnect failed or already attempted */
-      logger(LOG_ERROR, "RTSP: Cannot reconnect for TEARDOWN, forcing cleanup");
-    } else {
-      /* Error preparing TEARDOWN */
-      logger(LOG_ERROR, "RTSP: Failed to prepare TEARDOWN, forcing cleanup");
-    }
+    if (rtsp_initiate_teardown(session) == 0)
+      return 1; /* Completes asynchronously */
+    logger(LOG_ERROR, "RTSP: Cannot send TEARDOWN, forcing cleanup");
   }
 
-  /* If we reach here, either:
-   * 1. Not in a state that requires TEARDOWN
-   * 2. TEARDOWN preparation failed
-   * 3. Reconnect failed
-   * Force immediate cleanup */
   rtsp_force_cleanup(session);
-  return 0; /* Cleanup completed immediately */
+  return 0;
 }
 
 /* Helper functions */
@@ -2472,6 +2006,10 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
 
   *response_len = consumed;
 
+  /* Any answer to TEARDOWN ends the session, whatever its status */
+  if (session->state == RTSP_STATE_AWAITING_TEARDOWN)
+    return RTSP_PARSE_COMPLETE;
+
   /* If Content-Length is present, ensure the full body has arrived before
    * declaring the response complete.  This is critical for DESCRIBE responses
    * whose SDP body must be available when rtsp_parse_describe_sdp() runs. */
@@ -2493,7 +2031,7 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
     location_header = http_headers_dup(headers, *num_headers, "Location");
     if (!location_header) {
       logger(LOG_ERROR, "RTSP: Redirect response missing Location header");
-      result = -1;
+      result = RTSP_PARSE_ERROR;
       goto cleanup;
     }
 
@@ -2506,36 +2044,35 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
 
     if (session->auth_retry_count >= 2) {
       logger(LOG_ERROR, "RTSP: Authentication failed after %d retries", session->auth_retry_count);
-      result = -1;
+      result = RTSP_PARSE_ERROR;
       goto cleanup;
     }
 
     www_auth_header = http_headers_dup(headers, *num_headers, "WWW-Authenticate");
     if (!www_auth_header) {
       logger(LOG_ERROR, "RTSP: 401 response missing WWW-Authenticate header");
-      result = -1;
+      result = RTSP_PARSE_ERROR;
       goto cleanup;
     }
 
     if (rtsp_parse_www_authenticate(session, www_auth_header) != 0) {
       logger(LOG_ERROR, "RTSP: Failed to parse WWW-Authenticate header");
       free(www_auth_header);
-      result = -1;
+      result = RTSP_PARSE_ERROR;
       goto cleanup;
     }
     free(www_auth_header);
 
     if (session->username[0] == '\0') {
       logger(LOG_ERROR, "RTSP: Authentication required but no credentials provided");
-      result = -1;
+      result = RTSP_PARSE_ERROR;
       goto cleanup;
     }
 
     session->auth_retry_count++;
 
     /* Rewind to the state whose advancement sends the challenged request.
-     * Keepalive and TEARDOWN are not repeated: the next keepalive carries the
-     * new credentials, and a refused TEARDOWN ends the session regardless. */
+     * A keepalive is not repeated: the next one carries the credentials. */
     switch (session->state) {
     case RTSP_STATE_AWAITING_OPTIONS:
       rtsp_session_set_state(session, RTSP_STATE_CONNECTED);
@@ -2573,7 +2110,7 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
     }
 
     logger(LOG_ERROR, "RTSP: Server returned error code %d", status_code);
-    result = -1;
+    result = RTSP_PARSE_ERROR;
     goto cleanup;
   }
 
@@ -2620,54 +2157,60 @@ cleanup:
   return result;
 }
 
+/**
+ * Create a non-blocking UDP socket for media, bound to the given port.
+ * @param local_addr Local address; its port is overwritten
+ * @return socket, or -1 with errno set (EADDRINUSE: try another port)
+ */
+static int rtsp_open_udp_socket(rtsp_session_t *session, struct sockaddr_storage *local_addr, socklen_t addr_len,
+                                int port) {
+  int saved_errno;
+  int sock = socket(local_addr->ss_family, SOCK_DGRAM, 0);
+
+  if (sock < 0) {
+    saved_errno = errno;
+    logger(LOG_ERROR, "RTSP: Failed to create UDP socket: %s", strerror(saved_errno));
+    errno = saved_errno;
+    return -1;
+  }
+  platform_set_nosigpipe(sock);
+
+  if (set_socket_rcvbuf(sock, config.udp_rcvbuf_size) < 0)
+    logger(LOG_WARN, "RTSP: Failed to set UDP SO_RCVBUF to %d: %s", config.udp_rcvbuf_size, strerror(errno));
+
+  bind_to_upstream_interface(sock, session->upstream_ifname);
+
+  sockaddr_set_port((struct sockaddr *)local_addr, (uint16_t)port);
+  if (connection_set_nonblocking(sock) < 0 || bind(sock, (struct sockaddr *)local_addr, addr_len) < 0) {
+    saved_errno = errno;
+    close(sock);
+    if (saved_errno != EADDRINUSE)
+      logger(LOG_ERROR, "RTSP: Failed to bind UDP port %d: %s", port, strerror(saved_errno));
+    errno = saved_errno;
+    return -1;
+  }
+  return sock;
+}
+
 /*
- * UDP socket setup function - used for UDP transport negotiation
- * Sets up local RTP/RTCP sockets for potential UDP transport
+ * Set up a local RTP/RTCP socket pair (even RTP port, RTCP on the next one) for
+ * a potential UDP transport
  */
 static int rtsp_setup_udp_sockets(rtsp_session_t *session) {
-  const int port_range = 10000;
-  const int port_min = 10000;
-  const int port_start_offset = (int)(get_time_ms() % port_range);
+  const int port_min = 10000; /* must be even */
+  const int pair_count = 5000;
+  const int start_pair = (int)(get_time_ms() / 2 % pair_count);
   struct sockaddr_storage local_addr;
   socklen_t local_addr_len;
-  /* Create UDP sockets matching the upstream address family */
-  int family = (session->upstream_family == AF_INET6) ? AF_INET6 : AF_INET;
-  int port_base;
-  int port_max;
-  int pair_count;
-  int start_pair_index;
   int selected_rtp_port = -1;
   int rtp_socket = -1;
   int rtcp_socket = -1;
 
   logger(LOG_DEBUG, "RTSP: Setting up UDP sockets");
 
-  session->local_rtp_port = 0;
-  session->local_rtcp_port = 0;
-
-  if (port_range < 2) {
-    logger(LOG_ERROR, "RTSP: UDP port range too small (range=%d)", port_range);
-    return -1;
-  }
-
-  port_max = port_min + port_range;
-  port_base = (port_min % 2 == 0) ? port_min : port_min + 1;
-
-  if (port_base + 1 >= port_max) {
-    logger(LOG_ERROR, "RTSP: UDP port configuration invalid (min=%d range=%d)", port_min, port_range);
-    return -1;
-  }
-
-  pair_count = (port_max - port_base) / 2;
-  if (pair_count <= 0) {
-    logger(LOG_ERROR, "RTSP: No usable RTP/RTCP port pairs available (min=%d range=%d)", port_min, port_range);
-    return -1;
-  }
-
-  start_pair_index = ((port_start_offset & ~1) / 2) % pair_count;
-
+  /* Match the upstream address family */
   memset(&local_addr, 0, sizeof(local_addr));
-  if (family == AF_INET6) {
+  if (session->upstream_family == AF_INET6) {
     struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&local_addr;
     sin6->sin6_family = AF_INET6;
     sin6->sin6_addr = in6addr_any;
@@ -2683,84 +2226,31 @@ static int rtsp_setup_udp_sockets(rtsp_session_t *session) {
   }
 
   for (int attempt = 0; attempt < pair_count; attempt++) {
-    int pair_index = (start_pair_index + attempt) % pair_count;
-    int candidate_rtp_port = port_base + pair_index * 2;
-    int bind_errno = 0;
+    int rtp_port = port_min + (start_pair + attempt) % pair_count * 2;
 
-    rtp_socket = socket(family, SOCK_DGRAM, 0);
+    rtp_socket = rtsp_open_udp_socket(session, &local_addr, local_addr_len, rtp_port);
     if (rtp_socket < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to create RTP socket: %s", strerror(errno));
-      return -1;
-    }
-    platform_set_nosigpipe(rtp_socket);
-
-    if (connection_set_nonblocking(rtp_socket) < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to set RTP socket non-blocking: %s", strerror(errno));
-      close(rtp_socket);
-      return -1;
-    }
-
-    /* Set receive buffer size */
-    if (set_socket_rcvbuf(rtp_socket, config.udp_rcvbuf_size) < 0) {
-      logger(LOG_WARN, "RTSP: Failed to set RTP SO_RCVBUF to %d: %s", config.udp_rcvbuf_size, strerror(errno));
-    }
-
-    bind_to_upstream_interface(rtp_socket, session->upstream_ifname);
-
-    sockaddr_set_port((struct sockaddr *)&local_addr, (uint16_t)candidate_rtp_port);
-    if (bind(rtp_socket, (struct sockaddr *)&local_addr, local_addr_len) < 0) {
-      bind_errno = errno;
-      close(rtp_socket);
-      rtp_socket = -1;
-      if (bind_errno == EADDRINUSE) {
+      if (errno == EADDRINUSE)
         continue;
-      }
-      logger(LOG_ERROR, "RTSP: RTP bind(%d) failed: %s", candidate_rtp_port, strerror(bind_errno));
       return -1;
     }
 
-    rtcp_socket = socket(family, SOCK_DGRAM, 0);
+    rtcp_socket = rtsp_open_udp_socket(session, &local_addr, local_addr_len, rtp_port + 1);
     if (rtcp_socket < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to create RTCP socket: %s", strerror(errno));
+      int bind_errno = errno;
       close(rtp_socket);
-      return -1;
-    }
-    platform_set_nosigpipe(rtcp_socket);
-
-    if (connection_set_nonblocking(rtcp_socket) < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to set RTCP socket non-blocking: %s", strerror(errno));
-      close(rtp_socket);
-      close(rtcp_socket);
-      return -1;
-    }
-
-    /* Set receive buffer size */
-    if (set_socket_rcvbuf(rtcp_socket, config.udp_rcvbuf_size) < 0) {
-      logger(LOG_WARN, "RTSP: Failed to set RTCP SO_RCVBUF to %d: %s", config.udp_rcvbuf_size, strerror(errno));
-    }
-
-    bind_to_upstream_interface(rtcp_socket, session->upstream_ifname);
-
-    sockaddr_set_port((struct sockaddr *)&local_addr, (uint16_t)(candidate_rtp_port + 1));
-    if (bind(rtcp_socket, (struct sockaddr *)&local_addr, local_addr_len) < 0) {
-      bind_errno = errno;
-      close(rtp_socket);
-      close(rtcp_socket);
-      rtp_socket = -1;
-      rtcp_socket = -1;
-      if (bind_errno == EADDRINUSE) {
+      if (bind_errno == EADDRINUSE)
         continue;
-      }
-      logger(LOG_ERROR, "RTSP: RTCP bind(%d) failed: %s", candidate_rtp_port + 1, strerror(bind_errno));
       return -1;
     }
 
-    selected_rtp_port = candidate_rtp_port;
+    selected_rtp_port = rtp_port;
     break;
   }
 
   if (selected_rtp_port < 0) {
-    logger(LOG_ERROR, "RTSP: Unable to find free RTP/RTCP port pair in range [%d, %d)", port_min, port_max);
+    logger(LOG_ERROR, "RTSP: Unable to find free RTP/RTCP port pair in range [%d, %d)", port_min,
+           port_min + pair_count * 2);
     return -1;
   }
 
@@ -2769,33 +2259,14 @@ static int rtsp_setup_udp_sockets(rtsp_session_t *session) {
   session->local_rtp_port = selected_rtp_port;
   session->local_rtcp_port = selected_rtp_port + 1;
 
-  if (session->epoll_fd >= 0) {
-    if (poller_add(session->epoll_fd, session->rtp_socket, POLLER_IN | POLLER_HUP | POLLER_ERR) < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to add RTP socket to poller: %s", strerror(errno));
-      close(session->rtp_socket);
-      close(session->rtcp_socket);
-      session->rtp_socket = -1;
-      session->rtcp_socket = -1;
-      session->local_rtp_port = 0;
-      session->local_rtcp_port = 0;
-      return -1;
-    }
-    fdmap_set(session->rtp_socket, session->conn);
-    logger(LOG_DEBUG, "RTSP: RTP socket registered with poller");
-
-    if (poller_add(session->epoll_fd, session->rtcp_socket, POLLER_IN | POLLER_HUP | POLLER_ERR) < 0) {
-      logger(LOG_ERROR, "RTSP: Failed to add RTCP socket to poller: %s", strerror(errno));
-      worker_cleanup_socket_from_epoll(session->epoll_fd, session->rtp_socket);
-      close(session->rtcp_socket);
-      session->rtp_socket = -1;
-      session->rtcp_socket = -1;
-      session->local_rtp_port = 0;
-      session->local_rtcp_port = 0;
-      return -1;
-    }
-    fdmap_set(session->rtcp_socket, session->conn);
-    logger(LOG_DEBUG, "RTSP: RTCP socket registered with poller");
+  if (poller_add(session->epoll_fd, rtp_socket, POLLER_IN | POLLER_HUP | POLLER_ERR) < 0 ||
+      poller_add(session->epoll_fd, rtcp_socket, POLLER_IN | POLLER_HUP | POLLER_ERR) < 0) {
+    logger(LOG_ERROR, "RTSP: Failed to add UDP sockets to poller: %s", strerror(errno));
+    rtsp_close_udp_sockets(session, "poller registration failed");
+    return -1;
   }
+  fdmap_set(rtp_socket, session->conn);
+  fdmap_set(rtcp_socket, session->conn);
 
   logger(LOG_DEBUG, "RTSP: UDP sockets bound to %s ports %d (RTP) and %d (RTCP)",
          session->zte_nat_active ? session->control_local_ip : "any address", session->local_rtp_port,
@@ -3046,8 +2517,6 @@ static void rtsp_parse_describe_sdp(rtsp_session_t *session, const struct phr_he
    * only sets up a single track. */
   {
     const char *media_section = strstr(sdp_body, "\nm=");
-    if (!media_section)
-      media_section = strstr(sdp_body, "\r\nm=");
     const char *search_start = media_section ? media_section : sdp_body;
     const char *control = strstr(search_start, "a=control:");
 
@@ -3066,8 +2535,7 @@ static void rtsp_parse_describe_sdp(rtsp_session_t *session, const struct phr_he
         if (strcmp(attr, "*") == 0) {
           logger(LOG_DEBUG, "RTSP: SDP a=control:* (aggregate)");
         } else if (strncmp(attr, "rtsp://", 7) == 0) {
-          strncpy(session->setup_url, attr, sizeof(session->setup_url) - 1);
-          session->setup_url[sizeof(session->setup_url) - 1] = '\0';
+          snprintf(session->setup_url, sizeof(session->setup_url), "%s", attr);
           logger(LOG_DEBUG, "RTSP: Resolved SETUP URL (absolute): %s", session->setup_url);
         } else {
           rtsp_resolve_relative_url(base_url, attr, session->setup_url, sizeof(session->setup_url));
@@ -3248,7 +2716,6 @@ static void rtsp_send_udp_nat_probe(rtsp_session_t *session) {
 static void rtsp_parse_transport_header(rtsp_session_t *session, const char *transport) {
   char *server_port_param;
   char *interleaved_param;
-  char *client_port_param;
   char *source_param;
   char source_address[RTSP_SERVER_HOST_SIZE] = {0};
   stream_metadata_t *metadata = rtsp_metadata(session);
@@ -3270,17 +2737,18 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
     logger(LOG_INFO, "RTSP: Server selected RTP/AVP transport");
   }
 
+  session->keepalive_interval_ms = RTSP_KEEPALIVE_INTERVAL_MS;
+  session->last_keepalive_ms = 0;
+  session->keepalive_pending = 0;
+  session->awaiting_keepalive_response = 0;
+
   /* Determine transport mode: TCP or UDP */
   if (strstr(transport, "TCP") || strstr(transport, "interleaved=")) {
     /* TCP transport mode */
     session->transport_mode = RTSP_TRANSPORT_TCP;
     if (metadata)
       metadata->upstream_transport = STREAM_TRANSPORT_TCP_INTERLEAVED;
-    session->keepalive_interval_ms = RTSP_KEEPALIVE_INTERVAL_MS;
-    session->last_keepalive_ms = 0;
-    session->keepalive_pending = 0;
-    session->awaiting_keepalive_response = 0;
-    logger(LOG_INFO, "RTSP: Using TCP interleaved transport (keepalive %dms)", session->keepalive_interval_ms);
+    logger(LOG_INFO, "RTSP: Using TCP interleaved transport");
 
     /* Parse interleaved channels */
     interleaved_param = strstr(transport, "interleaved=");
@@ -3298,10 +2766,6 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
     session->transport_mode = RTSP_TRANSPORT_UDP;
     if (metadata)
       metadata->upstream_transport = STREAM_TRANSPORT_UDP;
-    session->keepalive_interval_ms = RTSP_KEEPALIVE_INTERVAL_MS;
-    session->last_keepalive_ms = 0;
-    session->keepalive_pending = 0;
-    session->awaiting_keepalive_response = 0;
     logger(LOG_INFO, "RTSP: Using UDP transport");
 
     /* Parse source parameter if provided */
@@ -3321,8 +2785,7 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
       source_address[idx] = '\0';
       if (source_address[0] != '\0') {
         /* Save source address to session for NAT keepalive */
-        strncpy(session->server_source_addr, source_address, sizeof(session->server_source_addr) - 1);
-        session->server_source_addr[sizeof(session->server_source_addr) - 1] = '\0';
+        snprintf(session->server_source_addr, sizeof(session->server_source_addr), "%s", source_address);
         logger(LOG_DEBUG, "RTSP: Server UDP source address: %s", source_address);
       }
     }
@@ -3338,25 +2801,15 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
       logger(LOG_DEBUG, "RTSP: Server RTP/RTCP ports: %d/%d", session->server_rtp_port, session->server_rtcp_port);
     }
 
-    /* Parse client port parameters */
-    client_port_param = strstr(transport, "client_port=");
-    if (client_port_param) {
-      int client_rtp_port, client_rtcp_port;
-      if (sscanf(client_port_param, "client_port=%d-%d", &client_rtp_port, &client_rtcp_port) == 2) {
-        logger(LOG_DEBUG, "RTSP: Server confirmed client ports: %d/%d", client_rtp_port, client_rtcp_port);
-      }
-    }
-
     /* Punch the media path now that the server has confirmed UDP */
     rtsp_send_udp_nat_probe(session);
   }
 }
 
 /*
- * Handle RTSP redirect response
- * Returns: 1 if redirect successful and connection completed (caller should
- * retry request) 2 if redirect initiated but connection in progress (caller
- * should wait) -1 if redirect failed
+ * Connect to the server named by a redirect response
+ * Returns: RTSP_PARSE_REDIRECTED with the connection in progress, or
+ * RTSP_PARSE_ERROR
  */
 static int rtsp_handle_redirect(rtsp_session_t *session, const char *location) {
   logger(LOG_DEBUG, "RTSP: Handling redirect to: %s", location);
@@ -3364,7 +2817,7 @@ static int rtsp_handle_redirect(rtsp_session_t *session, const char *location) {
   /* Check redirect limit */
   if (session->redirect_count >= RTSP_MAX_REDIRECTS) {
     logger(LOG_ERROR, "RTSP: Too many redirects (%d), giving up", session->redirect_count);
-    return -1;
+    return RTSP_PARSE_ERROR;
   }
 
   session->redirect_count++;
@@ -3382,35 +2835,18 @@ static int rtsp_handle_redirect(rtsp_session_t *session, const char *location) {
     session->socket = -1;
   }
 
-  /* Preserve credentials for redirect */
-  const char *redirect_username = (session->username[0] != '\0') ? session->username : NULL;
-  const char *redirect_password = (session->password[0] != '\0') ? session->password : NULL;
-
-  /* Parse new URL and update session */
-  if (rtsp_parse_server_url(session, location, redirect_username, redirect_password) < 0) {
+  /* Credentials carry over unless the new URL has its own */
+  if (rtsp_parse_server_url(session, location) < 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse redirect URL");
-    return -1;
+    return RTSP_PARSE_ERROR;
   }
 
-  /* Connect to new server (socket will be registered with poller using
-   * session->epoll_fd) */
   if (rtsp_connect(session) < 0) {
     logger(LOG_ERROR, "RTSP: Failed to connect to redirected server");
-    return -1;
+    return RTSP_PARSE_ERROR;
   }
 
   logger(LOG_INFO, "RTSP: Redirect to %s:%d initiated (redirect #%d)", session->server_host, session->server_port,
          session->redirect_count);
-
-  /* Check if connection completed immediately or is in progress */
-  if (session->state == RTSP_STATE_CONNECTED) {
-    /* Immediate connection (rare) - caller can retry request */
-    return 1;
-  } else if (session->state == RTSP_STATE_CONNECTING) {
-    /* Async connection in progress - caller should wait for completion */
-    return 2;
-  } else {
-    logger(LOG_ERROR, "RTSP: Unexpected state after redirect connect: %d", session->state);
-    return -1;
-  }
+  return RTSP_PARSE_REDIRECTED;
 }

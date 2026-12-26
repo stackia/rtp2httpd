@@ -497,6 +497,26 @@ class TestRTSPDurationQuery:
 class TestRTSPStartSeek:
     """r2h-start handling for RTSP time-based seeking."""
 
+    def test_url_without_path_keeps_query(self, shared_r2h):
+        """rtsp://host:port?query has no path; the query must not end up in
+        the port, and rtp2httpd parameters are still consumed."""
+        rtsp = MockRTSPServer(num_packets=500)
+        rtsp.start()
+        try:
+            stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}?id=7&r2h-start=30",
+                read_bytes=4096,
+                timeout=_STREAM_TIMEOUT,
+            )
+            describe = next(r for r in rtsp.requests_detailed if r["method"] == "DESCRIBE")
+            play = next(r for r in rtsp.requests_detailed if r["method"] == "PLAY")
+            assert describe["uri"].endswith("/?id=7"), describe["uri"]
+            assert play["headers"].get("Range") == "npt=30-"
+        finally:
+            rtsp.stop()
+
     def test_start_adds_range_header(self, shared_r2h):
         """r2h-start should be forwarded as Range: npt=<value>- in PLAY."""
         rtsp = MockRTSPServer(num_packets=500)

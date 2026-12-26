@@ -48,7 +48,6 @@ const STATE_TRANSLATIONS: Record<ClientState, TranslationKey> = {
   [ClientState.RtspSendingTeardown]: "clientStateRtspSendingTeardown",
   [ClientState.RtspAwaitingTeardown]: "clientStateRtspAwaitingTeardown",
   [ClientState.RtspTeardownComplete]: "clientStateRtspTeardownComplete",
-  [ClientState.RtspPaused]: "clientStateRtspPaused",
   [ClientState.HttpConnecting]: "clientStateHttpConnecting",
   [ClientState.HttpSendingRequest]: "clientStateHttpSendingRequest",
   [ClientState.HttpAwaitingHeaders]: "clientStateHttpAwaitingHeaders",
