@@ -1,6 +1,7 @@
 import { isLGWebOS } from "../../lib/platform";
 import { defaultConfig, type PlayerConfig } from "../config";
 import { PlayerErrors } from "../errors";
+import { containsTime } from "../timeline/time-ranges";
 import type { LiveSessionAnchor, PlaybackBackend, PlayerMediaInfo, PlayerSegment } from "../types";
 import { createPlaybackEventEmitter, resolveMediaUrl } from "./backend-utils";
 
@@ -9,14 +10,6 @@ type SegmentEntry = PlayerSegment & { start: number };
 function mediaErrorMessage(error: MediaError | null): string {
   if (!error) return "Native media element playback failed";
   return error.message || `HTMLMediaElement.error code=${error.code}`;
-}
-
-function containsTime(ranges: TimeRanges, time: number): boolean {
-  if (!Number.isFinite(time)) return false;
-  for (let i = 0; i < ranges.length; i++) {
-    if (time >= ranges.start(i) && time <= ranges.end(i)) return true;
-  }
-  return false;
 }
 
 export function createNativePlaybackBackend(video: HTMLVideoElement, config?: Partial<PlayerConfig>): PlaybackBackend {

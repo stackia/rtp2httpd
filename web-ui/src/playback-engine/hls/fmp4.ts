@@ -82,7 +82,7 @@ export function splitInitFromSegment(data: Uint8Array): { init: Uint8Array; medi
   return { init: data, media: data.subarray(data.byteLength) };
 }
 
-export interface InitSegmentInfo {
+interface InitSegmentInfo {
   codecs: string[];
   /** trackId -> timescale */
   timescales: Map<number, number>;
@@ -97,10 +97,7 @@ export interface InitSegmentTrackInfo {
   scanType?: "progressive" | "interlaced";
   fieldOrder?: "tff" | "bff";
   channelCount?: number;
-  colourPrimaries?: number;
   transferCharacteristics?: number;
-  matrixCoefficients?: number;
-  fullRange?: boolean;
 }
 
 const hex2 = (v: number) => v.toString(16).padStart(2, "0");
@@ -243,23 +240,12 @@ function sampleEntryCodec(data: Uint8Array, entry: BoxRange): string | null {
   }
 }
 
-function parseColourInformation(data: Uint8Array, entry: BoxRange): Partial<InitSegmentTrackInfo> {
+function parseTransferCharacteristics(data: Uint8Array, entry: BoxRange): number | undefined {
   const colourBox = findBox(data, entry.start + 78, entry.end, "colr");
-  if (!colourBox || !hasBytes(data, colourBox.start, 10, colourBox.end)) return {};
-
+  if (!colourBox) return undefined;
   const colourType = readFourCc(data, colourBox.start, colourBox.end);
-  if (colourType !== "nclx" && colourType !== "nclc") return {};
-
-  const colourPrimaries = readUint16(data, colourBox.start + 4, colourBox.end);
-  const transferCharacteristics = readUint16(data, colourBox.start + 6, colourBox.end);
-  const matrixCoefficients = readUint16(data, colourBox.start + 8, colourBox.end);
-  if (colourPrimaries === null || transferCharacteristics === null || matrixCoefficients === null) return {};
-
-  const fullRange =
-    colourType === "nclx" && hasBytes(data, colourBox.start + 10, 1, colourBox.end)
-      ? (data[colourBox.start + 10] & 0x80) !== 0
-      : undefined;
-  return { colourPrimaries, transferCharacteristics, matrixCoefficients, fullRange };
+  if (colourType !== "nclx" && colourType !== "nclc") return undefined;
+  return readUint16(data, colourBox.start + 6, colourBox.end) ?? undefined;
 }
 
 function parseScan(data: Uint8Array, entry: BoxRange): Pick<InitSegmentTrackInfo, "scanType" | "fieldOrder"> {
@@ -293,7 +279,7 @@ function parseSampleEntryTrack(
       width: width && width > 0 ? width : undefined,
       height: height && height > 0 ? height : undefined,
       ...parseScan(data, entry),
-      ...parseColourInformation(data, entry),
+      transferCharacteristics: parseTransferCharacteristics(data, entry),
     };
   }
 

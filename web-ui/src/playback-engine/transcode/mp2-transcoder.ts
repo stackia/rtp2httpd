@@ -91,7 +91,7 @@ async function loadExports(wasmUrl: string, signal: AbortSignal): Promise<Transc
   return cachedExports;
 }
 
-export async function instantiateTranscoder(wasm: BufferSource): Promise<TranscoderExports> {
+async function instantiateTranscoder(wasm: BufferSource): Promise<TranscoderExports> {
   const { instance } = await WebAssembly.instantiate(wasm, { env: { emscripten_notify_memory_growth: () => {} } });
   const exports = instance.exports as unknown as TranscoderExports;
   exports._initialize();

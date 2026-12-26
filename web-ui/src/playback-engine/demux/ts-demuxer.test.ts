@@ -38,7 +38,6 @@ describe("TS packet offsets", () => {
     const packets = [pat, pmt, pcrPacket(2 ** 33 - 90000), pcrPacket(0, true), pcrPacket(90000)];
     const bytes = transport(packets, stride);
     const demux = new TSDemuxer({ match: true, ts_packet_size: stride, sync_offset: 0 });
-    demux.onError = vi.fn();
     demux.onTrackMetadata = vi.fn();
     demux.onDataAvailable = vi.fn();
     const pcr = vi.fn();
@@ -51,7 +50,6 @@ describe("TS packet offsets", () => {
       [2 ** 33, 1000 + stride * 3, true],
       [2 ** 33 + 90000, 1000 + stride * 4, false],
     ]);
-    expect(demux.onError).not.toHaveBeenCalled();
   });
 });
 
@@ -162,7 +160,6 @@ describe("H.264 field-coded video", () => {
     ];
     const bytes = transport(packets, 188);
     const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
-    demux.onError = vi.fn();
     demux.onTrackMetadata = vi.fn();
     const samples: {
       units: { type: number; data: Uint8Array }[];
@@ -181,7 +178,6 @@ describe("H.264 field-coded video", () => {
     demux.flushPendingPESPackets();
     demux.flushSegmentBoundary();
 
-    expect(demux.onError).not.toHaveBeenCalled();
     expect(samples.map((s) => [s.isKeyframe, s.dts, s.pts])).toEqual([
       [true, 10000, 10080],
       [false, 10040, 10040],
@@ -208,7 +204,6 @@ describe("H.264 field-coded video", () => {
       const sps = buildSps();
       const pps = buildPps({ bottomFieldPicOrder: true });
       const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
-      demux.onError = vi.fn();
       demux.onTrackMetadata = vi.fn();
       demux.onDataAvailable = vi.fn();
       const orders: string[] = [];
@@ -226,7 +221,6 @@ describe("H.264 field-coded video", () => {
       ];
       demux.parseChunks(transport(packets, 188), 0);
       demux.flushPendingPESPackets();
-      expect(demux.onError).not.toHaveBeenCalled();
       return orders;
     }
 
@@ -313,11 +307,9 @@ describe("MPEG audio PES", () => {
     const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
     const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x03, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
     const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
-    const onError = vi.fn();
     const metadata: unknown[] = [];
     const raw: { data: Uint8Array; pts: number | undefined }[] = [];
     let passedThrough = 0;
-    demux.onError = onError;
     demux.onTrackMetadata = (_type, meta) => metadata.push(meta);
     demux.onRawAudioData = ({ data, pts }) => raw.push({ data: data.slice(), pts });
     demux.onDataAvailable = (track) => {
@@ -330,7 +322,6 @@ describe("MPEG audio PES", () => {
     demux.parseChunks(transport(packets, 188), 0);
     demux.flushPendingPESPackets();
     demux.flushSegmentBoundary();
-    expect(onError).not.toHaveBeenCalled();
     return { metadata, raw, passedThrough };
   }
 

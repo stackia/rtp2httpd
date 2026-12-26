@@ -2,9 +2,9 @@
 export interface PlayerConfig {
   /** Chase live stream latency by changing playbackRate. @default true */
   liveSync: boolean;
-  /** Maximum acceptable buffer latency in seconds. Requires `liveSync: true`. @default 1.2 */
+  /** Maximum acceptable buffer latency in seconds. Requires `liveSync: true`. @default 3 */
   liveSyncMaxLatency: number;
-  /** Target latency in seconds to chase when latency exceeds `liveSyncMaxLatency`. Requires `liveSync: true`. @default 0.8 */
+  /** Target latency in seconds to chase when latency exceeds `liveSyncMaxLatency`. Requires `liveSync: true`. @default 1.5 */
   liveSyncTargetLatency: number;
   /** PlaybackRate (clamped to [1, 2]) used for latency chasing. Requires `liveSync: true`. @default 1.2 */
   liveSyncPlaybackRate: number;
@@ -18,11 +18,7 @@ export interface PlayerConfig {
   /** Min backward buffer to retain after cleanup in seconds. @default 120 */
   bufferCleanupMinBackward: number;
 
-  /** Referrer policy for HTTP requests. Applied to each segment's `referrerPolicy` field. */
-  referrerPolicy: string | undefined;
-  /** Additional headers to add to HTTP requests. */
-  headers: Record<string, string> | undefined;
-  /** Frontend log level: 0=FATAL, 1=ERROR, 2=WARN, 3=INFO, 4=DEBUG/VERBOSE. */
+  /** Frontend log level: 0=none, 1=ERROR, 2=WARN, 3=INFO, 4=VERBOSE. */
   logLevel: number | undefined;
 }
 
@@ -37,11 +33,5 @@ export const defaultConfig: PlayerConfig = {
   bufferCleanupMaxBackward: 180,
   bufferCleanupMinBackward: 120,
 
-  referrerPolicy: undefined,
-  headers: undefined,
   logLevel: undefined,
 };
-
-export function createDefaultConfig(): PlayerConfig {
-  return { ...defaultConfig };
-}

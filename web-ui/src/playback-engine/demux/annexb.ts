@@ -1,12 +1,12 @@
+import Log from "../utils/logger";
+
 /**
  * Find the next Annex-B start code at or after `startOffset`.
  *
- * This preserves the parsers' existing boundary semantics: a three-byte start
- * code must have a following NAL header byte, while a four-byte start code can
- * end at the end of the buffer. The latter is retained for compatibility with
- * the previous scanner, even though such an empty trailing NAL is malformed.
+ * A three-byte start code must have a following NAL header byte, while a
+ * four-byte start code may end the buffer.
  */
-export function findAnnexBStartCodeOffset(data: Uint8Array, startOffset: number): number {
+function findAnnexBStartCodeOffset(data: Uint8Array, startOffset: number): number {
   const length = data.byteLength;
   let oneOffset = Math.max(2, startOffset + 2);
 
@@ -33,4 +33,20 @@ export function findAnnexBStartCodeOffset(data: Uint8Array, startOffset: number)
   }
 
   return length;
+}
+
+/** Iterate over the valid NAL units of an Annex-B byte stream, without their start codes. */
+export function* annexBNalUnits(data: Uint8Array): Generator<Uint8Array> {
+  let startCode = findAnnexBStartCodeOffset(data, 0);
+  if (startCode === data.byteLength) {
+    Log.e("AnnexB", "No start code in payload");
+  }
+  while (startCode < data.byteLength) {
+    const start = startCode + (data[startCode + 2] === 1 ? 3 : 4);
+    startCode = findAnnexBStartCodeOffset(data, start);
+    const forbiddenBit = data[start] & 0x80;
+    if (startCode > start && !forbiddenBit) {
+      yield data.subarray(start, startCode);
+    }
+  }
 }

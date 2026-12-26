@@ -37,7 +37,7 @@ vi.mock("../io/fetch-loader", () => ({
 }));
 
 const { default: Pipeline } = await import("./pipeline");
-const { createDefaultConfig } = await import("../config");
+const { defaultConfig } = await import("../config");
 const { Mp2Transcoder: Transcoder } = await import("../transcode/mp2-transcoder");
 
 const fakeTranscoder = {
@@ -62,7 +62,7 @@ const signalOfLoad = (index: number) => load.mock.calls[index][1] as AbortSignal
 function createPipeline() {
   const pipeline = new Pipeline(
     [{ url: "http://host/a.ts", duration: 10 }],
-    { ...createDefaultConfig(), wasmDecoders: { mp2: "http://host/mp2.wasm" } },
+    { ...defaultConfig, wasmDecoders: { mp2: "http://host/mp2.wasm" } },
     {
       onInitSegment: (type) => events.push(`init ${type}`),
       onMediaSegment: (type) => events.push(`media ${type}`),

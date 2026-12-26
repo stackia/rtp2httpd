@@ -106,8 +106,10 @@ export interface PlaybackBackend {
 /** Private controller used by the MSE backend. */
 export interface MSEPlaybackController {
   onError: ((error: PlayerError) => void) | null;
-  onLiveStateChange?: ((isLive: boolean) => void) | null;
-  onMediaInfo?: ((info: PlayerMediaInfo) => void) | null;
+  /** Called when a seek target is not buffered, so the stream has to be loaded from there. */
+  onSeekNeeded: ((seconds: number) => void) | null;
+  onLiveStateChange: ((isLive: boolean) => void) | null;
+  onMediaInfo: ((info: PlayerMediaInfo) => void) | null;
   loadSegments(segments: PlayerSegment[]): void;
   seek(seconds: number): void;
   goLive(targetMseSeconds: number): void;

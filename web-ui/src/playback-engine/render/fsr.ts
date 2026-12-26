@@ -1,4 +1,10 @@
-import { createProgram, FRAMEBUFFER_VERTEX_SHADER } from "./filters/gl-utils";
+import {
+  createProgram,
+  createRenderTarget,
+  deleteRenderTarget,
+  FRAMEBUFFER_VERTEX_SHADER,
+  type RenderTarget,
+} from "./filters/gl-utils";
 import type { Presenter } from "./presenters";
 
 /**
@@ -297,13 +303,6 @@ void main() {
 }
 `;
 
-interface IntermediateTarget {
-  fbo: WebGLFramebuffer;
-  texture: WebGLTexture;
-  width: number;
-  height: number;
-}
-
 /**
  * FSR1 upscale presenter: EASU (source -> intermediate, at output size) then
  * RCAS (intermediate -> bound framebuffer). When the output is no larger
@@ -328,7 +327,7 @@ export class FsrPresenter implements Presenter {
   private rcasFlipYLocation: WebGLUniformLocation | null = null;
   private rcasUpscaledLocation: WebGLUniformLocation | null = null;
 
-  private intermediate: IntermediateTarget | null = null;
+  private intermediate: RenderTarget | null = null;
 
   init(gl: WebGL2RenderingContext): void {
     this.easuProgram = createProgram(gl, FRAMEBUFFER_VERTEX_SHADER, EASU_FRAGMENT_SHADER);
@@ -371,7 +370,7 @@ export class FsrPresenter implements Presenter {
 
     const upscaling = dstWidth > srcWidth + 0.5 || dstHeight > srcHeight + 0.5;
     if (!upscaling) {
-      this.deleteIntermediateTarget(gl);
+      this.releaseTransientResources(gl);
       this.runRcas(gl, texture, dstWidth, dstHeight, outputFbo, flipY, false);
       return;
     }
@@ -437,71 +436,24 @@ export class FsrPresenter implements Presenter {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  private ensureIntermediateTarget(
-    gl: WebGL2RenderingContext,
-    width: number,
-    height: number,
-  ): IntermediateTarget | null {
+  private ensureIntermediateTarget(gl: WebGL2RenderingContext, width: number, height: number): RenderTarget | null {
     if (this.intermediate?.width === width && this.intermediate.height === height) return this.intermediate;
-    this.deleteIntermediateTarget(gl);
-
-    const texture = gl.createTexture();
-    if (!texture) return null;
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGB10_A2, width, height);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
-    const fbo = gl.createFramebuffer();
-    if (!fbo) {
-      gl.deleteTexture(texture);
-      return null;
-    }
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      gl.deleteFramebuffer(fbo);
-      gl.deleteTexture(texture);
-      return null;
-    }
-
-    this.intermediate = { fbo, texture, width, height };
+    this.releaseTransientResources(gl);
+    this.intermediate = createRenderTarget(gl, gl.RGB10_A2, width, height);
     return this.intermediate;
   }
 
-  private deleteIntermediateTarget(gl: WebGL2RenderingContext): void {
+  releaseTransientResources(gl: WebGL2RenderingContext): void {
     if (!this.intermediate) return;
-    gl.deleteFramebuffer(this.intermediate.fbo);
-    gl.deleteTexture(this.intermediate.texture);
+    deleteRenderTarget(gl, this.intermediate);
     this.intermediate = null;
   }
 
-  releaseTransientResources(gl: WebGL2RenderingContext): void {
-    this.deleteIntermediateTarget(gl);
-  }
-
   destroy(gl: WebGL2RenderingContext): void {
-    if (this.easuProgram) {
-      gl.deleteProgram(this.easuProgram);
-      this.easuProgram = null;
-    }
-    if (this.rcasProgram) {
-      gl.deleteProgram(this.rcasProgram);
-      this.rcasProgram = null;
-    }
+    gl.deleteProgram(this.easuProgram);
+    gl.deleteProgram(this.rcasProgram);
+    this.easuProgram = null;
+    this.rcasProgram = null;
     this.releaseTransientResources(gl);
-    this.easuInputLocation = null;
-    this.easuSrcSizeLocation = null;
-    this.easuDstSizeLocation = null;
-    this.easuFlipYLocation = null;
-    this.rcasInputLocation = null;
-    this.rcasTexelSizeLocation = null;
-    this.rcasScaleLocation = null;
-    this.rcasFlipYLocation = null;
-    this.rcasUpscaledLocation = null;
   }
 }

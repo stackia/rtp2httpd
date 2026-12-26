@@ -91,6 +91,20 @@ describe("BitReader / BitWriter", () => {
     }
   });
 
+  it("reads bytes at any bit position", () => {
+    const src = zeroHeavyBytes(random(5), 12);
+    for (let shift = 0; shift < 8; shift++) {
+      const w = new BitWriter();
+      w.u(8, 0xff);
+      w.copyBits(new Uint8Array(1), 0, shift);
+      w.copyBits(src, 0, 96);
+      w.trailingBits();
+      const r = new BitReader(w.finish(), 8 + shift);
+      expect([...r.bytes(12)]).toEqual([...src]);
+      expect(r.pos).toBe(104 + shift);
+    }
+  });
+
   it("finds the stop bit", () => {
     expect(findRbspStopBit(new Uint8Array([0x65, 0x80]))).toBe(8);
     expect(findRbspStopBit(new Uint8Array([0x65, 0x81, 0x00, 0x00]))).toBe(15);

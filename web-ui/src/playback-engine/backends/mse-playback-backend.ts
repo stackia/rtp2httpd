@@ -7,9 +7,7 @@ import { createPlaybackEventEmitter, resolveSegmentUrls } from "./backend-utils"
 
 function resolveConfig(config?: Partial<PlayerConfig>): PlayerConfig {
   const fullConfig: PlayerConfig = { ...defaultConfig, ...config };
-  fullConfig.logLevel = config?.logLevel ?? getRuntimeLogLevel() ?? fullConfig.logLevel;
-  Log.setLogLevel(fullConfig.logLevel);
-  fullConfig.logLevel = Log.LOG_LEVEL;
+  fullConfig.logLevel = Log.setLogLevel(config?.logLevel ?? getRuntimeLogLevel());
 
   // Resolve WASM URLs to absolute so they work inside inline blob workers.
   if (fullConfig.wasmDecoders.mp2) {
@@ -49,8 +47,9 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
 
   function getController(): MSEPlaybackController {
     if (!controller) {
-      controller = createMSEPlaybackController(video, fullConfig, events.getHandlers("seek-needed"));
+      controller = createMSEPlaybackController(video, fullConfig);
       controller.onError = (error) => events.emit("error", error);
+      controller.onSeekNeeded = (seconds) => events.emit("seek-needed", seconds);
       controller.onLiveStateChange = (isLive) => events.emit("live-state-change", isLive);
       controller.onMediaInfo = (info) => events.emit("media-info", info);
     }
@@ -87,7 +86,9 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
     seek: (seconds) => controller?.seek(seconds),
     goLive: (targetMseSeconds) => controller?.goLive(targetMseSeconds),
     setLiveSessionAnchor: (anchor: LiveSessionAnchor) => controller?.setLiveSessionAnchor(anchor),
-    setLiveSync: (enabled) => controller?.setLiveSync(enabled),
+    setLiveSync(enabled) {
+      if (!destroyed) getController().setLiveSync(enabled);
+    },
 
     stop() {
       if (destroyed) return;
@@ -121,11 +122,6 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
 
 export function isMSEPlaybackSupported(): boolean {
   const avcMime = 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
-  const mse = (self as unknown as Record<string, unknown>).MediaSource as
-    | { isTypeSupported?: (type: string) => boolean }
-    | undefined;
-  const managedMse = (self as unknown as Record<string, unknown>).ManagedMediaSource as
-    | { isTypeSupported?: (type: string) => boolean }
-    | undefined;
-  return !!(mse?.isTypeSupported?.(avcMime) || managedMse?.isTypeSupported?.(avcMime));
+  const scope = self as unknown as Record<string, { isTypeSupported?: (type: string) => boolean } | undefined>;
+  return !!(scope.MediaSource?.isTypeSupported?.(avcMime) || scope.ManagedMediaSource?.isTypeSupported?.(avcMime));
 }

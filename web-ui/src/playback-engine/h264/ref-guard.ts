@@ -59,11 +59,10 @@ const MAX_PARSE_FAILURES = 200;
 
 export interface GuardUnit {
   data: Uint8Array;
-  lengthPrefixed?: boolean;
   type?: number;
 }
 
-export interface GuardSample {
+interface GuardSample {
   units: GuardUnit[];
   isKeyframe: boolean;
   /** Presentation time on any clock that is consistent within an epoch. */
@@ -435,9 +434,9 @@ function spsKey(sps: H264Sps): string {
   ].join(",");
 }
 
-/** Bytes a unit occupies in the mdat: the remuxer prefixes units flagged lengthPrefixed === false. */
+/** Bytes a unit occupies in the mdat, including its length prefix. */
 function unitSize(unit: GuardUnit): number {
-  return unit.lengthPrefixed === false ? 4 + unit.data.byteLength : unit.data.byteLength;
+  return 4 + unit.data.byteLength;
 }
 
 export class H264ReferenceGuard {
@@ -523,7 +522,7 @@ export class H264ReferenceGuard {
 
     for (const unit of sample.units) {
       const nal = unit.data;
-      if (unit.lengthPrefixed !== false || nal.byteLength === 0) {
+      if (nal.byteLength === 0) {
         units.push(unit);
         continue;
       }
@@ -643,7 +642,7 @@ export class H264ReferenceGuard {
 
     if (keyframe && !entry && firstHeader.nalType !== NAL_IDR && !hasRecoveryPoint) {
       // Chromium only treats non-IDR pictures as keyframes with a recovery point SEI.
-      units.splice(first[0].unitIndex, 0, { data: buildRecoveryPointSei(), lengthPrefixed: false, type: NAL_SEI });
+      units.splice(first[0].unitIndex, 0, { data: buildRecoveryPointSei(), type: NAL_SEI });
     }
     return this.finish(units, keyframe);
   }

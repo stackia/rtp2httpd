@@ -1,5 +1,5 @@
-export type VideoCodecFamily = "h264" | "hevc" | "vp9" | "av1";
-export type AudioCodecFamily = "aac" | "ac3" | "eac3" | "mp2" | "mp3" | "opus";
+type VideoCodecFamily = "h264" | "hevc" | "vp9" | "av1";
+type AudioCodecFamily = "aac" | "ac3" | "eac3" | "mp2" | "mp3" | "opus";
 
 function normalizeCodec(codec: string | undefined): string {
   return (

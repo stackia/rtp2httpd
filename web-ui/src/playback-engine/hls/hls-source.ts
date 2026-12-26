@@ -1,11 +1,10 @@
-import type { PlayerConfig } from "../config";
+import { REFERRER_POLICY } from "../io/fetch-loader";
 import Log from "../utils/logger";
 import type { SegmentMeta, SegmentSource } from "../worker/segment-source";
 import { type HlsMediaPlaylist, type HlsVariant, parseM3U8 } from "./m3u8";
 
 export interface HlsInfo {
   live: boolean;
-  targetDuration: number;
   totalDuration: number;
   /** Selected variant hints from the multivariant playlist, if any. */
   bandwidth?: number;
@@ -38,7 +37,6 @@ export class HlsSource implements SegmentSource {
   onInfo: ((info: HlsInfo) => void) | null = null;
 
   private url: string;
-  private readonly config: PlayerConfig;
   private readonly abort = new AbortController();
   private destroyed = false;
 
@@ -62,16 +60,14 @@ export class HlsSource implements SegmentSource {
   /** Playlist content already fetched during HLS detection, consumed on the first load. */
   private preloaded: { text: string; url: string } | null;
 
-  constructor(url: string, config: PlayerConfig, preloaded?: { text: string; url: string }) {
+  constructor(url: string, preloaded?: { text: string; url: string }) {
     this.url = preloaded?.url ?? url;
-    this.config = config;
     this.preloaded = preloaded ?? null;
   }
 
   get info(): HlsInfo {
     return {
       live: this.live,
-      targetDuration: this.targetDuration,
       totalDuration: this.totalDuration,
       ...this.selectedVariant,
     };
@@ -218,9 +214,8 @@ export class HlsSource implements SegmentSource {
     let response: Response;
     try {
       response = await fetch(url, {
-        headers: this.config.headers,
         signal: this.abort.signal,
-        referrerPolicy: (this.config.referrerPolicy as ReferrerPolicy | undefined) ?? "no-referrer-when-downgrade",
+        referrerPolicy: REFERRER_POLICY,
       });
     } catch (error) {
       if (this.abort.signal.aborted) throw error;

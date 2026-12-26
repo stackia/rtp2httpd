@@ -13,7 +13,7 @@ function stream(spsOptions = {}, ppsOptions = {}) {
   const parsedSps = parseSps(sps.nal) as H264Sps;
   const parsedPps = parsePps(pps.nal) as H264Pps;
   const params = { sps: () => parsedSps, pps: () => parsedPps };
-  const unit = (data: Uint8Array): GuardUnit => ({ data, lengthPrefixed: false });
+  const unit = (data: Uint8Array): GuardUnit => ({ data });
   const aud = unit(new Uint8Array([0x09, 0xf0]));
   return {
     paramUnits: [unit(sps.nal), unit(pps.nal)],
@@ -216,7 +216,7 @@ describe("H264ReferenceGuard: progressive streams", () => {
   it("passes closed-GOP streams through unchanged apart from SEI", () => {
     const s = stream(SPS);
     const guard = new H264ReferenceGuard();
-    const picTiming = { data: new Uint8Array([0x06, 0x01, 0x02, 0x12, 0x34, 0x80]), lengthPrefixed: false };
+    const picTiming = { data: new Uint8Array([0x06, 0x01, 0x02, 0x12, 0x34, 0x80]) };
     const input = [
       s.sample([{ sliceType: 7, idr: true, frameNum: 0, pocLsb: 0 }], {
         pts: 0,

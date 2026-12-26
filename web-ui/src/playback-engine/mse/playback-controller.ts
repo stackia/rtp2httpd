@@ -1,23 +1,14 @@
 import type { PlayerConfig } from "../config";
 import { PlayerErrors } from "../errors";
+import { inferSourceMode, type SourceMode } from "../source-mode";
+import { containsTime, forwardBufferAhead } from "../timeline/time-ranges";
 import { type LiveSessionAnchor, lagBehindLiveEdge } from "../timeline/wall-clock";
 import type { MSEPlaybackController, PlayerSegment } from "../types";
 import Log from "../utils/logger";
 import type { WorkerCommand, WorkerEvent } from "../worker/messages";
 import TransmuxWorker from "../worker/transmux-worker.ts?worker&inline";
 import { setupLiveSync } from "./live-sync";
-import { createMediaSourceController, type MediaSourceController } from "./media-source";
-
-/** Check if a given time position is within any buffered range of the video element. */
-export function isBuffered(video: HTMLMediaElement, seconds: number): boolean {
-  const buffered = video.buffered;
-  for (let i = 0; i < buffered.length; i++) {
-    if (seconds >= buffered.start(i) && seconds <= buffered.end(i)) {
-      return true;
-    }
-  }
-  return false;
-}
+import { createMediaSourceController, type MediaSourceController, type TrackInitSegment } from "./media-source";
 
 /** Forward buffer watermarks for HLS VOD/EVENT: pause fetching when far ahead of playback. */
 const VOD_FORWARD_BUFFER_PAUSE = 30;
@@ -34,15 +25,8 @@ const GAP_WATCHDOG_INTERVAL_MS = 250;
 const GAP_RANGE_END_TOLERANCE = 0.25;
 /** Land slightly inside the next range so the element does not stall on its boundary. */
 const GAP_JUMP_OFFSET = 0.01;
-const HLS_URL_RE = /\.m3u8?($|\?)/i;
 
-type SourceMode = "continuous-live-ts" | "static-ts-list" | "hls";
-
-export function createMSEPlaybackController(
-  video: HTMLVideoElement,
-  config: PlayerConfig,
-  seekHandlers: Set<(s: number) => void>,
-): MSEPlaybackController {
+export function createMSEPlaybackController(video: HTMLVideoElement, config: PlayerConfig): MSEPlaybackController {
   let mse: MediaSourceController | null = null;
   let worker: Worker | null = null;
   let workerInitialized = false;
@@ -70,20 +54,23 @@ export function createMSEPlaybackController(
   // QuotaExceededError ("reached the limit") and the stream plays without sound.
   // Flushing both inits in one task creates all SourceBuffers before any init
   // segment parse can complete (the append algorithm runs as a queued task).
-  let pendingInits: { track: "video" | "audio"; data: ArrayBuffer; codec: string; container: string }[] = [];
+  let pendingInits: TrackInitSegment[] = [];
 
   function flushPendingInits(): void {
     if (pendingInits.length === 0) return;
     const inits = pendingInits;
     pendingInits = [];
     for (const init of inits) {
-      mse?.appendInit(init.track, init.data, init.codec, init.container);
+      mse?.appendInit(init);
     }
   }
 
-  function handleWorkerMessage(e: MessageEvent): void {
-    const msg = e.data as WorkerEvent | { type: "destroyed" };
-    if (msg.type === "destroyed") return;
+  function postCommand(command: WorkerCommand): void {
+    worker?.postMessage(command);
+  }
+
+  function handleWorkerMessage(e: MessageEvent<WorkerEvent>): void {
+    const msg = e.data;
     // Discard stale messages from a previous load generation
     if (msg.gen !== mseGeneration) return;
     // Other messages can arrive between two init segments; flushing on them would
@@ -93,7 +80,7 @@ export function createMSEPlaybackController(
     }
     switch (msg.type) {
       case "init-segment":
-        pendingInits.push({ track: msg.track, data: msg.data, codec: msg.codec, container: msg.container });
+        pendingInits.push(msg);
         break;
       case "media-info":
         impl.onMediaInfo?.(msg.info);
@@ -103,7 +90,7 @@ export function createMSEPlaybackController(
         break;
       case "error":
         impl.onError?.({
-          category: msg.category === "io" ? "io" : "demux",
+          category: msg.category,
           detail: msg.detail,
           info: msg.info,
           code: msg.code,
@@ -128,27 +115,6 @@ export function createMSEPlaybackController(
         }
         break;
     }
-  }
-
-  function ensureWorker(): Worker {
-    if (!worker) {
-      worker = new TransmuxWorker();
-      worker.onmessage = handleWorkerMessage;
-      workerInitialized = false;
-    }
-    return worker;
-  }
-
-  function getForwardBufferAhead(): number {
-    const buffered = video.buffered;
-    // Measure forward buffer within the range containing currentTime; after a seek
-    // to an unbuffered position, stale ranges further ahead must not count.
-    for (let i = 0; i < buffered.length; i++) {
-      if (video.currentTime >= buffered.start(i) && video.currentTime <= buffered.end(i)) {
-        return buffered.end(i) - video.currentTime;
-      }
-    }
-    return 0;
   }
 
   function getLastBufferedRange(): { start: number; end: number } | null {
@@ -231,17 +197,17 @@ export function createMSEPlaybackController(
     } else {
       bufferFullPaused = true;
     }
-    worker?.postMessage({ type: "pause" } satisfies WorkerCommand);
+    postCommand({ type: "pause" });
   }
 
   function resumeWorkerFromBackpressure(): void {
     watermarkPaused = false;
     bufferFullPaused = false;
-    worker?.postMessage({ type: "resume" } satisfies WorkerCommand);
+    postCommand({ type: "resume" });
   }
 
   function updateFetchBackpressure(): void {
-    const ahead = getForwardBufferAhead();
+    const ahead = forwardBufferAhead(video);
 
     if (watermarkPaused || bufferFullPaused) {
       if (ahead < BACKPRESSURE_RESUME_BUFFER_AHEAD) {
@@ -258,66 +224,41 @@ export function createMSEPlaybackController(
   /** Batching saves work, but holds media back that a thin live buffer needs. */
   function updateLiveBatching(): void {
     if (sourceMode !== "continuous-live-ts") return;
-    const ahead = getForwardBufferAhead();
+    const ahead = forwardBufferAhead(video);
     const enabled = ahead >= (liveBatching ? LIVE_BATCHING_DISABLE_BUFFER : LIVE_BATCHING_ENABLE_BUFFER);
     if (enabled === liveBatching) return;
     liveBatching = enabled;
-    worker?.postMessage({ type: "set-media-batching", enabled } satisfies WorkerCommand);
-  }
-
-  /** Re-evaluate fetching after an in-buffer seek (worker may have paused on buffer full). */
-  function resumeWorkerAfterBufferSeek(): void {
-    updateFetchBackpressure();
-    updateLiveState();
+    postCommand({ type: "set-media-batching", enabled });
   }
 
   /** Seek within existing MSE buffer without reloading the stream. */
   function bufferSeek(seconds: number): boolean {
-    if (!isBuffered(video, seconds)) {
+    if (!containsTime(video.buffered, seconds)) {
       return false;
     }
     video.currentTime = seconds;
-    resumeWorkerAfterBufferSeek();
+    // The worker may have paused because the buffer was full.
+    updateFetchBackpressure();
+    updateLiveState();
     return true;
   }
 
   function seekTo(seconds: number): void {
-    if (bufferSeek(seconds)) {
-      return;
-    }
-    for (const h of seekHandlers) {
-      h(seconds);
+    if (!bufferSeek(seconds)) {
+      impl.onSeekNeeded?.(seconds);
     }
   }
 
   function goLiveTo(targetMseSeconds: number): void {
-    if (sourceMode === "continuous-live-ts") {
-      const bufferedTarget = getContinuousLiveTsGoLiveTarget();
-      if (bufferedTarget !== null && bufferSeek(bufferedTarget)) {
-        return;
-      }
-      // Use the session target for the fallback so the outer handler treats it as a live-edge reload.
-      for (const h of seekHandlers) {
-        h(targetMseSeconds);
-      }
+    if (sourceMode !== "continuous-live-ts") {
+      seekTo(targetMseSeconds);
       return;
     }
-
-    seekTo(targetMseSeconds);
-  }
-
-  function inferSourceMode(segments: PlayerSegment[]): SourceMode {
-    const firstSegment = segments[0];
-    if (!firstSegment) {
-      return "static-ts-list";
+    const bufferedTarget = getContinuousLiveTsGoLiveTarget();
+    if (bufferedTarget === null || !bufferSeek(bufferedTarget)) {
+      // Use the session target for the fallback so the outer handler treats it as a live-edge reload.
+      impl.onSeekNeeded?.(targetMseSeconds);
     }
-    if (segments.length === 1 && HLS_URL_RE.test(firstSegment.url)) {
-      return "hls";
-    }
-    if (segments.length === 1 && (firstSegment.duration ?? 0) === 0) {
-      return "continuous-live-ts";
-    }
-    return "static-ts-list";
   }
 
   function resetFetchBackpressure(): void {
@@ -329,16 +270,15 @@ export function createMSEPlaybackController(
   }
 
   function loadInWorker(segments: PlayerSegment[]): void {
-    const w = ensureWorker();
-    if (!workerInitialized) {
-      const initCmd: WorkerCommand = { type: "init", segments, config, gen: mseGeneration };
-      w.postMessage(initCmd);
-      const startCmd: WorkerCommand = { type: "start" };
-      w.postMessage(startCmd);
-      workerInitialized = true;
+    if (!worker) {
+      worker = new TransmuxWorker();
+      worker.onmessage = handleWorkerMessage;
+    }
+    if (workerInitialized) {
+      postCommand({ type: "load-segments", segments, gen: mseGeneration });
     } else {
-      const cmd: WorkerCommand = { type: "load-segments", segments, gen: mseGeneration };
-      w.postMessage(cmd);
+      postCommand({ type: "init", segments, config, gen: mseGeneration });
+      workerInitialized = true;
     }
   }
 
@@ -374,17 +314,16 @@ export function createMSEPlaybackController(
         updateFetchBackpressure();
         return;
       }
-      worker?.postMessage({ type: "resume" } satisfies WorkerCommand);
+      postCommand({ type: "resume" });
     };
 
-    // Note: onEndStreaming intentionally does NOT pause the worker. The MSE layer
-    // already defers appends while ManagedMediaSource streaming=false.
+    // The worker is not paused when streaming ends: the MSE layer already defers
+    // appends while ManagedMediaSource streaming=false.
 
     mse.onSourceClose = () => {
       // The UA killed the media pipeline (e.g. iOS reclaiming resources in
       // background). Stop fetching — this session cannot be revived.
-      const cmd: WorkerCommand = { type: "pause" };
-      worker?.postMessage(cmd);
+      postCommand({ type: "pause" });
       if (document.visibilityState === "visible") {
         // Unexpected closure while visible: surface as an error so the app retries
         impl.onError?.({
@@ -418,9 +357,12 @@ export function createMSEPlaybackController(
     };
   }
 
-  function initLiveHelpers(): void {
-    if (!destroyLiveSync && liveSyncEnabled) {
-      destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency);
+  function applyLiveSync(): void {
+    if (liveSyncEnabled) {
+      destroyLiveSync ??= setupLiveSync(video, config, getLiveEdgeLatency);
+    } else {
+      destroyLiveSync?.();
+      destroyLiveSync = null;
     }
   }
 
@@ -486,6 +428,9 @@ export function createMSEPlaybackController(
 
   const impl: MSEPlaybackController = {
     onError: null,
+    onSeekNeeded: null,
+    onLiveStateChange: null,
+    onMediaInfo: null,
 
     loadSegments(segments: PlayerSegment[]) {
       mseGeneration++;
@@ -495,33 +440,19 @@ export function createMSEPlaybackController(
       hlsLive = null;
       resetFetchBackpressure();
       updateLiveState();
-      if (mse) {
-        mse.destroy();
-        mse = null;
-      }
+      mse?.destroy();
       initMSE();
-      initLiveHelpers();
+      applyLiveSync();
       bufferHoleTimer ??= setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
     },
 
     setLiveSync(enabled: boolean) {
-      if (enabled && !destroyLiveSync) {
-        liveSyncEnabled = true;
-        destroyLiveSync = setupLiveSync(video, config, getLiveEdgeLatency);
-      } else if (!enabled && destroyLiveSync) {
-        liveSyncEnabled = false;
-        destroyLiveSync();
-        destroyLiveSync = null;
-      }
+      liveSyncEnabled = enabled;
+      applyLiveSync();
     },
 
-    seek(seconds: number) {
-      seekTo(seconds);
-    },
-
-    goLive(targetMseSeconds: number) {
-      goLiveTo(targetMseSeconds);
-    },
+    seek: seekTo,
+    goLive: goLiveTo,
 
     setLiveSessionAnchor(anchor: LiveSessionAnchor) {
       liveSessionAnchor = anchor;
@@ -538,15 +469,10 @@ export function createMSEPlaybackController(
       sourceMode = "static-ts-list";
       hlsLive = null;
       updateLiveState();
-      if (worker) {
-        const cmd: WorkerCommand = { type: "reset" };
-        worker.postMessage(cmd);
-        workerInitialized = false;
-      }
-      if (mse) {
-        mse.destroy();
-        mse = null;
-      }
+      postCommand({ type: "reset" });
+      workerInitialized = false;
+      mse?.destroy();
+      mse = null;
       destroyLiveSync?.();
       destroyLiveSync = null;
     },
@@ -556,13 +482,8 @@ export function createMSEPlaybackController(
       video.removeEventListener("play", onVideoPlay);
       video.removeEventListener("timeupdate", onVideoTimeUpdate);
       video.removeEventListener("error", onVideoError);
-      if (worker) {
-        const cmd: WorkerCommand = { type: "destroy" };
-        worker.postMessage(cmd);
-        worker.terminate();
-        worker = null;
-      }
-      workerInitialized = false;
+      worker?.terminate();
+      worker = null;
     },
   };
 

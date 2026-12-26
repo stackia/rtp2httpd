@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createTrack, type TrackMetadata } from "../demux/types";
 import type { AudioTranscoder, DecodedPayload } from "../transcode/mp2-transcoder";
 import MP4Remuxer from "./mp4-remuxer";
 
@@ -149,10 +150,8 @@ class Harness {
     this.metadata("audio", { codec: "mp2", audioSampleRate: sampleRate, channelCount: channels });
   }
 
-  metadata(type: string, metadata: Record<string, unknown>) {
-    const producer = {} as { onTrackMetadata: (...args: unknown[]) => void; onDataAvailable: () => void };
-    this.remuxer.bindDataSource(producer);
-    producer.onTrackMetadata(type, { type, id: type === "video" ? 1 : 2, timescale: 1000, duration: 0, ...metadata });
+  metadata(type: "audio" | "video", metadata: Record<string, unknown>) {
+    this.remuxer.setTrackMetadata({ type, ...metadata } as TrackMetadata);
   }
 
   pushVideo(fromMs: number, toMs: number, cts = 80) {
@@ -160,14 +159,14 @@ class Harness {
       const data = new Uint8Array(8);
       new DataView(data.buffer).setFloat64(0, dts + cts);
       const sample = {
-        units: [{ data, lengthPrefixed: false }],
+        units: [{ data }],
         dts,
         pts: dts + cts,
         cts,
         length: 12,
         isKeyframe: true,
       };
-      this.remuxer.remux(null, { type: "video", id: 1, sequenceNumber: 0, samples: [sample], length: 12 }, true);
+      this.remuxer.remux(null, createTrack(1, sample), true);
     }
   }
 
@@ -461,7 +460,7 @@ describe("transcoded audio timeline", () => {
       const dts = EPOCH + 2480 + (i * 1024) / 48;
       return { unit: new Uint8Array(4), length: 4, dts, pts: dts };
     });
-    stream.remuxer.remux({ type: "audio", id: 2, sequenceNumber: 0, samples, length: 12 }, null, true);
+    stream.remuxer.remux(createTrack(2, ...samples), null, true);
     expect(starts).toEqual([mp2EndMs]);
     // A later return to MP2 starts with a clean decoder.
     expect(stream.transcoder.decoderResets).toBe(decoderResets + 1);

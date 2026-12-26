@@ -21,12 +21,12 @@ export function wallClockToMse(wallClock: Date, origin: Date): number {
  * MSE time of the live edge assuming continuous live playback since session start
  * (ignores pauses/rewinds — the broadcast timeline keeps moving).
  */
-export function liveEdgeMse(anchor: LiveSessionAnchor, nowMs = Date.now()): number {
+function liveEdgeMse(anchor: LiveSessionAnchor, nowMs = Date.now()): number {
   return anchor.mseAtSessionStart + (nowMs - anchor.sessionStartMs) / 1000;
 }
 
 /** Wall-clock time of the live edge (for EPG / progress bar). */
-export function liveEdgeWallClock(anchor: LiveSessionAnchor, origin: Date, nowMs = Date.now()): Date {
+function liveEdgeWallClock(anchor: LiveSessionAnchor, origin: Date, nowMs = Date.now()): Date {
   return mseToWallClock(liveEdgeMse(anchor, nowMs), origin);
 }
 

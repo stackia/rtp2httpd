@@ -10,7 +10,7 @@
  * Explicitly unsupported: LL-HLS, EXT-X-MEDIA renditions, encryption, byteranges.
  */
 
-export interface HlsPlaylistSegment {
+interface HlsPlaylistSegment {
   url: string;
   duration: number;
   mediaSequence: number;
@@ -23,7 +23,6 @@ export interface HlsMediaPlaylist {
   /** true when the playlist has no EXT-X-ENDLIST (will keep refreshing). */
   live: boolean;
   targetDuration: number;
-  mediaSequence: number;
   segments: HlsPlaylistSegment[];
   totalDuration: number;
 }
@@ -38,12 +37,12 @@ export interface HlsVariant {
   videoRange?: string;
 }
 
-export interface HlsMultivariantPlaylist {
+interface HlsMultivariantPlaylist {
   kind: "multivariant";
   variants: HlsVariant[];
 }
 
-export type HlsPlaylist = HlsMediaPlaylist | HlsMultivariantPlaylist;
+type HlsPlaylist = HlsMediaPlaylist | HlsMultivariantPlaylist;
 
 /** Parse attribute list like `BANDWIDTH=1280000,CODECS="avc1.4d401f,mp4a.40.2"`. */
 function parseAttributes(input: string): Record<string, string> {
@@ -149,7 +148,6 @@ function parseMedia(lines: string[], baseUrl: string): HlsMediaPlaylist {
     kind: "media",
     live: !ended,
     targetDuration,
-    mediaSequence,
     segments,
     totalDuration,
   };

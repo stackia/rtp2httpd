@@ -1,4 +1,10 @@
-import { createProgram, FRAMEBUFFER_VERTEX_SHADER } from "./filters/gl-utils";
+import {
+  createProgram,
+  createRenderTarget,
+  deleteRenderTarget,
+  FRAMEBUFFER_VERTEX_SHADER,
+  type RenderTarget,
+} from "./filters/gl-utils";
 
 /**
  * Motion-adaptive, recursive video denoising at source resolution. RGB stores
@@ -129,19 +135,12 @@ void main() {
 }
 `;
 
-interface HistoryTarget {
-  texture: WebGLTexture;
-  fbo: WebGLFramebuffer;
-}
-
 export class TemporalDenoiser {
   private program: WebGLProgram | null = null;
   private texelSizeLocation: WebGLUniformLocation | null = null;
   private flipYLocation: WebGLUniformLocation | null = null;
   private hasHistoryLocation: WebGLUniformLocation | null = null;
-  private targets: HistoryTarget[] = [];
-  private width = 0;
-  private height = 0;
+  private targets: RenderTarget[] = [];
   private writeIndex = 0;
   private hasHistory = false;
   private floatHistory = false;
@@ -186,46 +185,25 @@ export class TemporalDenoiser {
   }
 
   private ensureTargets(gl: WebGL2RenderingContext, width: number, height: number): void {
-    if (this.width === width && this.height === height && this.targets.length === 2) return;
+    const [current] = this.targets;
+    if (current?.width === width && current.height === height) return;
     this.releaseTransientResources(gl);
-    try {
-      for (let i = 0; i < 2; i++) {
-        const texture = gl.createTexture();
-        const fbo = gl.createFramebuffer();
-        if (!texture || !fbo) {
-          gl.deleteTexture(texture);
-          gl.deleteFramebuffer(fbo);
-          throw new Error("Unable to allocate video denoise history");
-        }
-        this.targets.push({ texture, fbo });
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        // Half floats avoid accumulating 8-bit rounding errors in dark gradients.
-        gl.texStorage2D(gl.TEXTURE_2D, 1, this.floatHistory ? gl.RGBA16F : gl.RGBA8, width, height);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-          throw new Error("Incomplete video denoise framebuffer");
-        }
+    // Half floats avoid accumulating 8-bit rounding errors in dark gradients.
+    const format = this.floatHistory ? gl.RGBA16F : gl.RGBA8;
+    for (let i = 0; i < 2; i++) {
+      const target = createRenderTarget(gl, format, width, height, gl.NEAREST);
+      if (!target) {
+        this.releaseTransientResources(gl);
+        throw new Error("Unable to allocate video denoise history");
       }
-    } catch (error) {
-      this.releaseTransientResources(gl);
-      throw error;
+      this.targets.push(target);
     }
-    this.width = width;
-    this.height = height;
   }
 
   releaseTransientResources(gl: WebGL2RenderingContext): void {
-    for (const target of this.targets) {
-      gl.deleteTexture(target.texture);
-      gl.deleteFramebuffer(target.fbo);
-    }
+    for (const target of this.targets) deleteRenderTarget(gl, target);
     this.targets = [];
-    this.width = this.height = this.writeIndex = 0;
+    this.writeIndex = 0;
     this.reset();
   }
 
