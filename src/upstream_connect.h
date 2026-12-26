@@ -1,6 +1,7 @@
 #ifndef __UPSTREAM_CONNECT_H__
 #define __UPSTREAM_CONNECT_H__
 
+#include "resolver.h"
 #include <stdint.h>
 
 struct addrinfo;
@@ -17,16 +18,26 @@ typedef struct {
   const char *tag;  /* Log prefix */
   const char *host; /* Borrowed; must outlive the connect attempt */
   int port;
+  resolver_t resolver;
   struct addrinfo *results; /* Owned address list */
   struct addrinfo *next;    /* Next untried address, NULL when exhausted */
   int last_errno;
 } upstream_connect_t;
 
 /**
- * Resolve host and prepare to try its addresses. Replaces any previous list.
- * @return 0 on success, -1 if the host cannot be resolved
+ * Resolve host and prepare to try its addresses. Replaces any previous attempt.
+ * @return 1 if the addresses are known, 0 if the lookup is in progress (call
+ * upstream_connect_resolved() once resolver_has_fd() matches), -1 on error
  */
-int upstream_connect_resolve(upstream_connect_t *uc, const char *tag, const char *host, int port);
+int upstream_connect_start(upstream_connect_t *uc, const char *tag, const char *host, int port, int epoll_fd,
+                           struct connection_s *conn);
+
+/**
+ * Collect the addresses of a finished lookup.
+ * @return 1 if the addresses are known, 0 if the lookup is still in progress,
+ * -1 on error
+ */
+int upstream_connect_resolved(upstream_connect_t *uc);
 
 /**
  * Start connecting to the next address and register the socket with the poller
@@ -51,7 +62,7 @@ int upstream_connect_check(int fd, uint32_t events);
  */
 void upstream_connect_fail(upstream_connect_t *uc, int epoll_fd, int fd, int error);
 
-/** Release the address list. Safe to call repeatedly. */
+/** Abandon a pending lookup and release the address list. Safe to call repeatedly. */
 void upstream_connect_free(upstream_connect_t *uc);
 
 #endif /* __UPSTREAM_CONNECT_H__ */

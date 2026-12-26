@@ -399,6 +399,12 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
     return 0;
   }
 
+  /* Host name lookups finished */
+  if ((ctx->rtsp && ctx->rtsp->initialized) && rtsp_is_resolver_fd(ctx->rtsp, fd))
+    return rtsp_handle_resolver_event(ctx->rtsp, fd);
+  if ((ctx->http_proxy && ctx->http_proxy->initialized) && resolver_has_fd(&ctx->http_proxy->connect.resolver, fd))
+    return http_proxy_handle_resolver_event(ctx->http_proxy);
+
   /* Process RTSP socket events */
   if ((ctx->rtsp && ctx->rtsp->initialized) && ctx->rtsp->socket >= 0 && fd == ctx->rtsp->socket) {
     /* Handle RTSP socket events (handshake and RTP data in PLAYING state) */

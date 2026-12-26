@@ -11,31 +11,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-int upstream_connect_resolve(upstream_connect_t *uc, const char *tag, const char *host, int port) {
-  struct addrinfo hints;
-  char port_str[16];
-  int gai_result;
-
+int upstream_connect_start(upstream_connect_t *uc, const char *tag, const char *host, int port, int epoll_fd,
+                           struct connection_s *conn) {
   upstream_connect_free(uc);
   uc->tag = tag;
   uc->host = host;
   uc->port = port;
   uc->last_errno = 0;
 
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  snprintf(port_str, sizeof(port_str), "%d", port);
-
-  gai_result = getaddrinfo(host, port_str, &hints, &uc->results);
-  if (gai_result != 0) {
-    logger(LOG_ERROR, "%s: Cannot resolve hostname %s: %s", tag, host, gai_strerror(gai_result));
-    uc->results = NULL;
-    return -1;
-  }
-
+  int result = resolver_start(&uc->resolver, host, port, SOCK_STREAM, epoll_fd, conn, &uc->results);
   uc->next = uc->results;
-  return 0;
+  return result;
+}
+
+int upstream_connect_resolved(upstream_connect_t *uc) {
+  int result = resolver_finish(&uc->resolver, &uc->results);
+  uc->next = uc->results;
+  return result;
 }
 
 int upstream_connect_next(upstream_connect_t *uc, const char *ifname, int epoll_fd, struct connection_s *conn,
@@ -109,6 +101,7 @@ void upstream_connect_fail(upstream_connect_t *uc, int epoll_fd, int fd, int err
 }
 
 void upstream_connect_free(upstream_connect_t *uc) {
+  resolver_cancel(&uc->resolver);
   if (uc->results)
     freeaddrinfo(uc->results);
   uc->results = NULL;

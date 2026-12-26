@@ -420,6 +420,8 @@ class MockRTSPServerZTE(_RTSPServerBase):
     onto the media port after that many RTP packets, the way ZTE servers
     acknowledge a punch mid-stream.  It reproduces the stray non-RTP datagram
     that must never reach the client's MPEG-TS output.
+
+    ``source_host`` names the media source in the Transport response.
     """
 
     def __init__(
@@ -430,6 +432,7 @@ class MockRTSPServerZTE(_RTSPServerBase):
         expected_control_port: int | None = None,
         check_source_port: bool = True,
         echo_probe_after: int | None = None,
+        source_host: str | None = None,
     ):
         super().__init__(port)
         self._num_packets = num_packets
@@ -437,6 +440,7 @@ class MockRTSPServerZTE(_RTSPServerBase):
         self._expected_control_port = expected_control_port
         self._check_source_port = check_source_port
         self._echo_probe_after = echo_probe_after
+        self._source_host = source_host
         self._server_rtp_socket: socket.socket | None = None
         self._server_rtcp_socket: socket.socket | None = None
         self._receiver_thread: threading.Thread | None = None
@@ -489,7 +493,8 @@ class MockRTSPServerZTE(_RTSPServerBase):
         self._receiver_thread = threading.Thread(target=self._receive_probes, daemon=True)
         self._receiver_thread.start()
 
-        return f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nTransport: MP2T/RTP/UDP;unicast;client_port={self._client_rtp_port}-{(self._client_rtp_port + 1)};server_port={self._server_rtp_port}-{self._server_rtcp_port}\r\nSession: t1\r\n\r\n"
+        source = f"source={self._source_host};" if self._source_host else ""
+        return f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nTransport: MP2T/RTP/UDP;unicast;{source}client_port={self._client_rtp_port}-{(self._client_rtp_port + 1)};server_port={self._server_rtp_port}-{self._server_rtcp_port}\r\nSession: t1\r\n\r\n"
 
     def _receive_probes(self) -> None:
         assert self._server_rtp_socket is not None
@@ -501,7 +506,7 @@ class MockRTSPServerZTE(_RTSPServerBase):
                 if self._probe_is_valid(payload, source):
                     self._valid_probe.set()
             except TimeoutError:
-                if self._play_started.is_set():
+                if self._play_started.is_set() and self._valid_probe.is_set():
                     return
             except OSError:
                 return

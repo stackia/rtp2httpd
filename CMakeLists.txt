@@ -55,6 +55,7 @@ set(COMMON_SOURCES
   src/http_proxy.c
   src/http_proxy_rewrite.c
   src/stun.c
+  src/resolver.c
   src/upstream_connect.c
   src/snapshot.c
   src/timezone.c

@@ -337,9 +337,25 @@ static int http_proxy_handle_connect_failure(http_proxy_session_t *session, int 
 }
 
 int http_proxy_connect(http_proxy_session_t *session) {
-  if (upstream_connect_resolve(&session->connect, "HTTP Proxy", session->target_host, session->target_port) < 0)
+  int result = upstream_connect_start(&session->connect, "HTTP Proxy", session->target_host, session->target_port,
+                                      session->epoll_fd, session->conn);
+  if (result < 0)
     return -1;
-  return http_proxy_try_next_address(session);
+  /* The connect timeout covers the lookup as well */
+  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
+  return result > 0 ? http_proxy_try_next_address(session) : 0;
+}
+
+int http_proxy_handle_resolver_event(http_proxy_session_t *session) {
+  int result = upstream_connect_resolved(&session->connect);
+
+  if (result == 0)
+    return 0;
+  if (result < 0 || http_proxy_try_next_address(session) < 0) {
+    http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
+    return -1;
+  }
+  return 0;
 }
 
 /* Copy the client's header lines, minus those the proxy sets itself */

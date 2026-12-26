@@ -31,6 +31,7 @@ class R2HProcess:
         capture_log: bool = False,
         listen: str | None = None,
         wait_socket_path: str | None = None,
+        env: dict[str, str] | None = None,
     ):
         self.binary = str(binary)
         self.port = port
@@ -39,6 +40,7 @@ class R2HProcess:
         self.capture_log = capture_log
         self.listen = listen
         self.wait_socket_path = wait_socket_path
+        self.env = env
         self.process: subprocess.Popen | None = None
         self._config_path: str | None = None
         self._log_path: str | None = None
@@ -51,7 +53,12 @@ class R2HProcess:
         log_fd, self._log_path = tempfile.mkstemp(suffix=".log", prefix="r2h_log_")
         self._log_handle = os.fdopen(log_fd, "w")
         try:
-            self.process = subprocess.Popen(args, stdout=self._log_handle, stderr=self._log_handle)
+            self.process = subprocess.Popen(
+                args,
+                stdout=self._log_handle,
+                stderr=self._log_handle,
+                env={**os.environ, **self.env} if self.env else None,
+            )
         except OSError as exc:
             raise RuntimeError(f"failed to spawn rtp2httpd: {exc}.\nCommand: {' '.join(args)}") from exc
         if wait:

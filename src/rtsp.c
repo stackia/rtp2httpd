@@ -64,6 +64,7 @@ static int rtsp_state_machine_advance(rtsp_session_t *session);
 static int rtsp_setup_udp_sockets(rtsp_session_t *session);
 static void rtsp_close_udp_sockets(rtsp_session_t *session, const char *reason);
 static void rtsp_parse_transport_header(rtsp_session_t *session, const char *transport);
+static void rtsp_set_media_source(rtsp_session_t *session, struct addrinfo *results);
 static void rtsp_send_udp_nat_probe(rtsp_session_t *session);
 static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t *conn);
 static int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, connection_t *conn);
@@ -512,6 +513,14 @@ fail:
   return -1;
 }
 
+/* UDP sockets created early for STUN must match the family of the control
+ * connection. Mismatched ones are recreated before SETUP. */
+static void rtsp_set_upstream_family(rtsp_session_t *session, int family) {
+  if (session->rtp_socket >= 0 && session->upstream_family != family)
+    rtsp_close_udp_sockets(session, "upstream address family changed");
+  session->upstream_family = family;
+}
+
 /**
  * Connect to the next resolved address.
  * @return 0 if a connection is in progress, -1 when all addresses failed
@@ -523,15 +532,8 @@ static int rtsp_try_next_address(rtsp_session_t *session) {
   if (sock < 0)
     return -1;
 
-  /* UDP sockets created early for STUN must match the family of the control
-   * connection. They are recreated before SETUP. */
-  if (session->rtp_socket >= 0 && session->upstream_family != family) {
-    rtsp_close_udp_sockets(session, "upstream address family changed");
-    memset(&session->stun, 0, sizeof(session->stun));
-  }
-
   session->socket = sock;
-  session->upstream_family = family;
+  rtsp_set_upstream_family(session, family);
 
   /* Keep RECONNECTING (teardown reconnect path) as-is; otherwise enter
    * CONNECTING. Refresh the timestamp manually for the per-address timeout
@@ -553,16 +555,9 @@ static int rtsp_handle_connect_failure(rtsp_session_t *session, int error) {
   return rtsp_try_next_address(session);
 }
 
-int rtsp_connect(rtsp_session_t *session) {
-  /* A fresh control connection: any close seen on the previous one (redirect,
-   * TEARDOWN reconnect) no longer applies. */
-  session->peer_closed = 0;
-  session->interleaved_skip = 0;
-  session->connect_generation++;
-
-  if (upstream_connect_resolve(&session->connect, "RTSP", session->server_host, session->server_port) < 0)
-    return -1;
-  session->upstream_family = session->connect.next->ai_family;
+/* The upstream addresses are known: start STUN and the first connect attempt */
+static int rtsp_start_connecting(rtsp_session_t *session) {
+  rtsp_set_upstream_family(session, session->connect.next->ai_family);
 
   /* Start STUN discovery in parallel with the TCP connect. The UDP socket has
    * to match the upstream address family, so this cannot happen before the
@@ -570,11 +565,31 @@ int rtsp_connect(rtsp_session_t *session) {
   if (!session->metadata_probe && !session->teardown_requested && config.rtsp_stun_server &&
       config.rtsp_stun_server[0] != '\0' && session->rtp_socket < 0 && !session->stun.in_progress &&
       !session->stun.completed) {
-    if (rtsp_setup_udp_sockets(session) == 0 && stun_send_request(&session->stun, session->rtp_socket) == 0)
+    if (rtsp_setup_udp_sockets(session) == 0 &&
+        stun_start(&session->stun, session->rtp_socket, session->upstream_family, session->epoll_fd, session->conn) ==
+            0)
       logger(LOG_DEBUG, "RTSP: Started STUN discovery before TCP connect");
   }
 
   return rtsp_try_next_address(session);
+}
+
+int rtsp_connect(rtsp_session_t *session) {
+  int result;
+
+  /* A fresh control connection: any close seen on the previous one (redirect,
+   * TEARDOWN reconnect) no longer applies. */
+  session->peer_closed = 0;
+  session->interleaved_skip = 0;
+  session->connect_generation++;
+
+  result = upstream_connect_start(&session->connect, "RTSP", session->server_host, session->server_port,
+                                  session->epoll_fd, session->conn);
+  if (result < 0)
+    return -1;
+  /* The connect timeout covers the lookup as well */
+  rtsp_session_set_state(session, RTSP_STATE_CONNECTING);
+  return result > 0 ? rtsp_start_connecting(session) : 0;
 }
 
 /**
@@ -1462,6 +1477,39 @@ static int rtsp_resume_after_stun(rtsp_session_t *session) {
   return 0;
 }
 
+int rtsp_is_resolver_fd(const rtsp_session_t *session, int fd) {
+  return resolver_has_fd(&session->connect.resolver, fd) || resolver_has_fd(&session->stun.resolver, fd) ||
+         resolver_has_fd(&session->media_source_resolver, fd);
+}
+
+int rtsp_handle_resolver_event(rtsp_session_t *session, int fd) {
+  if (resolver_has_fd(&session->connect.resolver, fd)) {
+    int result = upstream_connect_resolved(&session->connect);
+    if (result == 0)
+      return 0;
+    if (result < 0 || rtsp_start_connecting(session) < 0) {
+      rtsp_session_set_state(session, RTSP_STATE_ERROR);
+      return -1;
+    }
+    return 0;
+  }
+
+  if (resolver_has_fd(&session->stun.resolver, fd)) {
+    if (stun_handle_resolved(&session->stun, session->rtp_socket, session->upstream_family) > 0)
+      return rtsp_resume_after_stun(session);
+    return 0;
+  }
+
+  struct addrinfo *results;
+  int result = resolver_finish(&session->media_source_resolver, &results);
+  if (result == 0)
+    return 0;
+  if (result > 0)
+    rtsp_set_media_source(session, results);
+  rtsp_send_udp_nat_probe(session);
+  return 0;
+}
+
 int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
   if (!session || !session->initialized) {
     return 0;
@@ -2299,7 +2347,11 @@ static void rtsp_close_udp_sockets(rtsp_session_t *session, const char *reason) 
   session->local_rtcp_port = 0;
   session->server_rtp_port = 0;
   session->server_rtcp_port = 0;
-  session->server_source_addr[0] = '\0';
+  resolver_cancel(&session->media_source_resolver);
+  session->media_source_addr_len = 0;
+
+  /* A mapping belongs to the socket it was discovered on */
+  stun_reset(&session->stun);
 }
 
 static void rtsp_parse_play_metadata(rtsp_session_t *session, const struct phr_header *headers, size_t num_headers) {
@@ -2599,6 +2651,17 @@ done:
     logger(LOG_DEBUG, "RTSP: Content-Base: %s", content_base);
 }
 
+/* Remember where the server sends media from. Takes ownership of results. */
+static void rtsp_set_media_source(rtsp_session_t *session, struct addrinfo *results) {
+  const struct addrinfo *addr = resolver_find_family(results, session->upstream_family);
+
+  if (addr) {
+    memcpy(&session->media_source_addr, addr->ai_addr, addr->ai_addrlen);
+    session->media_source_addr_len = addr->ai_addrlen;
+  }
+  freeaddrinfo(results);
+}
+
 /*
  * Punch the media path so the operator network starts forwarding.
  *
@@ -2633,36 +2696,18 @@ static void rtsp_send_udp_nat_probe(rtsp_session_t *session) {
   uint16_t network_port;
   char destination_ip[INET6_ADDRSTRLEN] = "";
 
-  if (!session || session->server_rtp_port <= 0 || session->server_rtp_port > 65535)
+  if (session->server_rtp_port <= 0 || session->server_rtp_port > 65535)
     return;
+  if (session->media_source_resolver.job)
+    return; /* Sent once the lookup has finished */
 
   memset(&destination, 0, sizeof(destination));
 
   /* Prefer the media source the server named in Transport; fall back to the
    * RTSP control peer, which is where ZTE servers expect the punch anyway. */
-  if (session->server_source_addr[0] != '\0') {
-    struct addrinfo hints;
-    struct addrinfo *result = NULL;
-    struct addrinfo *rp;
-    char port_str[RTSP_PORT_STRING_SIZE];
-
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
-    snprintf(port_str, sizeof(port_str), "%d", session->server_rtp_port);
-
-    if (getaddrinfo(session->server_source_addr, port_str, &hints, &result) == 0) {
-      for (rp = result; rp != NULL; rp = rp->ai_next) {
-        if (rp->ai_family == session->upstream_family)
-          break;
-      }
-      if (!rp)
-        rp = result; /* Fallback: try the first resolved address */
-      memcpy(&destination, rp->ai_addr, rp->ai_addrlen);
-      destination_len = rp->ai_addrlen;
-      freeaddrinfo(result);
-    }
+  if (session->media_source_addr_len > 0) {
+    memcpy(&destination, &session->media_source_addr, session->media_source_addr_len);
+    destination_len = session->media_source_addr_len;
   }
   if (destination_len == 0 && session->control_endpoints_valid && session->zte_nat_active) {
     struct sockaddr_in *sin = (struct sockaddr_in *)&destination;
@@ -2790,11 +2835,7 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
         value++;
       }
       source_address[idx] = '\0';
-      if (source_address[0] != '\0') {
-        /* Save source address to session for NAT keepalive */
-        snprintf(session->server_source_addr, sizeof(session->server_source_addr), "%s", source_address);
-        logger(LOG_DEBUG, "RTSP: Server UDP source address: %s", source_address);
-      }
+      logger(LOG_DEBUG, "RTSP: Server UDP source address: %s", source_address);
     }
 
     /* Parse server port parameters */
@@ -2806,6 +2847,15 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
         session->server_rtcp_port = session->server_rtp_port + 1;
       }
       logger(LOG_DEBUG, "RTSP: Server RTP/RTCP ports: %d/%d", session->server_rtp_port, session->server_rtcp_port);
+    }
+
+    resolver_cancel(&session->media_source_resolver);
+    session->media_source_addr_len = 0;
+    if (source_address[0] != '\0') {
+      struct addrinfo *results;
+      if (resolver_start(&session->media_source_resolver, source_address, 0, SOCK_DGRAM, session->epoll_fd,
+                         session->conn, &results) > 0)
+        rtsp_set_media_source(session, results);
     }
 
     /* Punch the media path now that the server has confirmed UDP */

@@ -3,8 +3,10 @@
 
 #include <netinet/in.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
+#include "resolver.h"
 #include "stun.h"
 #include "upstream_connect.h"
 
@@ -67,9 +69,6 @@ typedef struct {
 
 /* Time conversion buffers - for playseek time formatting */
 #define RTSP_TIME_STRING_SIZE 64
-
-/* Port string buffer - for port number conversion */
-#define RTSP_PORT_STRING_SIZE 16
 
 /* ========== RTSP MESSAGE TYPES ========== */
 
@@ -197,14 +196,15 @@ typedef struct {
   int rtcp_channel; /* RTCP interleaved channel (usually 1) */
 
   /* RTP/UDP transport info */
-  int rtp_socket;                                 /* Local RTP receiving socket */
-  int rtcp_socket;                                /* Local RTCP receiving socket */
-  int local_rtp_port;                             /* Local RTP port */
-  int local_rtcp_port;                            /* Local RTCP port */
-  int server_rtp_port;                            /* Server RTP port */
-  int server_rtcp_port;                           /* Server RTCP port */
-  char server_source_addr[RTSP_SERVER_HOST_SIZE]; /* Server UDP source address
-                                                     for NAT traversal */
+  int rtp_socket;                            /* Local RTP receiving socket */
+  int rtcp_socket;                           /* Local RTCP receiving socket */
+  int local_rtp_port;                        /* Local RTP port */
+  int local_rtcp_port;                       /* Local RTCP port */
+  int server_rtp_port;                       /* Server RTP port */
+  int server_rtcp_port;                      /* Server RTCP port */
+  resolver_t media_source_resolver;          /* Lookup of the Transport source= host */
+  struct sockaddr_storage media_source_addr; /* Where the server sends media from */
+  socklen_t media_source_addr_len;           /* 0 if the server did not say */
 
   /* STUN NAT traversal state */
   stun_state_t stun; /* STUN state for discovering mapped UDP port */
@@ -266,6 +266,15 @@ int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url);
  * @return 0 on success (connection in progress), -1 on error
  */
 int rtsp_connect(rtsp_session_t *session);
+
+/** @return non-zero if fd belongs to one of the session's host name lookups */
+int rtsp_is_resolver_fd(const rtsp_session_t *session, int fd);
+
+/**
+ * Continue what was waiting for a host name lookup
+ * @return 0 on success, -1 if the session failed and must be closed
+ */
+int rtsp_handle_resolver_event(rtsp_session_t *session, int fd);
 
 /**
  * Handle socket events (readable/writable) for async I/O state machine

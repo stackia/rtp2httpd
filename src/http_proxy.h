@@ -183,6 +183,13 @@ void http_proxy_set_request_headers(http_proxy_session_t *session, const char *h
 int http_proxy_connect(http_proxy_session_t *session);
 
 /**
+ * Continue connecting once the upstream host has been looked up. Call for
+ * events on the descriptor of session->connect.resolver.
+ * @return 0 on success, -1 on error
+ */
+int http_proxy_handle_resolver_event(http_proxy_session_t *session);
+
+/**
  * Handle socket events (readable/writable) for async I/O state machine
  * Called when socket has EPOLLIN or EPOLLOUT events
  * @param session HTTP proxy session
