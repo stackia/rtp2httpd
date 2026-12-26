@@ -44,46 +44,22 @@
 #define CONN_QUEUE_SLOW_EXIT_LIMIT_RATIO 0.75
 #define CONN_QUEUE_SLOW_CLAMP_FACTOR 0.8
 
-/* Forward declarations */
-static void handle_playlist_request(connection_t *c);
-static void handle_epg_request(connection_t *c, int requested_gz);
-
+/* Remove the configured prefix, leaving a URL that starts with '/'.
+ * @return 0 on success, -1 if the URL is outside the prefix or too long */
 static int strip_app_path_prefix(const char *url, char *out, size_t out_size) {
-  const char *prefix = config.app_path_prefix;
-  const char *query_start;
-  size_t prefix_len;
-  size_t path_len;
+  const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
+  size_t prefix_len = strlen(prefix);
+  const char *rest;
+  int written;
 
-  if (!url || !out || out_size == 0)
+  if (strncmp(url, prefix, prefix_len) != 0)
     return -1;
 
-  if (!prefix || prefix[0] == '\0') {
-    int written;
-    if (strlen(url) >= out_size)
-      return -1;
-    written = snprintf(out, out_size, "%s", url);
-    return (written >= 0 && (size_t)written < out_size) ? 0 : -1;
-  }
-
-  prefix_len = strlen(prefix);
-  query_start = strchr(url, '?');
-  path_len = query_start ? (size_t)(query_start - url) : strlen(url);
-
-  if (path_len < prefix_len || strncmp(url, prefix, prefix_len) != 0)
+  rest = url + prefix_len;
+  if (rest[0] != '\0' && rest[0] != '?' && rest[0] != '/')
     return -1;
 
-  if (path_len == prefix_len) {
-    int written = snprintf(out, out_size, "/%s", query_start ? query_start : "");
-    return (written >= 0 && (size_t)written < out_size) ? 0 : -1;
-  }
-
-  if (url[prefix_len] != '/')
-    return -1;
-
-  if (strlen(url + prefix_len) >= out_size)
-    return -1;
-
-  int written = snprintf(out, out_size, "%s", url + prefix_len);
+  written = snprintf(out, out_size, "%s%s", rest[0] == '/' ? "" : "/", rest);
   return (written >= 0 && (size_t)written < out_size) ? 0 : -1;
 }
 
@@ -179,12 +155,7 @@ static int extract_r2h_token_from_ua(const char *user_agent, char *value_buf, si
 
   /* Extract value after R2HTOKEN/ until space or end of string */
   const char *value_start = p + prefix_len;
-  const char *value_end = value_start;
-
-  while (*value_end && *value_end != ' ' && *value_end != '\t')
-    value_end++;
-
-  size_t value_len = (size_t)(value_end - value_start);
+  size_t value_len = strcspn(value_start, " \t");
   if (value_len == 0)
     return -1;
 
@@ -411,12 +382,8 @@ void connection_report_queue(connection_t *c) {
   if (c->status_index < 0)
     return;
 
-  size_t queue_buffers = c->send_queue.num_queued;
-  size_t queue_bytes = connection_queue_bytes(c);
-
-  status_update_client_queue(c->status_index, queue_bytes, queue_buffers, c->queue_limit_bytes,
-                             c->queue_bytes_highwater, c->queue_buffers_highwater, c->dropped_packets, c->dropped_bytes,
-                             c->backpressure_events, c->slow_active);
+  status_update_client_queue(c->status_index, connection_queue_bytes(c), c->queue_limit_bytes, c->queue_bytes_highwater,
+                             c->dropped_bytes, c->slow_active);
 }
 
 /* Backpressure watermarks for TCP-to-TCP relay flow control.  Upstream modules
@@ -515,35 +482,16 @@ connection_t *connection_create(int fd, int epfd, struct sockaddr_storage *clien
     return NULL;
   c->fd = fd;
   c->epfd = epfd;
-  c->state = CONN_READ_REQ_LINE;
   platform_set_nosigpipe(fd);
-  c->service = NULL;
-  c->streaming = 0;
   c->status_index = -1; /* Not registered yet */
-  c->next = NULL;
 
   if (client_addr && addr_len > 0) {
     memcpy(&c->client_addr, client_addr, addr_len);
     c->client_addr_len = addr_len;
-  } else {
-    c->client_addr_len = 0;
   }
 
   /* Initialize buffered output queue */
   send_queue_init(&c->send_queue);
-  c->buffer_class = CONNECTION_BUFFER_CONTROL;
-  c->write_queue_next = NULL;
-  c->write_queue_pending = 0;
-  c->queue_limit_bytes = 0;
-  c->queue_bytes_highwater = 0;
-  c->queue_buffers_highwater = 0;
-  c->dropped_packets = 0;
-  c->dropped_bytes = 0;
-  c->backpressure_events = 0;
-  c->stream_registered = 0;
-  c->queue_avg_bytes = 0.0;
-  c->slow_active = 0;
-  c->slow_candidate_since = 0;
 
   /* Enforce TCP user timeout so unacknowledged data fails quickly */
 #ifdef TCP_USER_TIMEOUT
@@ -788,565 +736,73 @@ connection_write_status_t connection_handle_write(connection_t *c) {
   return CONNECTION_WRITE_BLOCKED;
 }
 
-void connection_handle_read(connection_t *c) {
-  if (!c)
+/* Format the peer address as "IP:port", "[IPv6]:port", "localhost" for Unix
+ * socket clients, or "unknown". */
+static void format_client_addr(const connection_t *c, char *out, size_t out_size) {
+  char host[NI_MAXHOST];
+  char port[NI_MAXSERV];
+
+  snprintf(out, out_size, "unknown");
+  if (c->client_addr_len == 0)
     return;
 
-  /* Read into input buffer.  Loop to drain all available data for
-   * edge-triggered pollers (epoll EPOLLET / kqueue EV_CLEAR) where the read event fires
-   * only once per data arrival.  This is important for POST requests
-   * with bodies larger than INBUF_SIZE. */
-  for (;;) {
-    if (c->in_len < INBUF_SIZE) {
-      if (!c->http_req && connection_allocate_request(c) < 0) {
-        c->state = CONN_CLOSING;
-        return;
-      }
-      int r = read(c->fd, c->inbuf + c->in_len, INBUF_SIZE - c->in_len);
-      if (r > 0) {
-        c->in_len += r;
-      } else if (r == 0) {
-        c->state = CONN_CLOSING;
-        return;
-      } else if (errno == EAGAIN) {
-        return; /* No more data available */
-      } else {
-        c->state = CONN_CLOSING;
-        return;
-      }
-    }
-
-    /* Parse HTTP request using http.c parser */
-    if (c->state == CONN_READ_REQ_LINE || c->state == CONN_READ_HEADERS) {
-      int parse_result = http_parse_request(c->inbuf, &c->in_len, c->http_req);
-      if (parse_result == 1) {
-        /* Request complete, route it */
-        c->state = CONN_ROUTE;
-        connection_route_and_start(c);
-        connection_release_input(c);
-        if (c->headers_sent && !c->stream.http_proxy)
-          connection_release_request(c);
-        return;
-      } else if (parse_result < 0) {
-        /* Parse error */
-        c->state = CONN_CLOSING;
-        return;
-      }
-      /* else parse_result == 0: need more data, keep reading */
-    } else {
-      return; /* Not in a request-reading state */
-    }
+  if (c->client_addr.ss_family == AF_UNIX) {
+    snprintf(out, out_size, "localhost");
+  } else if (getnameinfo((const struct sockaddr *)&c->client_addr, c->client_addr_len, host, sizeof(host), port,
+                         sizeof(port), NI_NUMERICHOST | NI_NUMERICSERV) == 0) {
+    snprintf(out, out_size, strchr(host, ':') ? "[%s]:%s" : "%s:%s", host, port);
   }
 }
 
-int connection_route_and_start(connection_t *c) {
-  /* Copy URL and strip $label suffix (UI display tag at URL end) */
-  char url_buf[HTTP_URL_BUFFER_SIZE];
-  char internal_url_buf[HTTP_URL_BUFFER_SIZE];
-  strncpy(url_buf, c->http_req->url, sizeof(url_buf) - 1);
-  url_buf[sizeof(url_buf) - 1] = '\0';
-  http_strip_url_label(url_buf);
-  const char *url = url_buf;
-
-  /* Format client address string (will be overridden by X-Forwarded-For if
-   * present later) */
-  char client_addr_str[NI_MAXHOST + NI_MAXSERV + 4] = "unknown";
-  if (c->client_addr_len > 0 && c->client_addr.ss_family == AF_UNIX) {
-    snprintf(client_addr_str, sizeof(client_addr_str), "localhost");
-  } else if (c->client_addr_len > 0) {
-    char hbuf[NI_MAXHOST], sbuf[NI_MAXSERV];
-    int r = getnameinfo((struct sockaddr *)&c->client_addr, c->client_addr_len, hbuf, sizeof(hbuf), sbuf, sizeof(sbuf),
-                        NI_NUMERICHOST | NI_NUMERICSERV);
-    if (r == 0) {
-      /* Check if IPv6 address needs brackets */
-      if (strchr(hbuf, ':') != NULL) {
-        /* IPv6 - wrap in brackets */
-        snprintf(client_addr_str, sizeof(client_addr_str), "[%s]:%s", hbuf, sbuf);
-      } else {
-        /* IPv4 - simple format */
-        snprintf(client_addr_str, sizeof(client_addr_str), "%s:%s", hbuf, sbuf);
-      }
-    }
-  }
-
-  logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr_str, url, c->http_req->method);
-
-  if (url[0] != '/') {
-    http_send_400(c);
-    return 0;
-  }
-
-  /* Parse configured hostname once if needed (extract protocol and host) */
+/**
+ * Check the Host header against the configured hostname, if any.
+ * @param behind_proxy Set when the hostname includes a scheme, which implies a
+ *        reverse proxy whose X-Forwarded-For can be trusted
+ * @return 0 if the request is acceptable, -1 otherwise
+ */
+static int check_host_header(const connection_t *c, int *behind_proxy) {
   char protocol[16] = {0};
   char expected_host[256] = {0};
 
-  if (config.hostname != NULL && config.hostname[0] != '\0') {
-    /* Parse URL components from config.hostname */
-    if (http_parse_url_components(config.hostname, protocol, expected_host, NULL, NULL) != 0) {
-      logger(LOG_ERROR, "Failed to parse configured hostname: %s", config.hostname);
-      http_send_400(c);
-      return 0;
-    }
-
-    /* If Host header is missing, reject the request */
-    if (c->http_req->hostname[0] == '\0') {
-      logger(LOG_WARN, "Client request rejected: missing Host header (expected: %s)", expected_host);
-      http_send_400(c);
-      return 0;
-    }
-
-    /* Match Host header against expected hostname */
-    int match_result = http_match_host_header(c->http_req->hostname, expected_host);
-
-    if (match_result < 0) {
-      logger(LOG_ERROR, "Failed to match Host header");
-      http_send_400(c);
-      return 0;
-    }
-
-    if (match_result == 0) {
-      logger(LOG_WARN,
-             "Client request rejected: Host header mismatch (got: %s, "
-             "expected: %s)",
-             c->http_req->hostname, expected_host);
-      http_send_400(c);
-      return 0;
-    }
-
-    logger(LOG_DEBUG, "Host header validated: %s", c->http_req->hostname);
-  }
-
-  /* Override client address with X-Forwarded-For if present and enabled */
-  if ((protocol[0] != '\0' || config.xff) && c->http_req->x_forwarded_for[0] != '\0') {
-    logger(LOG_INFO, "X-Forwarded-For accepted: %s", c->http_req->x_forwarded_for);
-    snprintf(client_addr_str, sizeof(client_addr_str), "%s", c->http_req->x_forwarded_for);
-  }
-
-  /* Reject reconnects from an IP that was just force-disconnected */
-  {
-    int retry_after_sec = 0;
-    if (status_client_addr_is_blocked(client_addr_str, &retry_after_sec)) {
-      logger(LOG_INFO, "Rejecting client %s: IP temporarily blocked after disconnect", client_addr_str);
-      http_send_429(c, retry_after_sec);
-      return 0;
-    }
-  }
-
-  if (strip_app_path_prefix(url, internal_url_buf, sizeof(internal_url_buf)) != 0) {
-    http_send_404(c);
-    return 0;
-  }
-  url = internal_url_buf;
-
-  /* Handle CORS preflight (OPTIONS) before r2h-token check */
-  if (config.cors_allow_origin && config.cors_allow_origin[0] && strcasecmp(c->http_req->method, "OPTIONS") == 0) {
-    char cors_headers[1024];
-    int clen = 0;
-
-    clen += snprintf(cors_headers + clen, sizeof(cors_headers) - clen, "Access-Control-Allow-Methods: %s\r\n",
-                     c->http_req->access_control_request_method[0] ? c->http_req->access_control_request_method
-                                                                   : "GET, HEAD, OPTIONS");
-    if (c->http_req->access_control_request_headers[0]) {
-      clen += snprintf(cors_headers + clen, sizeof(cors_headers) - clen, "Access-Control-Allow-Headers: %s\r\n",
-                       c->http_req->access_control_request_headers);
-    }
-    clen += snprintf(cors_headers + clen, sizeof(cors_headers) - clen,
-                     "Access-Control-Max-Age: 86400\r\n"
-                     "Content-Length: 0\r\n");
-
-    send_http_headers(c, STATUS_204, NULL, cors_headers);
-    connection_queue_output_and_flush(c, NULL, 0);
-    return 0;
-  }
-
-  /* Extract service_path and query */
-  const char *service_path = url + 1; /* skip leading '/' */
-  const char *query_start = strchr(service_path, '?');
-  size_t path_len = query_start ? (size_t)(query_start - service_path) : strlen(service_path);
-
-  /* Adjust path_len to exclude trailing slash */
-  if (path_len > 0 && service_path[path_len - 1] == '/')
-    path_len--;
-
-  /* Handle static assets first (bypass r2h-token validation for /assets/) */
-  const char *assets_prefix = "assets/";
-  size_t assets_prefix_len = strlen(assets_prefix);
-  if (path_len >= assets_prefix_len && strncmp(service_path, assets_prefix, assets_prefix_len) == 0) {
-    /* Reconstruct full path with leading slash */
-    char asset_path[HTTP_URL_BUFFER_SIZE];
-    snprintf(asset_path, sizeof(asset_path), "/%.*s", (int)path_len, service_path);
-    handle_embedded_file(c, asset_path);
-    return 0;
-  }
-
-  /* Check r2h-token if configured (supports URL query, Cookie, User-Agent) */
-  if (config.r2h_token != NULL && config.r2h_token[0] != '\0') {
-    const char *raw_query_start = strchr(c->http_req->url, '?');
-    token_source_t source = validate_r2h_token(c, query_start, raw_query_start);
-    if (source == TOKEN_SOURCE_NONE) {
-      http_send_401(c);
-      return 0;
-    }
-    /* Set cookie only when token was provided via URL query (first visit) */
-    c->should_set_r2h_cookie = (source == TOKEN_SOURCE_QUERY);
-  }
-
-  const char *status_manifest_route = "status.webmanifest";
-  size_t status_manifest_route_len = strlen(status_manifest_route);
-  if (status_manifest_route_len == path_len && strncmp(service_path, status_manifest_route, path_len) == 0) {
-    handle_web_app_manifest(c, false);
-    return 0;
-  }
-
-#if ENABLE_WEB_PLAYER
-  const char *player_manifest_route = "player.webmanifest";
-  size_t player_manifest_route_len = strlen(player_manifest_route);
-  if (player_manifest_route_len == path_len && strncmp(service_path, player_manifest_route, path_len) == 0) {
-    handle_web_app_manifest(c, true);
-    return 0;
-  }
-#endif
-
-  const char *status_route = config.status_page_route ? config.status_page_route : "status";
-  size_t status_route_len = strlen(status_route);
-  char status_sse_route[HTTP_URL_BUFFER_SIZE];
-  char status_api_prefix[HTTP_URL_BUFFER_SIZE];
-
-  if (status_route_len > 0) {
-    snprintf(status_sse_route, sizeof(status_sse_route), "%s/sse", status_route);
-    snprintf(status_api_prefix, sizeof(status_api_prefix), "%s/api/", status_route);
-  } else {
-    strncpy(status_sse_route, "sse", sizeof(status_sse_route) - 1);
-    status_sse_route[sizeof(status_sse_route) - 1] = '\0';
-    strncpy(status_api_prefix, "api/", sizeof(status_api_prefix) - 1);
-    status_api_prefix[sizeof(status_api_prefix) - 1] = '\0';
-  }
-
-  if (status_route_len == path_len && strncmp(service_path, status_route, path_len) == 0) {
-    handle_embedded_file(c, "/status.html");
-    return 0;
-  }
-
-#if ENABLE_WEB_PLAYER
-  /* Handle player page */
-  const char *player_route = config.player_page_route ? config.player_page_route : "player";
-  size_t player_route_len = strlen(player_route);
-  if (player_route_len == path_len && strncmp(service_path, player_route, path_len) == 0) {
-    handle_embedded_file(c, "/player.html");
-    return 0;
-  }
-#endif
-
-  /* Handle /playlist.m3u request */
-  const char *playlist_route = "playlist.m3u";
-  size_t playlist_route_len = strlen(playlist_route);
-  if (playlist_route_len == path_len && strncmp(service_path, playlist_route, path_len) == 0) {
-    handle_playlist_request(c);
-    return 0;
-  }
-
-  /* Handle /epg.xml and /epg.xml.gz requests */
-  const char *epg_xml_route = "epg.xml";
-  const char *epg_xml_gz_route = "epg.xml.gz";
-  size_t epg_xml_route_len = strlen(epg_xml_route);
-  size_t epg_xml_gz_route_len = strlen(epg_xml_gz_route);
-  if (epg_xml_gz_route_len == path_len && strncmp(service_path, epg_xml_gz_route, path_len) == 0) {
-    handle_epg_request(c, 1);
-    return 0;
-  }
-  if (epg_xml_route_len == path_len && strncmp(service_path, epg_xml_route, path_len) == 0) {
-    handle_epg_request(c, 0);
-    return 0;
-  }
-  size_t status_sse_len = strlen(status_sse_route);
-  if (status_sse_len == path_len && strncmp(service_path, status_sse_route, path_len) == 0) {
-    /* Delegate SSE initialization to status module */
-    return status_handle_sse_init(c);
-  }
-  size_t status_api_prefix_len = strlen(status_api_prefix);
-  if (path_len >= status_api_prefix_len && strncmp(service_path, status_api_prefix, status_api_prefix_len) == 0) {
-    const char *api_name = service_path + status_api_prefix_len;
-    size_t api_name_len = path_len - status_api_prefix_len;
-
-    if (api_name_len == strlen("disconnect") && strncmp(api_name, "disconnect", api_name_len) == 0) {
-      handle_disconnect_client(c);
-      return 0;
-    }
-    if (api_name_len == strlen("log-level") && strncmp(api_name, "log-level", api_name_len) == 0) {
-      handle_set_log_level(c);
-      return 0;
-    }
-    if (api_name_len == strlen("clear-logs") && strncmp(api_name, "clear-logs", api_name_len) == 0) {
-      handle_clear_logs(c);
-      return 0;
-    }
-    if (api_name_len == strlen("reload-config") && strncmp(api_name, "reload-config", api_name_len) == 0) {
-      handle_reload_config(c);
-      return 0;
-    }
-    if (api_name_len == strlen("restart-workers") && strncmp(api_name, "restart-workers", api_name_len) == 0) {
-      handle_restart_workers(c);
-      return 0;
-    }
-
-    http_send_404(c);
-    return 0;
-  }
-
-  /* Find configured service (with URL decoding support) */
-  service_t *service = NULL;
-  char decoded_path[HTTP_URL_BUFFER_SIZE];
-
-  /* Copy service_path to buffer for decoding */
-  if (path_len >= sizeof(decoded_path)) {
-    logger(LOG_ERROR, "Service path too long: %zu bytes", path_len);
-    http_send_400(c);
-    return 0;
-  }
-
-  memcpy(decoded_path, service_path, path_len);
-  decoded_path[path_len] = '\0';
-
-  /* URL decode the path */
-  if (http_url_decode(decoded_path) != 0) {
-    logger(LOG_WARN, "Failed to URL decode service path");
-    http_send_400(c);
-    return 0;
-  }
-
-  /* Strip $label suffix from decoded path (used for UI display only) */
-  http_strip_url_label(decoded_path);
-
-  /* Match against configured services using O(1) hashmap lookup */
-  service = service_hashmap_get(decoded_path);
-
-  /* Dynamic parsing for RTSP and UDPxy if needed */
-  if (service == NULL) {
-    if (config.udpxy) {
-      service = service_create_from_udpxy_url(internal_url_buf);
-    }
-  } else {
-    /* Found configured service (RTP or RTSP) - merge with request query (or
-     * just clone the configured service if the request has no query params).
-     * service_create_with_query_merge returns NULL strictly on failure (e.g.
-     * merged URL too long); silently dropping a failure here would let the
-     * connection proceed with the configured service while the user's
-     * overrides are discarded, so we treat NULL as a hard error. */
-    logger(LOG_INFO, "Service matched: %s", service->url);
-    service = service_create_with_query_merge(service, url, service->service_type);
-    if (!service) {
-      logger(LOG_ERROR, "Failed to merge query params for service");
-      http_send_500(c);
-      return 0;
-    }
-  }
-
-  if (!service) {
-    http_send_404(c);
-    return 0;
-  }
-
-  if (c->http_req->user_agent[0]) {
-    service->user_agent = strdup(c->http_req->user_agent);
-  }
-
-  /* HTTP services forward HEAD upstream unchanged. Multicast HEAD requests
-   * return only static metadata. RTSP HEAD performs an asynchronous
-   * OPTIONS/DESCRIBE probe without opening media resources. */
-  if (strcasecmp(c->http_req->method, "HEAD") == 0 && service->service_type != SERVICE_HTTP) {
-    if (service->service_type == SERVICE_RTSP) {
-      logger(LOG_INFO, "RTSP HEAD request detected, starting metadata probe");
-      if (stream_context_init_rtsp_metadata_probe(&c->stream, c, service, c->epfd) == 0) {
-        c->streaming = 1;
-        c->service = service;
-        c->state = CONN_STREAMING;
-        return 0;
-      }
-
-      stream_context_cleanup(&c->stream);
-      http_send_503(c);
-      service_free(service);
-      return 0;
-    }
-
-    logger(LOG_INFO, "Multicast HEAD request detected, returning static metadata");
-    stream_metadata_init(&c->stream.metadata, service);
-    stream_send_http_headers(c, "video/mp2t", NULL);
-    connection_queue_output_and_flush(c, NULL, 0);
-    service_free(service);
-    return 0;
-  }
-
-  /* Check if this is a snapshot request (X-Request-Snapshot, Accept:
-   * image/jpeg, or snapshot=1) */
-  /* 1 = snapshot=1, 2 = X-Request-Snapshot or Accept: image/jpeg */
-  int is_snapshot_request = 0;
-
-  if (config.video_snapshot) {
-    if (c->http_req->x_request_snapshot) {
-      is_snapshot_request = 2;
-      logger(LOG_INFO, "Snapshot request detected via X-Request-Snapshot header for URL: %s", c->http_req->url);
-    }
-
-    if (!is_snapshot_request && c->http_req->accept[0] != '\0') {
-      /* Check if Accept header contains "image/jpeg" */
-      if (strstr(c->http_req->accept, "image/jpeg") != NULL) {
-        is_snapshot_request = 2;
-        logger(LOG_INFO, "Snapshot request detected via Accept header for URL: %s", c->http_req->url);
-      }
-    }
-
-    /* Also check for snapshot=1 query parameter */
-    if (!is_snapshot_request && query_start != NULL) {
-      char snapshot_value[16];
-      if (http_parse_query_param(query_start + 1, "snapshot", snapshot_value, sizeof(snapshot_value)) == 0) {
-        if (strcmp(snapshot_value, "1") == 0) {
-          is_snapshot_request = 1;
-          logger(LOG_INFO, "Snapshot request detected via query parameter for URL: %s", c->http_req->url);
-        }
-      }
-    }
-  }
-
-  /* Register streaming client in status tracking with service URL (skip for
-   * snapshots) */
-  if (c->client_addr_len > 0) {
-    /* Build display URL with decoded service name and query parameters */
-    char display_url[HTTP_URL_BUFFER_SIZE];
-    size_t url_len = 0;
-
-    /* Add leading slash */
-    display_url[url_len++] = '/';
-
-    /* Add decoded service name */
-    size_t decoded_len = strlen(decoded_path);
-    if (url_len + decoded_len < sizeof(display_url)) {
-      memcpy(display_url + url_len, decoded_path, decoded_len);
-      url_len += decoded_len;
-    }
-
-    /* Add query parameters if present, excluding r2h-token */
-    if (query_start && url_len < sizeof(display_url)) {
-      char filtered_query[HTTP_URL_BUFFER_SIZE];
-      int filtered_len = http_filter_query_param(query_start + 1, "r2h-token", filtered_query, sizeof(filtered_query));
-      if (filtered_len > 0) {
-        if (url_len + (size_t)filtered_len + 1 < sizeof(display_url)) {
-          display_url[url_len++] = '?';
-          memcpy(display_url + url_len, filtered_query, (size_t)filtered_len);
-          url_len += (size_t)filtered_len;
-        }
-      }
-    }
-
-    display_url[url_len] = '\0';
-
-    c->status_index = status_register_client(client_addr_str, display_url);
-    if (c->status_index < 0) {
-      http_send_503(c);
-      service_free(service);
-      return 0;
-    } else {
-      access_log_write_connection(c, service, c->status_index);
-    }
-  } else {
-    c->status_index = -1;
-  }
-
-  /* Headers will be sent lazily when first data is ready (or 503 on timeout) */
-  /* Snapshots send JPEG headers after conversion */
-
-  /* Initialize stream in unified epoll (works for both streaming and snapshot)
-   */
-  if (stream_context_init_for_worker(&c->stream, c, service, c->epfd, c->status_index, is_snapshot_request) == 0) {
-    if (!is_snapshot_request && !c->stream_registered) {
-      send_buffer_register_stream_client();
-      c->stream_registered = 1;
-    }
-
-    c->streaming = 1;
-    c->service = service;
-    c->state = CONN_STREAMING;
-    c->buffer_class = CONNECTION_BUFFER_MEDIA;
-    return 0;
-  } else {
-    /* Initialization can allocate protocol state before failing. */
-    stream_context_cleanup(&c->stream);
-    /* Stream initialization failed - send 503 if headers not sent yet */
-    if (!c->headers_sent) {
-      http_send_503(c);
-    }
-    service_free(service);
-    c->state = CONN_CLOSING;
-    return -1;
-  }
-}
-
-int connection_queue_buffer(connection_t *c, buffer_ref_t *buf_ref) {
-  if (!c || !buf_ref || buf_ref->data_size == 0)
+  *behind_proxy = 0;
+  if (!config.hostname || config.hostname[0] == '\0')
     return 0;
 
-  int64_t now_ms = get_time_ms();
-  size_t limit_bytes = connection_update_queue_limit(c, now_ms);
-  size_t queued_bytes = connection_queue_bytes(c);
-  size_t projected_bytes = queued_bytes + buffer_ref_capacity(buf_ref);
-
-  c->queue_limit_bytes = limit_bytes;
-
-  if (projected_bytes > limit_bytes) {
-    connection_record_drop(c, buf_ref->data_size);
-
-    if (c->dropped_packets == 1 || (c->dropped_packets % 200) == 0) {
-      logger(LOG_DEBUG,
-             "Backpressure: dropping %zu bytes for client fd=%d (queued=%zu "
-             "limit=%zu drops=%llu)",
-             buf_ref->data_size, c->fd, queued_bytes, limit_bytes, (unsigned long long)c->dropped_packets);
-    }
-
+  if (http_parse_url_components(config.hostname, protocol, expected_host, NULL, NULL) != 0) {
+    logger(LOG_ERROR, "Failed to parse configured hostname: %s", config.hostname);
     return -1;
   }
 
-  /* Add to buffered output queue with offset information */
-  int ret = send_queue_add(&c->send_queue, buf_ref);
-  if (ret < 0)
-    return -1; /* Queue full */
-
-  if (queued_bytes > c->queue_bytes_highwater)
-    c->queue_bytes_highwater = queued_bytes;
-
-  if (c->send_queue.num_queued > c->queue_buffers_highwater)
-    c->queue_buffers_highwater = c->send_queue.num_queued;
-
-  /* Batching optimization: Only enable EPOLLOUT when flush threshold is reached
-   * Benefits:
-   * - Reduces sendmsg() syscall overhead (fewer calls)
-   * - Better batching with iovec (up to 64 packets per sendmsg)
-   * - Lower latency impact (100ms is acceptable for streaming)
-   * A starting stream sends early instead: at low bitrates a full batch takes
-   * long enough to delay the first picture.
-   */
-  if (send_queue_should_flush(&c->send_queue) || stream_startup_flush_due(&c->stream, now_ms)) {
-    connection_schedule_write(c);
+  if (c->http_req->hostname[0] == '\0') {
+    logger(LOG_WARN, "Client request rejected: missing Host header (expected: %s)", expected_host);
+    return -1;
   }
 
+  if (http_match_host_header(c->http_req->hostname, expected_host) != 1) {
+    logger(LOG_WARN, "Client request rejected: Host header mismatch (got: %s, expected: %s)", c->http_req->hostname,
+           expected_host);
+    return -1;
+  }
+
+  logger(LOG_DEBUG, "Host header validated: %s", c->http_req->hostname);
+  *behind_proxy = protocol[0] != '\0';
   return 0;
 }
 
-int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_t file_size) {
-  if (!c || file_fd < 0 || file_size == 0)
-    return -1;
+static void send_cors_preflight(connection_t *c) {
+  const http_request_t *req = c->http_req;
+  char headers[1024];
+  size_t len = 0;
 
-  /* Add file to buffered output queue */
-  int ret = send_queue_add_file(&c->send_queue, file_fd, file_offset, file_size);
-  if (ret < 0)
-    return -1;
+  str_appendf(headers, sizeof(headers), &len, "Access-Control-Allow-Methods: %s\r\n",
+              req->access_control_request_method[0] ? req->access_control_request_method : "GET, HEAD, OPTIONS");
+  if (req->access_control_request_headers[0])
+    str_appendf(headers, sizeof(headers), &len, "Access-Control-Allow-Headers: %s\r\n",
+                req->access_control_request_headers);
+  str_appendf(headers, sizeof(headers), &len, "Access-Control-Max-Age: 86400\r\nContent-Length: 0\r\n");
 
-  /* Always flush immediately for file sends (no batching) */
-  connection_schedule_write(c);
-
-  /* Set connection to closing state after file transfer */
-  c->state = CONN_CLOSING;
-
-  return 0;
+  send_http_headers(c, STATUS_204, NULL, headers);
+  connection_queue_output_and_flush(c, NULL, 0);
 }
 
 /* Handle /playlist.m3u request - serve dynamically generated M3U playlist */
@@ -1356,9 +812,6 @@ static void handle_playlist_request(connection_t *c) {
   size_t playlist_len;
   char extra_headers[512];
   char etag[33];
-
-  if (!c)
-    return;
 
   /* Base URL depends on Host/X-Forwarded-* and config; shared by ETag and body */
   base_url = build_proxy_base_url(c->http_req->hostname, c->http_req->x_forwarded_host, c->http_req->x_forwarded_proto);
@@ -1397,7 +850,7 @@ static void handle_playlist_request(connection_t *c) {
   http_build_etag_headers(extra_headers, sizeof(extra_headers), playlist_len, etag, NULL);
 
   send_http_headers(c, STATUS_200, "audio/x-mpegurl", extra_headers);
-  connection_queue_output_and_flush(c, (const uint8_t *)playlist, playlist_len);
+  http_send_body(c, (const uint8_t *)playlist, playlist_len);
 
   /* Free the dynamically generated playlist */
   free(playlist);
@@ -1407,9 +860,6 @@ static void handle_playlist_request(connection_t *c) {
  * requested_gz: 1 if client requested .gz version, 0 for .xml version
  */
 static void handle_epg_request(connection_t *c, int requested_gz) {
-  if (!c)
-    return;
-
   /* Get EPG cache */
   epg_cache_t *epg = epg_get_cache();
 
@@ -1471,21 +921,446 @@ static void handle_epg_request(connection_t *c, int requested_gz) {
 
   send_http_headers(c, STATUS_200, content_type, extra_headers);
 
-  /* Use sendfile to transmit cached data
-   * Note: epg_fd is owned by EPG cache, so we need to dup it
-   * send_queue_add_file will close the fd when done */
-  int dup_fd = dup(epg_fd);
-  if (dup_fd < 0) {
-    logger(LOG_ERROR, "Failed to dup EPG fd for file transmission: %s", strerror(errno));
+  http_send_file_body(c, epg_fd, epg_size);
+}
+
+static int path_equals(const char *path, size_t path_len, const char *route) {
+  return strlen(route) == path_len && memcmp(path, route, path_len) == 0;
+}
+
+static int path_has_prefix(const char *path, size_t path_len, const char *prefix) {
+  size_t prefix_len = strlen(prefix);
+  return path_len >= prefix_len && memcmp(path, prefix, prefix_len) == 0;
+}
+
+static void route_status_api(connection_t *c, const char *name, size_t name_len) {
+  static const struct {
+    const char *name;
+    void (*handler)(connection_t *c);
+  } endpoints[] = {
+      {"disconnect", handle_disconnect_client},    {"log-level", handle_set_log_level},
+      {"clear-logs", handle_clear_logs},           {"reload-config", handle_reload_config},
+      {"restart-workers", handle_restart_workers},
+  };
+
+  for (size_t i = 0; i < ARRAY_SIZE(endpoints); i++) {
+    if (path_equals(name, name_len, endpoints[i].name)) {
+      endpoints[i].handler(c);
+      return;
+    }
+  }
+  http_send_404(c);
+}
+
+/**
+ * Serve built-in pages and endpoints. They take precedence over services of the
+ * same name.
+ * @param path Request path without the leading and trailing slash
+ * @return 1 if the request was handled, 0 otherwise
+ */
+static int route_builtin(connection_t *c, const char *path, size_t path_len) {
+  const char *status_route = config.status_page_route ? config.status_page_route : "status";
+  const char *separator = status_route[0] ? "/" : "";
+  char status_sse_route[HTTP_URL_BUFFER_SIZE];
+  char status_api_prefix[HTTP_URL_BUFFER_SIZE];
+
+  if (path_equals(path, path_len, "status.webmanifest")) {
+    handle_web_app_manifest(c, false);
+    return 1;
+  }
+#if ENABLE_WEB_PLAYER
+  if (path_equals(path, path_len, "player.webmanifest")) {
+    handle_web_app_manifest(c, true);
+    return 1;
+  }
+#endif
+
+  if (path_equals(path, path_len, status_route)) {
+    handle_embedded_file(c, "/status.html");
+    return 1;
+  }
+#if ENABLE_WEB_PLAYER
+  if (path_equals(path, path_len, config.player_page_route ? config.player_page_route : "player")) {
+    handle_embedded_file(c, "/player.html");
+    return 1;
+  }
+#endif
+
+  if (path_equals(path, path_len, "playlist.m3u")) {
+    handle_playlist_request(c);
+    return 1;
+  }
+  if (path_equals(path, path_len, "epg.xml.gz")) {
+    handle_epg_request(c, 1);
+    return 1;
+  }
+  if (path_equals(path, path_len, "epg.xml")) {
+    handle_epg_request(c, 0);
+    return 1;
+  }
+
+  snprintf(status_sse_route, sizeof(status_sse_route), "%s%ssse", status_route, separator);
+  if (path_equals(path, path_len, status_sse_route)) {
+    status_handle_sse_init(c);
+    return 1;
+  }
+
+  snprintf(status_api_prefix, sizeof(status_api_prefix), "%s%sapi/", status_route, separator);
+  if (path_has_prefix(path, path_len, status_api_prefix)) {
+    size_t prefix_len = strlen(status_api_prefix);
+    route_status_api(c, path + prefix_len, path_len - prefix_len);
+    return 1;
+  }
+
+  return 0;
+}
+
+/**
+ * Create the service instance for a request, answering the request on failure.
+ * @param decoded_path URL-decoded service path without $label
+ * @return Service owned by the caller, or NULL if the request was answered
+ */
+static service_t *create_request_service(connection_t *c, const char *url, const char *decoded_path) {
+  service_t *configured = service_hashmap_get(decoded_path);
+  service_t *service;
+
+  if (configured) {
+    logger(LOG_INFO, "Service matched: %s", configured->url);
+    /* NULL strictly means failure (e.g. merged URL too long). Falling back to
+     * the configured service would silently discard the client's overrides. */
+    service = service_create_with_query_merge(configured, url, configured->service_type);
+    if (!service) {
+      logger(LOG_ERROR, "Failed to merge query params for service");
+      http_send_500(c);
+      return NULL;
+    }
+  } else {
+    service = config.udpxy ? service_create_from_udpxy_url(url) : NULL;
+    if (!service) {
+      http_send_404(c);
+      return NULL;
+    }
+  }
+
+  if (c->http_req->user_agent[0])
+    service->user_agent = strdup(c->http_req->user_agent);
+  return service;
+}
+
+/**
+ * Answer a HEAD request without starting media. Takes ownership of service.
+ * RTSP performs an asynchronous OPTIONS/DESCRIBE probe without opening media
+ * resources; multicast returns only static metadata.
+ */
+static void start_head_request(connection_t *c, service_t *service) {
+  if (service->service_type == SERVICE_RTSP) {
+    logger(LOG_INFO, "RTSP HEAD request detected, starting metadata probe");
+    if (stream_context_init_rtsp_metadata_probe(&c->stream, c, service, c->epfd) == 0) {
+      c->streaming = 1;
+      c->service = service;
+      c->state = CONN_STREAMING;
+      return;
+    }
+    stream_context_cleanup(&c->stream);
+    http_send_503(c);
+  } else {
+    logger(LOG_INFO, "Multicast HEAD request detected, returning static metadata");
+    stream_metadata_init(&c->stream.metadata, service);
+    stream_send_http_headers(c, "video/mp2t", NULL);
+    connection_queue_output_and_flush(c, NULL, 0);
+  }
+  service_free(service);
+}
+
+/**
+ * @param query Query string including the leading '?', or NULL
+ * @return 0 if not a snapshot request, 1 if requested by snapshot=1, 2 if
+ *         requested by X-Request-Snapshot or Accept: image/jpeg
+ */
+static int detect_snapshot_request(const connection_t *c, const char *query) {
+  const http_request_t *req = c->http_req;
+  char value[16];
+
+  if (!config.video_snapshot)
+    return 0;
+
+  if (req->x_request_snapshot) {
+    logger(LOG_INFO, "Snapshot request detected via X-Request-Snapshot header for URL: %s", req->url);
+    return 2;
+  }
+  if (strstr(req->accept, "image/jpeg") != NULL) {
+    logger(LOG_INFO, "Snapshot request detected via Accept header for URL: %s", req->url);
+    return 2;
+  }
+  if (query && http_parse_query_param(query + 1, "snapshot", value, sizeof(value)) == 0 && strcmp(value, "1") == 0) {
+    logger(LOG_INFO, "Snapshot request detected via query parameter for URL: %s", req->url);
+    return 1;
+  }
+  return 0;
+}
+
+/* Build the URL shown on the status page: the decoded service path plus the
+ * query without r2h-token. */
+static void build_display_url(const char *decoded_path, const char *query, char *out, size_t out_size) {
+  char filtered_query[HTTP_URL_BUFFER_SIZE];
+  size_t len = 0;
+
+  str_appendf(out, out_size, &len, "/");
+  str_appendf(out, out_size, &len, "%s", decoded_path);
+  if (query && http_filter_query_param(query + 1, "r2h-token", filtered_query, sizeof(filtered_query)) > 0)
+    str_appendf(out, out_size, &len, "?%s", filtered_query);
+}
+
+/* Register the client and start streaming. Takes ownership of service. */
+static void start_stream(connection_t *c, service_t *service, const char *client_addr, const char *decoded_path,
+                         const char *query) {
+  int snapshot = detect_snapshot_request(c, query);
+
+  if (c->client_addr_len > 0) {
+    char display_url[HTTP_URL_BUFFER_SIZE];
+
+    build_display_url(decoded_path, query, display_url, sizeof(display_url));
+    c->status_index = status_register_client(client_addr, display_url);
+    if (c->status_index < 0) {
+      http_send_503(c);
+      service_free(service);
+      return;
+    }
+    access_log_write_connection(c, service, c->status_index);
+  }
+
+  /* Response headers are sent lazily: with the first media data, after the
+   * JPEG conversion of a snapshot, or as a 503 on timeout. */
+  if (stream_context_init_for_worker(&c->stream, c, service, c->epfd, c->status_index, snapshot) != 0) {
+    /* Initialization can allocate protocol state before failing. */
+    stream_context_cleanup(&c->stream);
+    if (!c->headers_sent)
+      http_send_503(c);
+    service_free(service);
     c->state = CONN_CLOSING;
     return;
   }
 
-  /* Queue the file for file transmission */
-  if (connection_queue_file(c, dup_fd, 0, epg_size) < 0) {
-    logger(LOG_ERROR, "Failed to queue EPG file for file transmission");
-    close(dup_fd);
-    c->state = CONN_CLOSING;
+  if (!snapshot && !c->stream_registered) {
+    send_buffer_register_stream_client();
+    c->stream_registered = 1;
+  }
+  c->streaming = 1;
+  c->service = service;
+  c->state = CONN_STREAMING;
+  c->buffer_class = CONNECTION_BUFFER_MEDIA;
+}
+
+static void route_service(connection_t *c, const char *url, const char *path, size_t path_len, const char *query,
+                          const char *client_addr) {
+  char decoded_path[HTTP_URL_BUFFER_SIZE];
+  service_t *service;
+
+  snprintf(decoded_path, sizeof(decoded_path), "%.*s", (int)path_len, path);
+  if (http_url_decode(decoded_path) != 0) {
+    logger(LOG_WARN, "Failed to URL decode service path");
+    http_send_400(c);
     return;
   }
+  /* A percent-encoded $label only becomes visible after decoding */
+  http_strip_url_label(decoded_path);
+
+  service = create_request_service(c, url, decoded_path);
+  if (!service)
+    return;
+
+  /* HTTP services forward HEAD upstream unchanged. */
+  if (strcasecmp(c->http_req->method, "HEAD") == 0 && service->service_type != SERVICE_HTTP)
+    start_head_request(c, service);
+  else
+    start_stream(c, service, client_addr, decoded_path, query);
+}
+
+/* Route a complete HTTP request and start the matching handler */
+static void route_request(connection_t *c) {
+  http_request_t *req = c->http_req;
+  char labelless_url[HTTP_URL_BUFFER_SIZE];
+  char url[HTTP_URL_BUFFER_SIZE]; /* Without $label and app path prefix */
+  char client_addr[NI_MAXHOST + NI_MAXSERV + 4];
+  int behind_proxy;
+  int retry_after_sec = 0;
+
+  /* $label is a UI display tag at the end of the URL */
+  snprintf(labelless_url, sizeof(labelless_url), "%s", req->url);
+  http_strip_url_label(labelless_url);
+
+  format_client_addr(c, client_addr, sizeof(client_addr));
+  logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, labelless_url, req->method);
+
+  if (labelless_url[0] != '/' || check_host_header(c, &behind_proxy) < 0) {
+    http_send_400(c);
+    return;
+  }
+
+  if ((behind_proxy || config.xff) && req->x_forwarded_for[0] != '\0') {
+    logger(LOG_INFO, "X-Forwarded-For accepted: %s", req->x_forwarded_for);
+    snprintf(client_addr, sizeof(client_addr), "%s", req->x_forwarded_for);
+  }
+
+  /* Reject reconnects from an IP that was just force-disconnected */
+  if (status_client_addr_is_blocked(client_addr, &retry_after_sec)) {
+    logger(LOG_INFO, "Rejecting client %s: IP temporarily blocked after disconnect", client_addr);
+    http_send_429(c, retry_after_sec);
+    return;
+  }
+
+  if (strip_app_path_prefix(labelless_url, url, sizeof(url)) != 0) {
+    http_send_404(c);
+    return;
+  }
+
+  /* Browsers send preflight requests without credentials, so they are answered
+   * before the token check. */
+  if (config.cors_allow_origin && config.cors_allow_origin[0] && strcasecmp(req->method, "OPTIONS") == 0) {
+    send_cors_preflight(c);
+    return;
+  }
+
+  const char *path = url + 1;
+  const char *query = strchr(path, '?');
+  size_t path_len = query ? (size_t)(query - path) : strlen(path);
+  if (path_len > 0 && path[path_len - 1] == '/')
+    path_len--;
+
+  /* Static assets do not require the token */
+  if (path_has_prefix(path, path_len, "assets/")) {
+    char asset_path[HTTP_URL_BUFFER_SIZE];
+    snprintf(asset_path, sizeof(asset_path), "/%.*s", (int)path_len, path);
+    handle_embedded_file(c, asset_path);
+    return;
+  }
+
+  if (config.r2h_token && config.r2h_token[0] != '\0') {
+    token_source_t source = validate_r2h_token(c, query, strchr(req->url, '?'));
+    if (source == TOKEN_SOURCE_NONE) {
+      http_send_401(c);
+      return;
+    }
+    /* Set cookie only when token was provided via URL query (first visit) */
+    c->should_set_r2h_cookie = (source == TOKEN_SOURCE_QUERY);
+  }
+
+  if (!route_builtin(c, path, path_len))
+    route_service(c, url, path, path_len, query, client_addr);
+}
+
+void connection_handle_read(connection_t *c) {
+  if (!c)
+    return;
+
+  /* Read into input buffer.  Loop to drain all available data for
+   * edge-triggered pollers (epoll EPOLLET / kqueue EV_CLEAR) where the read event fires
+   * only once per data arrival.  This is important for POST requests
+   * with bodies larger than INBUF_SIZE. */
+  for (;;) {
+    if (c->in_len < INBUF_SIZE) {
+      if (!c->http_req && connection_allocate_request(c) < 0) {
+        c->state = CONN_CLOSING;
+        return;
+      }
+      int r = read(c->fd, c->inbuf + c->in_len, INBUF_SIZE - c->in_len);
+      if (r > 0) {
+        c->in_len += r;
+      } else if (r == 0) {
+        c->state = CONN_CLOSING;
+        return;
+      } else if (errno == EAGAIN) {
+        return; /* No more data available */
+      } else {
+        c->state = CONN_CLOSING;
+        return;
+      }
+    }
+
+    /* Parse HTTP request using http.c parser */
+    if (c->state == CONN_READ_REQUEST) {
+      int parse_result = http_parse_request(c->inbuf, &c->in_len, c->http_req);
+      if (parse_result == 1) {
+        /* Request complete, route it */
+        c->state = CONN_ROUTE;
+        route_request(c);
+        connection_release_input(c);
+        if (c->headers_sent && !c->stream.http_proxy)
+          connection_release_request(c);
+        return;
+      } else if (parse_result < 0) {
+        /* Parse error */
+        c->state = CONN_CLOSING;
+        return;
+      }
+      /* else parse_result == 0: need more data, keep reading */
+    } else {
+      return; /* Not in a request-reading state */
+    }
+  }
+}
+
+int connection_queue_buffer(connection_t *c, buffer_ref_t *buf_ref) {
+  if (!c || !buf_ref || buf_ref->data_size == 0)
+    return 0;
+
+  int64_t now_ms = get_time_ms();
+  size_t limit_bytes = connection_update_queue_limit(c, now_ms);
+  size_t queued_bytes = connection_queue_bytes(c);
+  size_t projected_bytes = queued_bytes + buffer_ref_capacity(buf_ref);
+
+  c->queue_limit_bytes = limit_bytes;
+
+  if (projected_bytes > limit_bytes) {
+    connection_record_drop(c, buf_ref->data_size);
+
+    if (c->dropped_packets == 1 || (c->dropped_packets % 200) == 0) {
+      logger(LOG_DEBUG,
+             "Backpressure: dropping %zu bytes for client fd=%d (queued=%zu "
+             "limit=%zu drops=%llu)",
+             buf_ref->data_size, c->fd, queued_bytes, limit_bytes, (unsigned long long)c->dropped_packets);
+    }
+
+    return -1;
+  }
+
+  /* Add to buffered output queue with offset information */
+  int ret = send_queue_add(&c->send_queue, buf_ref);
+  if (ret < 0)
+    return -1; /* Queue full */
+
+  if (queued_bytes > c->queue_bytes_highwater)
+    c->queue_bytes_highwater = queued_bytes;
+
+  /* Batching optimization: Only enable EPOLLOUT when flush threshold is reached
+   * Benefits:
+   * - Reduces sendmsg() syscall overhead (fewer calls)
+   * - Better batching with iovec (up to 64 packets per sendmsg)
+   * - Lower latency impact (100ms is acceptable for streaming)
+   * A starting stream sends early instead: at low bitrates a full batch takes
+   * long enough to delay the first picture.
+   */
+  if (send_queue_should_flush(&c->send_queue) || stream_startup_flush_due(&c->stream, now_ms)) {
+    connection_schedule_write(c);
+  }
+
+  return 0;
+}
+
+int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_t file_size) {
+  if (!c || file_fd < 0 || file_size == 0)
+    return -1;
+
+  /* Add file to buffered output queue */
+  int ret = send_queue_add_file(&c->send_queue, file_fd, file_offset, file_size);
+  if (ret < 0)
+    return -1;
+
+  /* Always flush immediately for file sends (no batching) */
+  connection_schedule_write(c);
+
+  /* Set connection to closing state after file transfer */
+  c->state = CONN_CLOSING;
+
+  return 0;
 }

@@ -312,6 +312,7 @@ kill -USR1 12345
 - If the `workers` count changes, the supervisor automatically adds or removes worker processes
 - If `pid-file` changes in the configuration file, the supervisor creates and locks the new file before removing the old one; if the new path fails, it keeps the old configuration and PID file
 - For other configuration changes, the supervisor forwards `SIGHUP` to each worker, which applies them at runtime
+- The current log level only changes when `verbosity` in the configuration differs from its value before the reload; otherwise a level set temporarily on the status page is kept
 - Workers reopen the [access log](/en/guide/access-log) file during reload, which helps with logrotate
 - If the config file fails to parse, the old configuration is kept and existing connections are not interrupted
 

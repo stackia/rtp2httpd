@@ -8,34 +8,11 @@
  */
 
 /**
- * Initialize the fd map (hashmap-based)
- */
-void fdmap_init(void);
-
-/**
  * Set fd -> connection mapping
  * @param fd File descriptor
  * @param c Connection pointer
  */
 void fdmap_set(int fd, connection_t *c);
-
-/**
- * Get connection by fd
- * @param fd File descriptor
- * @return Connection pointer or NULL
- */
-connection_t *fdmap_get(int fd);
-
-/**
- * Delete fd from map
- * @param fd File descriptor
- */
-void fdmap_del(int fd);
-
-/**
- * Cleanup and free the fd map (call on worker exit)
- */
-void fdmap_cleanup(void);
 
 /** Install the worker SIGHUP handler before startup signals are unblocked. */
 void worker_install_sighup_handler(void);
@@ -48,12 +25,6 @@ void worker_install_sighup_handler(void);
  * @return 0 on clean exit, non-zero on error
  */
 int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd);
-
-/**
- * Close and free a connection, removing it from the list
- * @param c Connection to close
- */
-void worker_close_and_free_connection(connection_t *c);
 
 /* Enqueue one write attempt without changing the socket poller registration. */
 void worker_queue_write(connection_t *c);

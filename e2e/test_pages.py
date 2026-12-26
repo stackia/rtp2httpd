@@ -6,6 +6,7 @@ playlist endpoint.
 import gzip
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -15,6 +16,7 @@ from urllib.parse import quote
 import pytest
 from helpers import (
     R2HProcess,
+    assert_head_matches_get,
     find_free_port,
     get_header,
     http_get,
@@ -301,6 +303,29 @@ rtp://239.0.0.1:1234
 # ---------------------------------------------------------------------------
 # Status SSE endpoint
 # ---------------------------------------------------------------------------
+
+
+class TestHeadRequests:
+    """HEAD carries the headers of GET without content."""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "/status",
+            "/player",
+            "/status.webmanifest",
+            "/assets/icon-192.png",
+            "/playlist.m3u",
+        ],
+    )
+    def test_head_matches_get(self, prefixed_r2h, path):
+        assert_head_matches_get("127.0.0.1", prefixed_r2h.port, f"{APP_PREFIX}{path}")
+
+    def test_head_on_hashed_asset(self, basic_r2h):
+        _, _, body = http_get("127.0.0.1", basic_r2h.port, "/status")
+        match = re.search(rb'src="\.(/assets/status-[^"]+\.js)"', body)
+        assert match
+        assert_head_matches_get("127.0.0.1", basic_r2h.port, match.group(1).decode())
 
 
 class TestStatusSSE:

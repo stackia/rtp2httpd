@@ -1,6 +1,7 @@
 #ifndef __HTTP_H__
 #define __HTTP_H__
 
+#include <stdint.h>
 #include <sys/types.h>
 
 /* Maximum URL buffer size shared across the HTTP/RTSP pipeline.
@@ -24,19 +25,18 @@ typedef struct connection_s connection_t;
 /* HTTP Status Codes */
 typedef enum {
   STATUS_200 = 0,
-  STATUS_404 = 1,
-  STATUS_400 = 2,
-  STATUS_501 = 3,
-  STATUS_503 = 4,
-  STATUS_500 = 5,
-  STATUS_401 = 6,
-  STATUS_304 = 7,
-  STATUS_204 = 8,
-  STATUS_429 = 9
+  STATUS_204,
+  STATUS_304,
+  STATUS_400,
+  STATUS_401,
+  STATUS_404,
+  STATUS_429,
+  STATUS_500,
+  STATUS_503,
 } http_status_t;
 
 /* HTTP request parsing state */
-typedef enum { HTTP_PARSE_REQ_LINE = 0, HTTP_PARSE_HEADERS, HTTP_PARSE_BODY, HTTP_PARSE_COMPLETE } http_parse_state_t;
+typedef enum { HTTP_PARSE_HEADERS = 0, HTTP_PARSE_BODY, HTTP_PARSE_COMPLETE } http_parse_state_t;
 
 /* HTTP request structure */
 typedef struct {
@@ -55,9 +55,8 @@ typedef struct {
   char access_control_request_headers[512]; /* CORS preflight headers */
   http_parse_state_t parse_state;
   int content_length;
-  char *body;        /* Dynamically allocated based on Content-Length */
-  size_t body_len;   /* Current body length */
-  size_t body_alloc; /* Allocated size of body buffer */
+  char *body;      /* Dynamically allocated based on Content-Length */
+  size_t body_len; /* Current body length */
   /* Raw headers for proxying - stores all headers except Host, Connection */
   char raw_headers[4096];
   size_t raw_headers_len;
@@ -95,10 +94,26 @@ int http_parse_request(char *inbuf, int *in_len, http_request_t *req);
  * @param status Status code
  * @param content_type Content-Type header value (e.g., "text/html;
  * charset=utf-8", "application/json", or NULL to skip)
- * @param extra_headers Optional extra headers to include (NULL or empty string
- * if none) Should NOT include trailing CRLF as it will be added automatically
+ * @param extra_headers Optional extra header lines, each including its trailing
+ * CRLF (NULL or empty string if none)
  */
 void send_http_headers(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers);
+
+/**
+ * Queue the response body after send_http_headers() and close the connection
+ * once it is flushed. A response to HEAD carries the same headers as the
+ * equivalent GET but must not include content (RFC 9110 9.3.2), so the body is
+ * dropped in that case.
+ * @return 0 on success, -1 if buffer full
+ */
+int http_send_body(connection_t *c, const uint8_t *body, size_t body_len);
+
+/**
+ * Same as http_send_body() for a whole file. The caller keeps ownership of
+ * file_fd.
+ * @return 0 on success, -1 on error
+ */
+int http_send_file_body(connection_t *c, int file_fd, size_t file_size);
 
 /**
  * Decode percent-encoded sequences in-place within a URL component
@@ -192,17 +207,6 @@ const char *http_find_url_label(const char *url);
  * @param url URL string to modify in-place
  */
 void http_strip_url_label(char *url);
-
-/**
- * Filter Cookie header to remove a specific cookie (case-insensitive name)
- * Cookie format: "name1=value1; name2=value2; ..."
- * @param cookie_header Input cookie header value
- * @param exclude_name Cookie name to exclude (case-insensitive)
- * @param output Output buffer
- * @param output_size Output buffer size
- * @return Length of output string, or -1 on error
- */
-int http_filter_cookie(const char *cookie_header, const char *exclude_name, char *output, size_t output_size);
 
 /**
  * Filter User-Agent header to remove R2HTOKEN/xxx pattern
