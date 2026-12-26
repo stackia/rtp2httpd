@@ -188,7 +188,7 @@ int stream_context_init_rtsp_metadata_probe(stream_context_t *ctx, connection_t 
 int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64_t now);
 
 /**
- * Periodic maintenance: update status, manage timers. Should be called ~1s.
+ * Periodic maintenance: update status, manage timers. Called every 100 ms.
  * @return 0 on success, -1 if connection should be closed (e.g., timeout)
  */
 int stream_tick(stream_context_t *ctx, int64_t now);

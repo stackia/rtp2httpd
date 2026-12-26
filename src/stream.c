@@ -53,30 +53,9 @@ static const char *const stream_upstream_payload_values[] = {NULL, "mp2t-rtp", "
 static const char *const stream_fcc_type_values[] = {NULL, "telecom", "huawei"};
 static const char *const stream_fcc_status_values[] = {NULL, "active", "fallback"};
 
-static int stream_metadata_append_raw(char *buffer, size_t buffer_size, size_t *length, const char *value) {
-  size_t value_len;
-
-  if (!buffer || !length || !value || *length >= buffer_size)
-    return -1;
-
-  value_len = strlen(value);
-  if (value_len >= buffer_size - *length)
-    return -1;
-
-  memcpy(buffer + *length, value, value_len + 1);
-  *length += value_len;
-  return 0;
-}
-
 static int stream_metadata_append_header(char *buffer, size_t buffer_size, size_t *length, const char *name,
                                          const char *value) {
-  char line[512];
-  int written;
-
-  written = snprintf(line, sizeof(line), "%s: %s\r\n", name, value);
-  if (written < 0 || (size_t)written >= sizeof(line))
-    return -1;
-  return stream_metadata_append_raw(buffer, buffer_size, length, line);
+  return str_appendf(buffer, buffer_size, length, "%s: %s\r\n", name, value);
 }
 
 /* Append the header for an enum-valued field, or nothing when the value is
@@ -93,10 +72,8 @@ static int stream_metadata_append_expose_headers(char *buffer, size_t buffer_siz
   size_t used = 0;
 
   for (int i = 0; i < STREAM_HDR_COUNT; i++) {
-    int written = snprintf(list + used, sizeof(list) - used, "%s%s", used ? ", " : "", stream_metadata_header_names[i]);
-    if (written < 0 || (size_t)written >= sizeof(list) - used)
+    if (str_appendf(list, sizeof(list), &used, "%s%s", used ? ", " : "", stream_metadata_header_names[i]) < 0)
       return -1;
-    used += (size_t)written;
   }
 
   return stream_metadata_append_header(buffer, buffer_size, length, "Access-Control-Expose-Headers", list);
@@ -198,33 +175,28 @@ void stream_metadata_note_media(stream_context_t *ctx, int packet_type, const ui
   }
 }
 
-static int stream_append_download_filename_header(connection_t *conn, char *headers, size_t headers_size,
-                                                  size_t *length) {
+static void stream_append_download_filename_header(connection_t *conn, char *headers, size_t headers_size,
+                                                   size_t *length) {
   const char *query;
   char raw[768];
   char sanitized[HTTP_DOWNLOAD_FILENAME_MAX + 8];
   char line[768];
 
-  if (!conn || !conn->http_req)
-    return 0;
+  if (!conn->http_req)
+    return;
 
   query = strchr(conn->http_req->url, '?');
   if (!query)
-    return 0;
-  if (http_parse_query_param(query + 1, "r2h-filename", raw, sizeof(raw)) != 0)
-    return 0;
-  if (raw[0] == '\0')
-    return 0;
+    return;
+  if (http_parse_query_param(query + 1, "r2h-filename", raw, sizeof(raw)) != 0 || raw[0] == '\0')
+    return;
   if (http_sanitize_download_filename(raw, sanitized, sizeof(sanitized)) != 0)
-    return 0;
+    return;
   if (http_build_content_disposition_header(sanitized, line, sizeof(line)) < 0)
-    return 0;
+    return;
   /* Omit the download name rather than dropping the rest of the metadata. */
-  if (stream_metadata_append_raw(headers, headers_size, length, line) < 0) {
+  if (str_appendf(headers, headers_size, length, "%s", line) < 0)
     logger(LOG_DEBUG, "Stream: Content-Disposition header omitted (buffer full)");
-    return 0;
-  }
-  return 0;
 }
 
 void stream_send_http_headers(connection_t *conn, const char *content_type, const char *extra_headers) {
@@ -242,7 +214,7 @@ void stream_send_http_headers(connection_t *conn, const char *content_type, cons
   headers[0] = '\0';
 
   if (extra_headers && extra_headers[0])
-    failed |= stream_metadata_append_raw(headers, sizeof(headers), &length, extra_headers) < 0;
+    failed |= str_appendf(headers, sizeof(headers), &length, "%s", extra_headers) < 0;
 
   if (content_type && strcmp(content_type, "video/mp2t") == 0)
     stream_append_download_filename_header(conn, headers, sizeof(headers), &length);
@@ -388,17 +360,7 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
   if ((ctx->rtsp && ctx->rtsp->initialized) && ctx->rtsp->socket >= 0 && fd == ctx->rtsp->socket) {
     /* Handle RTSP socket events (handshake and RTP data in PLAYING state) */
     int result = rtsp_handle_socket_event(ctx->rtsp, events);
-    if (result < 0) {
-      if (result == STREAM_EVENT_DURATION_READY) {
-        logger(LOG_DEBUG, "RTSP: found duration: %0.3f", ctx->rtsp->r2h_duration_value);
-        return STREAM_EVENT_DURATION_READY;
-      }
-      if (result == STREAM_EVENT_METADATA_READY) {
-        return STREAM_EVENT_METADATA_READY;
-      }
-      return STREAM_EVENT_CLOSE;
-    }
-    return STREAM_EVENT_OK;
+    return result < 0 ? result : STREAM_EVENT_OK;
   }
 
   /* Process RTSP RTP socket events (UDP mode) */
