@@ -45,7 +45,9 @@ int rtp_reorder_init(rtp_reorder_t *r, int use_fec) {
 static void loss_log_flush(rtp_reorder_t *r) {
   if (!r->lost_run)
     return;
-  if (r->lost_run == 1) {
+  if (r->quiet) {
+    /* Reported by the window this one duplicates */
+  } else if (r->lost_run == 1) {
     logger(LOG_DEBUG, "RTP reorder (%s): Lost 1 packet (seq %u)", r->name, r->lost_first);
   } else {
     logger(LOG_DEBUG, "RTP reorder (%s): Lost %u packets (seq %u-%u)", r->name, r->lost_run, r->lost_first,
@@ -158,7 +160,7 @@ static int flush_consecutive(rtp_reorder_t *r, connection_t *conn, int is_snapsh
     flushed++;
   }
 
-  if (log_recovery && flushed > 1) {
+  if (log_recovery && flushed > 1 && !r->quiet) {
     logger(LOG_DEBUG, "RTP reorder (%s): Recovered %d out-of-order packets (seq %u-%u)", r->name, flushed, start_seq,
            (uint16_t)(r->base_seq - 1));
   }

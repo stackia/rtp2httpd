@@ -95,6 +95,9 @@ typedef struct stream_context_s {
   uint64_t last_bytes_sent;   /* Bytes sent at last bandwidth calculation */
   int64_t last_status_update; /* Last status update time in milliseconds */
 
+  int64_t start_time;         /* When the stream was requested */
+  int64_t last_startup_flush; /* Last send triggered by stream_startup_flush_due() */
+
   /* Metadata exposed as R2H-* HTTP response headers. */
   stream_metadata_t metadata;
 
@@ -119,6 +122,23 @@ typedef struct stream_context_s {
   /* Snapshot context */
   snapshot_context_t snapshot;
 } stream_context_t;
+
+/* A player cannot start before it has a key frame and some audio, so output is
+ * not held back for full batches while it is waiting for them. */
+#define STREAM_STARTUP_MS 5000
+#define STREAM_STARTUP_FLUSH_MS 10
+
+static inline int stream_is_starting(const stream_context_t *ctx, int64_t now) {
+  return now - ctx->start_time < STREAM_STARTUP_MS;
+}
+
+/* Whether a starting stream should send what it has queued. */
+static inline int stream_startup_flush_due(stream_context_t *ctx, int64_t now) {
+  if (!stream_is_starting(ctx, now) || now - ctx->last_startup_flush < STREAM_STARTUP_FLUSH_MS)
+    return 0;
+  ctx->last_startup_flush = now;
+  return 1;
+}
 
 /* Shared multicast parsing uses the same validation and metadata rules. */
 int stream_payload_is_mpegts(const uint8_t *payload, int payload_len);

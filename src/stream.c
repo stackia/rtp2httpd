@@ -514,6 +514,7 @@ int stream_context_init_rtsp_metadata_probe(stream_context_t *ctx, connection_t 
   ctx->epoll_fd = epoll_fd;
   ctx->status_index = -1;
   ctx->last_status_update = get_time_ms();
+  ctx->start_time = ctx->last_status_update;
   stream_metadata_init(&ctx->metadata, service);
   return stream_init_rtsp_control(ctx, service, -1, 1);
 }
@@ -531,6 +532,7 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
   ctx->total_bytes_sent = 0;
   ctx->last_bytes_sent = 0;
   ctx->last_status_update = get_time_ms();
+  ctx->start_time = ctx->last_status_update;
   stream_metadata_init(&ctx->metadata, service);
 
   /* Initialize media path depending on service type */
@@ -684,6 +686,10 @@ int stream_tick(stream_context_t *ctx, int64_t now) {
   /* HTTP proxy session tick (state timeout) */
   if (http_proxy_session_tick(ctx->http_proxy, now) < 0)
     return -1;
+
+  /* Send what is left of a batch that new data has not completed. */
+  if (ctx->conn->send_queue.head)
+    connection_schedule_write(ctx->conn);
 
   /* Check snapshot timeout (5 seconds) */
   if (ctx->snapshot.initialized) {

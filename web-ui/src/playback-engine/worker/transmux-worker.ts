@@ -86,6 +86,9 @@ self.addEventListener("message", (e: MessageEvent) => {
     case "resume":
       pipeline?.resume();
       break;
+    case "set-media-batching":
+      pipeline?.setMediaBatching(cmd.enabled);
+      break;
     case "reset":
       if (pipeline) {
         pipeline.destroy();

@@ -186,7 +186,8 @@ class MP4Remuxer {
   /** At the start of a spliced input, audio up to this source timestamp has been output before. */
   private _mp2RepeatedUntilMs = Number.NEGATIVE_INFINITY;
   private _tsSegmentContinuityNormalization: boolean;
-  private _mediaSegmentBatchDurationMs: number;
+  private readonly _mediaSegmentBatchDurationMs: number;
+  private _mediaBatching = true;
   private _mediaSegmentBatchMaxBytes: number;
   private _maxAudioLagMs: number;
   private _audioMediaSegmentEmitted: boolean;
@@ -447,6 +448,7 @@ class MP4Remuxer {
 
     const batchReady =
       force ||
+      !this._mediaBatching ||
       isMediaBatchReady(audioTrack, videoTrack, this._mediaSegmentBatchDurationMs, this._mediaSegmentBatchMaxBytes);
 
     if (batchReady) {
@@ -467,6 +469,11 @@ class MP4Remuxer {
     if (audioTrack?.samples.length && !this._audioMediaSegmentEmitted) {
       this._remuxAudio(audioTrack);
     }
+  }
+
+  /** When disabled, samples are emitted as they arrive instead of in larger fragments. */
+  setMediaBatching(enabled: boolean): void {
+    this._mediaBatching = enabled;
   }
 
   /** Provide the transcoder once it has loaded, and process the MP2 audio queued until then. */
@@ -629,7 +636,12 @@ class MP4Remuxer {
     if (!track || track.pendingDurationMs === 0) {
       return;
     }
-    if (!force && this._audioMediaSegmentEmitted && track.pendingDurationMs < this._mediaSegmentBatchDurationMs) {
+    if (
+      !force &&
+      this._mediaBatching &&
+      this._audioMediaSegmentEmitted &&
+      track.pendingDurationMs < this._mediaSegmentBatchDurationMs
+    ) {
       return;
     }
 
