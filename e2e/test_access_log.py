@@ -317,7 +317,7 @@ def test_oversized_placeholder_is_truncated(r2h_binary, tmp_path):
         for _ in range(2):
             status, _, _ = _request_proxy(port, upstream)
             assert status == 200
-        assert r2h.process.poll() is None
+        assert r2h.process is not None and r2h.process.poll() is None
         assert log_path.read_text() == ("GET $" + "x" * 8186) * 2
     finally:
         r2h.stop()

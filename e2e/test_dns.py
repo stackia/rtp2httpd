@@ -72,6 +72,7 @@ def _read_all(sock: socket.socket) -> bytes:
 
 
 def _assert_responsive(r2h: R2HProcess, upstream: MockHTTPUpstream) -> None:
+    assert r2h.port is not None
     started = time.monotonic()
     status, _, body = http_get("127.0.0.1", r2h.port, f"/http/127.0.0.1:{upstream.port}/file")
     elapsed = time.monotonic() - started

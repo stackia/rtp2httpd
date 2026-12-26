@@ -209,7 +209,9 @@ class _KeepaliveRTSPServer(MockRTSPServer):
                 return
             method = request.split()[0]
             self.requests_received.append(method)
-            cseq = re.search(r"CSeq: (\d+)", request)[1]
+            match = re.search(r"CSeq: (\d+)", request)
+            assert match
+            cseq = match[1]
             status = "405 Method Not Allowed" if method == "GET_PARAMETER" else "200 OK"
             conn.sendall(f"RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n".encode())
             if method == "TEARDOWN":
