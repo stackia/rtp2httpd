@@ -4,88 +4,118 @@
 #include "http_headers.h"
 #include "utils.h"
 #include <ctype.h>
+#include <errno.h>
 #include <limits.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 /* Maximum allowed request body size (4MB) to prevent OOM from malicious
  * requests */
 #define HTTP_REQUEST_BODY_MAX_SIZE (4 * 1024 * 1024)
 
-static const char *response_codes[] = {
-    "HTTP/1.1 200 OK\r\n",                    /* 0 */
-    "HTTP/1.1 404 Not Found\r\n",             /* 1 */
-    "HTTP/1.1 400 Bad Request\r\n",           /* 2 */
-    "HTTP/1.1 501 Not Implemented\r\n",       /* 3 */
-    "HTTP/1.1 503 Service Unavailable\r\n",   /* 4 */
-    "HTTP/1.1 500 Internal Server Error\r\n", /* 5 */
-    "HTTP/1.1 401 Unauthorized\r\n",          /* 6 */
-    "HTTP/1.1 304 Not Modified\r\n",          /* 7 */
-    "HTTP/1.1 204 No Content\r\n",            /* 8 */
-    "HTTP/1.1 429 Too Many Requests\r\n",     /* 9 */
+static const char *const status_lines[] = {
+    [STATUS_200] = "200 OK",
+    [STATUS_204] = "204 No Content",
+    [STATUS_304] = "304 Not Modified",
+    [STATUS_400] = "400 Bad Request",
+    [STATUS_401] = "401 Unauthorized",
+    [STATUS_404] = "404 Not Found",
+    [STATUS_429] = "429 Too Many Requests",
+    [STATUS_500] = "500 Internal Server Error",
+    [STATUS_503] = "503 Service Unavailable",
 };
 
 void send_http_headers(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers) {
-  char headers[2048];
-  int len = 0;
+  /* Fits the longest accepted r2h-token fully percent-encoded in Set-Cookie
+   * next to a complete set of stream metadata headers. */
+  char headers[4096];
+  /* Room for the blank line is reserved, so the block is always terminated
+   * even when a header has to be dropped. */
+  const size_t size = sizeof(headers) - 2;
+  size_t len = 0;
+  int dropped = 0;
 
-  /* Build complete header in one buffer */
-  /* Status line */
-  len += snprintf(headers + len, sizeof(headers) - len, "%s", response_codes[status]);
+  str_appendf(headers, size, &len, "HTTP/1.1 %s\r\n", status_lines[status]);
 
   /* Content-Type (skip for 304 responses which have no body, or if NULL) */
-  if (status != STATUS_304 && content_type && content_type[0]) {
-    len += snprintf(headers + len, sizeof(headers) - len, "Content-Type: %s\r\n", content_type);
-  }
+  if (status != STATUS_304 && content_type && content_type[0])
+    dropped |= str_appendf(headers, size, &len, "Content-Type: %s\r\n", content_type);
 
-  /* Connection header */
   if (content_type && strcmp(content_type, "text/event-stream") == 0) {
     /* SSE needs keep-alive and cache control */
-    len += snprintf(headers + len, sizeof(headers) - len,
-                    "Cache-Control: no-cache\r\n"
-                    "Connection: keep-alive\r\n");
+    dropped |= str_appendf(headers, size, &len, "Cache-Control: no-cache\r\nConnection: keep-alive\r\n");
   } else {
-    /* For non-SSE responses, always close the connection (no keep-alive
-     * support) */
-    len += snprintf(headers + len, sizeof(headers) - len, "Connection: close\r\n");
+    /* No keep-alive support for non-SSE responses */
+    dropped |= str_appendf(headers, size, &len, "Connection: close\r\n");
   }
 
   /* Set-Cookie for r2h-token if needed (token was provided via URL query) */
   if (c->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
     const char *cookie_path =
         (config.app_path_prefix && config.app_path_prefix[0] != '\0') ? config.app_path_prefix : "/";
-    int cookie_len = http_build_r2h_token_cookie_header(headers + len, sizeof(headers) - (size_t)len, cookie_path);
-    if (cookie_len > 0)
-      len += cookie_len;
-    else if (cookie_len < 0)
-      logger(LOG_ERROR, "Failed to build Set-Cookie header for r2h-token");
+    int cookie_len = http_build_r2h_token_cookie_header(headers + len, size - len, cookie_path);
+    if (cookie_len >= 0) {
+      len += (size_t)cookie_len;
+    } else {
+      headers[len] = '\0';
+      dropped = 1;
+    }
     c->should_set_r2h_cookie = 0; /* Only set once */
   }
 
-  /* CORS header if configured */
-  if (config.cors_allow_origin && config.cors_allow_origin[0]) {
-    len +=
-        snprintf(headers + len, sizeof(headers) - len, "Access-Control-Allow-Origin: %s\r\n", config.cors_allow_origin);
-  }
+  if (config.cors_allow_origin && config.cors_allow_origin[0])
+    dropped |= str_appendf(headers, size, &len, "Access-Control-Allow-Origin: %s\r\n", config.cors_allow_origin);
 
-  /* Extra headers if provided */
-  if (extra_headers && extra_headers[0]) {
-    len += snprintf(headers + len, sizeof(headers) - len, "%s", extra_headers);
-  }
+  if (extra_headers && extra_headers[0])
+    dropped |= str_appendf(headers, size, &len, "%s", extra_headers);
 
-  /* Final CRLF */
-  len += snprintf(headers + len, sizeof(headers) - len, "\r\n");
+  if (dropped)
+    logger(LOG_ERROR, "Response headers exceed %zu bytes, some were omitted", size);
 
-  /* Clamp len: snprintf returns would-be length on truncation, which could
-   * exceed the buffer size and cause connection_queue_output to overread */
-  if (len >= (int)sizeof(headers))
-    len = (int)sizeof(headers) - 1;
+  memcpy(headers + len, "\r\n", 2);
+  len += 2;
 
   connection_queue_output(c, (const uint8_t *)headers, len);
   c->headers_sent = 1;
+}
+
+static int http_response_omits_body(const connection_t *c) {
+  /* The parsed request may already be released, which leaves only the flag. */
+  return c->request_is_head || (c->http_req && strcasecmp(c->http_req->method, "HEAD") == 0);
+}
+
+int http_send_body(connection_t *c, const uint8_t *body, size_t body_len) {
+  if (http_response_omits_body(c))
+    body_len = 0;
+
+  return connection_queue_output_and_flush(c, body_len ? body : NULL, body_len);
+}
+
+int http_send_file_body(connection_t *c, int file_fd, size_t file_size) {
+  int dup_fd;
+
+  if (http_response_omits_body(c))
+    return connection_queue_output_and_flush(c, NULL, 0);
+
+  /* The send queue closes the descriptor it is given. */
+  dup_fd = dup(file_fd);
+  if (dup_fd < 0) {
+    logger(LOG_ERROR, "Failed to dup fd for file transmission: %s", strerror(errno));
+    c->state = CONN_CLOSING;
+    return -1;
+  }
+
+  if (connection_queue_file(c, dup_fd, 0, file_size) < 0) {
+    logger(LOG_ERROR, "Failed to queue file for transmission");
+    close(dup_fd);
+    c->state = CONN_CLOSING;
+    return -1;
+  }
+  return 0;
 }
 
 int http_url_decode(char *str) {
@@ -340,11 +370,8 @@ void http_request_init(http_request_t *req) {
   if (!req)
     return;
   memset(req, 0, sizeof(*req));
-  req->parse_state = HTTP_PARSE_REQ_LINE;
+  req->parse_state = HTTP_PARSE_HEADERS;
   req->content_length = -1;
-  req->body = NULL;
-  req->body_len = 0;
-  req->body_alloc = 0;
 }
 
 void http_request_cleanup(http_request_t *req) {
@@ -355,66 +382,140 @@ void http_request_cleanup(http_request_t *req) {
     req->body = NULL;
   }
   req->body_len = 0;
-  req->body_alloc = 0;
 }
 
-static int http_request_append_raw_header(http_request_t *req, const struct phr_header *header, const char *value,
-                                          size_t value_len) {
-  size_t name_len = header->name_len;
-  size_t header_line_len = name_len + 2 + value_len + 2; /* "Name: Value\r\n" */
-  int added;
+/**
+ * Filter Cookie header to remove a specific cookie (case-insensitive name)
+ * Cookie format: "name1=value1; name2=value2; ..."
+ * @return Length of output string, or -1 on error
+ */
+static int http_filter_cookie(const char *cookie_header, const char *exclude_name, char *output, size_t output_size) {
+  if (!cookie_header || !exclude_name || !output || output_size == 0) {
+    return -1;
+  }
+
+  size_t exclude_len = strlen(exclude_name);
+  size_t out_len = 0;
+  const char *pos = cookie_header;
+  int first_cookie = 1;
+
+  output[0] = '\0';
+
+  while (*pos) {
+    /* Skip leading whitespace */
+    while (*pos == ' ' || *pos == '\t')
+      pos++;
+
+    if (*pos == '\0')
+      break;
+
+    /* Find end of current cookie (semicolon or end of string) */
+    const char *cookie_end = strchr(pos, ';');
+    size_t cookie_len = cookie_end ? (size_t)(cookie_end - pos) : strlen(pos);
+
+    /* Check if this cookie matches the one to exclude */
+    int should_exclude = 0;
+    if (cookie_len > exclude_len && pos[exclude_len] == '=' && strncasecmp(pos, exclude_name, exclude_len) == 0) {
+      should_exclude = 1;
+    }
+
+    if (!should_exclude && cookie_len > 0) {
+      /* Add separator if not first cookie */
+      if (!first_cookie) {
+        if (out_len + 2 >= output_size) {
+          return -1; /* Buffer too small */
+        }
+        output[out_len++] = ';';
+        output[out_len++] = ' ';
+      }
+
+      /* Copy cookie */
+      if (out_len + cookie_len >= output_size) {
+        return -1; /* Buffer too small */
+      }
+      memcpy(output + out_len, pos, cookie_len);
+      out_len += cookie_len;
+      first_cookie = 0;
+    }
+
+    /* Move to next cookie */
+    if (cookie_end) {
+      pos = cookie_end + 1;
+    } else {
+      break;
+    }
+  }
+
+  output[out_len] = '\0';
+  return (int)out_len;
+}
+
+static void http_request_append_raw_header(http_request_t *req, const struct phr_header *header, const char *value,
+                                           size_t value_len) {
+  size_t header_line_len = header->name_len + 2 + value_len + 2; /* "Name: Value\r\n" */
 
   if (!value || value_len == 0)
-    return 0;
+    return;
   if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1)
-    return 0;
+    return;
 
-  added = snprintf(req->raw_headers + req->raw_headers_len, sizeof(req->raw_headers) - req->raw_headers_len,
-                   "%.*s: %.*s\r\n", (int)name_len, header->name, (int)value_len, value);
-  if (added > 0)
-    req->raw_headers_len += (size_t)added;
-  return 0;
+  str_appendf(req->raw_headers, sizeof(req->raw_headers), &req->raw_headers_len, "%.*s: %.*s\r\n",
+              (int)header->name_len, header->name, (int)value_len, value);
+}
+
+static int http_header_is_forwarded(const struct phr_header *header) {
+  /* Host, Connection, Content-Length and Transfer-Encoding are generated for
+   * the upstream request. Accept-Encoding would allow compressed responses that
+   * break rewriting, and X-Forwarded-* only describes the client side. */
+  static const char *const excluded[] = {
+      "Host",
+      "Connection",
+      "Content-Length",
+      "Transfer-Encoding",
+      "Accept-Encoding",
+      "X-Forwarded-For",
+      "X-Forwarded-Host",
+      "X-Forwarded-Proto",
+  };
+
+  for (size_t i = 0; i < ARRAY_SIZE(excluded); i++) {
+    if (http_header_name_is(header, excluded[i]))
+      return 0;
+  }
+  return 1;
+}
+
+/* Save a header for proxy forwarding. The r2h-token can travel in Cookie and
+ * User-Agent and must never reach the upstream. */
+static void http_request_save_raw_header(http_request_t *req, const struct phr_header *header) {
+  int is_cookie = http_header_name_is(header, "Cookie");
+  char value[HTTP_COOKIE_BUFFER_SIZE];
+  char filtered[HTTP_COOKIE_BUFFER_SIZE];
+  int filtered_len;
+
+  if (!http_header_is_forwarded(header))
+    return;
+
+  if (!config.r2h_token || config.r2h_token[0] == '\0' || (!is_cookie && !http_header_name_is(header, "User-Agent"))) {
+    http_request_append_raw_header(req, header, header->value, header->value_len);
+    return;
+  }
+
+  http_headers_copy_token(value, sizeof(value), header->value, header->value_len);
+  filtered_len = is_cookie ? http_filter_cookie(value, "r2h-token", filtered, sizeof(filtered))
+                           : http_filter_user_agent_token(value, filtered, sizeof(filtered));
+  /* An empty result means the header held nothing but the token. */
+  if (filtered_len > 0)
+    http_request_append_raw_header(req, header, filtered, (size_t)filtered_len);
+  else if (filtered_len < 0)
+    logger(LOG_WARN, "Dropping %.*s header after r2h-token filtering failed", (int)header->name_len, header->name);
 }
 
 static void http_request_consume_header(http_request_t *req, const struct phr_header *header) {
   if (!header->name)
     return;
 
-  /* Save raw headers for proxy forwarding (exclude Host, Connection,
-   * Content-Length, Transfer-Encoding which are handled specially,
-   * Accept-Encoding to prevent compressed responses that break rewriting,
-   * and X-Forwarded-* headers which should not be forwarded to upstream).
-   * Cookie and User-Agent are filtered to remove r2h-token before forwarding. */
-  if (!http_header_name_is(header, "Host") && !http_header_name_is(header, "Connection") &&
-      !http_header_name_is(header, "Content-Length") && !http_header_name_is(header, "Transfer-Encoding") &&
-      !http_header_name_is(header, "Accept-Encoding") && !http_header_name_is(header, "X-Forwarded-For") &&
-      !http_header_name_is(header, "X-Forwarded-Host") && !http_header_name_is(header, "X-Forwarded-Proto")) {
-    if (http_header_name_is(header, "Cookie") && config.r2h_token && config.r2h_token[0] != '\0') {
-      char value_buf[HTTP_COOKIE_BUFFER_SIZE];
-      char filter_buf[HTTP_COOKIE_BUFFER_SIZE];
-      int flen;
-
-      http_headers_copy_token(value_buf, sizeof(value_buf), header->value, header->value_len);
-      flen = http_filter_cookie(value_buf, "r2h-token", filter_buf, sizeof(filter_buf));
-      if (flen > 0)
-        http_request_append_raw_header(req, header, filter_buf, (size_t)flen);
-      else if (flen < 0)
-        logger(LOG_WARN, "Dropping Cookie header after r2h-token filtering failed");
-    } else if (http_header_name_is(header, "User-Agent") && config.r2h_token && config.r2h_token[0] != '\0') {
-      char value_buf[HTTP_COOKIE_BUFFER_SIZE];
-      char filter_buf[HTTP_COOKIE_BUFFER_SIZE];
-      int flen;
-
-      http_headers_copy_token(value_buf, sizeof(value_buf), header->value, header->value_len);
-      flen = http_filter_user_agent_token(value_buf, filter_buf, sizeof(filter_buf));
-      if (flen > 0)
-        http_request_append_raw_header(req, header, filter_buf, (size_t)flen);
-      else if (header->value_len > 0)
-        http_request_append_raw_header(req, header, header->value, header->value_len);
-    } else if (header->value_len > 0) {
-      http_request_append_raw_header(req, header, header->value, header->value_len);
-    }
-  }
+  http_request_save_raw_header(req, header);
 
   if (http_header_name_is(header, "Host")) {
     http_headers_copy_token(req->hostname, sizeof(req->hostname), header->value, header->value_len);
@@ -457,7 +558,7 @@ int http_parse_request(char *inbuf, int *in_len, http_request_t *req) {
   if (!inbuf || !in_len || !req)
     return -1;
 
-  if (req->parse_state == HTTP_PARSE_REQ_LINE || req->parse_state == HTTP_PARSE_HEADERS) {
+  if (req->parse_state == HTTP_PARSE_HEADERS) {
     struct phr_header headers[HTTP_HEADERS_MAX];
     size_t num_headers = HTTP_HEADERS_MAX;
     const char *method = NULL;
@@ -513,7 +614,6 @@ int http_parse_request(char *inbuf, int *in_len, http_request_t *req) {
       if (!req->body) {
         return -1; /* Allocation failed */
       }
-      req->body_alloc = body_size + 1;
       req->body_len = 0;
     }
 
@@ -653,67 +753,6 @@ void http_strip_url_label(char *url) {
   }
 }
 
-int http_filter_cookie(const char *cookie_header, const char *exclude_name, char *output, size_t output_size) {
-  if (!cookie_header || !exclude_name || !output || output_size == 0) {
-    return -1;
-  }
-
-  size_t exclude_len = strlen(exclude_name);
-  size_t out_len = 0;
-  const char *pos = cookie_header;
-  int first_cookie = 1;
-
-  output[0] = '\0';
-
-  while (*pos) {
-    /* Skip leading whitespace */
-    while (*pos == ' ' || *pos == '\t')
-      pos++;
-
-    if (*pos == '\0')
-      break;
-
-    /* Find end of current cookie (semicolon or end of string) */
-    const char *cookie_end = strchr(pos, ';');
-    size_t cookie_len = cookie_end ? (size_t)(cookie_end - pos) : strlen(pos);
-
-    /* Check if this cookie matches the one to exclude */
-    int should_exclude = 0;
-    if (cookie_len > exclude_len && pos[exclude_len] == '=' && strncasecmp(pos, exclude_name, exclude_len) == 0) {
-      should_exclude = 1;
-    }
-
-    if (!should_exclude && cookie_len > 0) {
-      /* Add separator if not first cookie */
-      if (!first_cookie) {
-        if (out_len + 2 >= output_size) {
-          return -1; /* Buffer too small */
-        }
-        output[out_len++] = ';';
-        output[out_len++] = ' ';
-      }
-
-      /* Copy cookie */
-      if (out_len + cookie_len >= output_size) {
-        return -1; /* Buffer too small */
-      }
-      memcpy(output + out_len, pos, cookie_len);
-      out_len += cookie_len;
-      first_cookie = 0;
-    }
-
-    /* Move to next cookie */
-    if (cookie_end) {
-      pos = cookie_end + 1;
-    } else {
-      break;
-    }
-  }
-
-  output[out_len] = '\0';
-  return (int)out_len;
-}
-
 int http_filter_user_agent_token(const char *user_agent, char *output, size_t output_size) {
   if (!user_agent || !output || output_size == 0) {
     return -1;
@@ -839,19 +878,10 @@ int http_filter_query_param(const char *query_string, const char *exclude_param,
   return (int)out_len;
 }
 
-/**
- * Send a short error response.  A response to HEAD carries the same headers as
- * the equivalent GET but must not include content (RFC 9110 9.3.2), so the body
- * is dropped in that case.
- */
 static void http_send_error(connection_t *conn, http_status_t status, const char *extra_headers, const char *body,
                             size_t body_len) {
   send_http_headers(conn, status, "text/html; charset=utf-8", extra_headers);
-
-  if (conn && (conn->request_is_head || (conn->http_req && strcasecmp(conn->http_req->method, "HEAD") == 0)))
-    body_len = 0;
-
-  connection_queue_output_and_flush(conn, body_len ? (const uint8_t *)body : NULL, body_len);
+  http_send_body(conn, (const uint8_t *)body, body_len);
 }
 
 void http_send_400(connection_t *conn) {

@@ -26,6 +26,7 @@ from .constants import (
 )
 from .http import (
     assert_etag_cache_behavior,
+    assert_head_matches_get,
     extract_catchup_source,
     get_header,
     get_status_payload,
@@ -81,6 +82,7 @@ __all__ = [
     "MulticastSender",
     "R2HProcess",
     "assert_etag_cache_behavior",
+    "assert_head_matches_get",
     "build_config",
     "build_single_service_config",
     "extract_catchup_source",

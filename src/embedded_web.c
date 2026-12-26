@@ -2,87 +2,20 @@
 #include "connection.h"
 #include "embedded_web_data.h"
 #include "http.h"
+#include "status.h"
 #include "utils.h"
-#include "vendor/hashmap/hashmap.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-/* Static hashmap for O(1) embedded file lookup */
-static struct hashmap *embedded_files_map = NULL;
-
-/**
- * Hash function for embedded file paths
- */
-static uint64_t hash_path(const void *item, uint64_t seed0, uint64_t seed1) {
-  const embedded_file_t *file = item;
-  return hashmap_xxhash3(file->path, strlen(file->path), seed0, seed1);
-}
-
-/**
- * Compare function for embedded file paths
- */
-static int compare_paths(const void *a, const void *b, void *udata) {
-  const embedded_file_t *fa = a;
-  const embedded_file_t *fb = b;
-  (void)udata; /* unused */
-  return strcmp(fa->path, fb->path);
-}
-
-/**
- * Initialize the embedded files hashmap (lazy initialization)
- */
-static void init_embedded_files_map(void) {
-  if (embedded_files_map)
-    return;
-
-  /* Create hashmap with initial capacity set to number of embedded files */
-  embedded_files_map = hashmap_new(sizeof(embedded_file_t), /* element size */
-                                   EMBEDDED_FILES_COUNT,    /* initial capacity */
-                                   0, 0,                    /* seeds (use default) */
-                                   hash_path,               /* hash function */
-                                   compare_paths,           /* compare function */
-                                   NULL,                    /* no element free function (static data) */
-                                   NULL                     /* no udata */
-  );
-
-  if (!embedded_files_map) {
-    logger(LOG_ERROR, "Failed to create embedded files hashmap");
-    return;
-  }
-
-  /* Insert all embedded files into hashmap */
-  for (size_t i = 0; i < EMBEDDED_FILES_COUNT; i++) {
-    hashmap_set(embedded_files_map, &embedded_files[i]);
-  }
-
-  logger(LOG_DEBUG, "Initialized embedded files hashmap with %zu files", EMBEDDED_FILES_COUNT);
-}
-
-/**
- * Find an embedded file by path (O(1) lookup using hashmap)
- * Internal function - not exposed in header
- * @param path The requested path (e.g., "/status.html")
- * @return Pointer to embedded_file_t or NULL if not found
- */
 static const embedded_file_t *find_embedded_file(const char *path) {
-  if (!path)
-    return NULL;
-
-  /* Lazy initialization of hashmap */
-  if (!embedded_files_map) {
-    init_embedded_files_map();
-    if (!embedded_files_map)
-      return NULL; /* Initialization failed */
+  for (size_t i = 0; i < EMBEDDED_FILES_COUNT; i++) {
+    if (strcmp(embedded_files[i].path, path) == 0)
+      return &embedded_files[i];
   }
-
-  /* Create temporary key for lookup */
-  embedded_file_t key = {.path = path};
-
-  /* O(1) hashmap lookup */
-  return hashmap_get(embedded_files_map, &key);
+  return NULL;
 }
 
 /* Configuration parsing normalizes the prefix to empty or /prefix (no trailing slash), and page paths to /path
@@ -187,10 +120,10 @@ void handle_web_app_manifest(connection_t *c, bool player_page) {
    * the installed-app splash and browser chrome consistent and avoid a bright flash during launch. */
   const char *theme_color = player_page ? "#050b18" : "#090b1a";
   const char *background_color = theme_color;
-  char *public_path = NULL;
-  char *start_url = NULL;
-  char *icon_192_path = NULL;
-  char *icon_512_path = NULL;
+  char *public_path = build_public_path(page_path);
+  char *start_url = build_manifest_start_url(page_path);
+  char *icon_192_path = build_public_path("/assets/icon-192.png");
+  char *icon_512_path = build_public_path("/assets/icon-512.png");
   char *escaped_public_path = NULL;
   char *escaped_start_url = NULL;
   char *escaped_icon_192_path = NULL;
@@ -199,45 +132,40 @@ void handle_web_app_manifest(connection_t *c, bool player_page) {
   char extra_headers[256];
   int manifest_len;
 
-  if (!c)
-    return;
-
-  public_path = build_public_path(page_path);
-  start_url = build_manifest_start_url(page_path);
-  icon_192_path = build_public_path("/assets/icon-192.png");
-  icon_512_path = build_public_path("/assets/icon-512.png");
   if (!public_path || !start_url || !icon_192_path || !icon_512_path)
-    goto error;
+    goto cleanup;
 
   escaped_public_path = json_escape_string(public_path);
   escaped_start_url = json_escape_string(start_url);
   escaped_icon_192_path = json_escape_string(icon_192_path);
   escaped_icon_512_path = json_escape_string(icon_512_path);
   if (!escaped_public_path || !escaped_start_url || !escaped_icon_192_path || !escaped_icon_512_path)
-    goto error;
+    goto cleanup;
 
   manifest_len = format_web_app_manifest(NULL, 0, name, short_name, english_name, english_short_name,
                                          escaped_public_path, escaped_start_url, theme_color, background_color,
                                          escaped_icon_192_path, escaped_icon_512_path);
   if (manifest_len < 0)
-    goto error;
+    goto cleanup;
 
   manifest = malloc((size_t)manifest_len + 1);
   if (!manifest)
-    goto error;
+    goto cleanup;
 
-  if (format_web_app_manifest(manifest, (size_t)manifest_len + 1, name, short_name, english_name, english_short_name,
-                              escaped_public_path, escaped_start_url, theme_color, background_color,
-                              escaped_icon_192_path, escaped_icon_512_path) != manifest_len)
-    goto error;
+  format_web_app_manifest(manifest, (size_t)manifest_len + 1, name, short_name, english_name, english_short_name,
+                          escaped_public_path, escaped_start_url, theme_color, background_color, escaped_icon_192_path,
+                          escaped_icon_512_path);
 
   snprintf(extra_headers, sizeof(extra_headers),
            "Content-Length: %d\r\n"
            "Cache-Control: no-cache\r\n",
            manifest_len);
   send_http_headers(c, STATUS_200, "application/manifest+json; charset=utf-8", extra_headers);
-  connection_queue_output_and_flush(c, (const uint8_t *)manifest, (size_t)manifest_len);
+  http_send_body(c, (const uint8_t *)manifest, (size_t)manifest_len);
 
+cleanup:
+  if (!manifest)
+    http_send_500(c);
   free(manifest);
   free(escaped_icon_512_path);
   free(escaped_icon_192_path);
@@ -247,19 +175,6 @@ void handle_web_app_manifest(connection_t *c, bool player_page) {
   free(icon_192_path);
   free(start_url);
   free(public_path);
-  return;
-
-error:
-  free(manifest);
-  free(escaped_icon_512_path);
-  free(escaped_icon_192_path);
-  free(escaped_start_url);
-  free(escaped_public_path);
-  free(icon_512_path);
-  free(icon_192_path);
-  free(start_url);
-  free(public_path);
-  http_send_500(c);
 }
 
 static size_t html_attr_escaped_len(const char *value) {
@@ -330,97 +245,52 @@ static char *html_attr_escape_string(const char *value) {
   return result;
 }
 
-static int handle_embedded_html(connection_t *c, const embedded_file_t *file) {
-  const char *prefix = (config.app_path_prefix && config.app_path_prefix[0] != '\0') ? config.app_path_prefix : "";
-  char *base_href = NULL;
+static void handle_embedded_html(connection_t *c, const embedded_file_t *file) {
+  static const char head_tag[] = "<head>";
+  const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
   char *escaped_prefix = json_escape_string(prefix);
-  char *escaped_base_href = NULL;
-  char *html = NULL;
-  char *output = NULL;
-  char *head = NULL;
+  char *escaped_base = html_attr_escape_string(prefix);
   char *injection = NULL;
+  uint8_t *output = NULL;
   char extra_headers[256];
-  size_t injection_size;
-  int injection_len;
+  size_t injection_size = 0;
+  size_t injection_len = 0;
 
-  if (!escaped_prefix) {
-    http_send_500(c);
-    return -1;
+  if (escaped_prefix && escaped_base) {
+    injection_size = strlen(escaped_base) + strlen(escaped_prefix) + 160;
+    injection = malloc(injection_size);
   }
 
-  base_href = malloc(strlen(prefix) + 2);
-  if (!base_href) {
-    free(escaped_prefix);
+  if (injection &&
+      str_appendf(injection, injection_size, &injection_len,
+                  "<base href=\"%s/\">\n"
+                  "<script>window.__RTP2HTTPD_CONFIG__={\"appPathPrefix\":\"%s\",\"logLevel\":%d};</script>\n",
+                  escaped_base, escaped_prefix, (int)status_shared->current_log_level) == 0)
+    output = malloc(file->size + injection_len);
+
+  if (output) {
+    const uint8_t *head = memmem(file->data, file->size, head_tag, sizeof(head_tag) - 1);
+    size_t head_len = head ? (size_t)(head - file->data) + sizeof(head_tag) - 1 : 0;
+    size_t output_size = file->size + injection_len;
+
+    memcpy(output, file->data, head_len);
+    memcpy(output + head_len, injection, injection_len);
+    memcpy(output + head_len + injection_len, file->data + head_len, file->size - head_len);
+
+    snprintf(extra_headers, sizeof(extra_headers),
+             "Content-Length: %zu\r\n"
+             "Cache-Control: no-cache\r\n",
+             output_size);
+    send_http_headers(c, STATUS_200, file->mime_type, extra_headers);
+    http_send_body(c, output, output_size);
+  } else {
     http_send_500(c);
-    return -1;
   }
-  snprintf(base_href, strlen(prefix) + 2, "%s%s", prefix[0] ? prefix : "/", prefix[0] ? "/" : "");
-  escaped_base_href = html_attr_escape_string(base_href);
-  free(base_href);
-  if (!escaped_base_href) {
-    free(escaped_prefix);
-    http_send_500(c);
-    return -1;
-  }
-
-  injection_size = strlen(escaped_base_href) + strlen(escaped_prefix) + 160;
-  injection = malloc(injection_size);
-  if (!injection) {
-    free(escaped_base_href);
-    free(escaped_prefix);
-    http_send_500(c);
-    return -1;
-  }
-
-  injection_len = snprintf(injection, injection_size,
-                           "<base href=\"%s\">\n"
-                           "<script>window.__RTP2HTTPD_CONFIG__={\"appPathPrefix\":\"%s\",\"logLevel\":%d};</script>\n",
-                           escaped_base_href, escaped_prefix, config.verbosity);
-  free(escaped_base_href);
-  free(escaped_prefix);
-
-  if (injection_len < 0 || (size_t)injection_len >= injection_size) {
-    free(injection);
-    http_send_500(c);
-    return -1;
-  }
-
-  html = malloc(file->size + 1);
-  if (!html) {
-    free(injection);
-    http_send_500(c);
-    return -1;
-  }
-  memcpy(html, file->data, file->size);
-  html[file->size] = '\0';
-
-  head = strstr(html, "<head>");
-  size_t prefix_len = head ? (size_t)(head + strlen("<head>") - html) : 0;
-  size_t output_size = file->size + (size_t)injection_len;
-
-  output = malloc(output_size);
-  if (!output) {
-    free(injection);
-    free(html);
-    http_send_500(c);
-    return -1;
-  }
-
-  memcpy(output, html, prefix_len);
-  memcpy(output + prefix_len, injection, (size_t)injection_len);
-  memcpy(output + prefix_len + (size_t)injection_len, html + prefix_len, file->size - prefix_len);
-
-  snprintf(extra_headers, sizeof(extra_headers),
-           "Content-Length: %zu\r\n"
-           "Cache-Control: no-cache\r\n",
-           output_size);
-  send_http_headers(c, STATUS_200, file->mime_type, extra_headers);
-  connection_queue_output_and_flush(c, (const uint8_t *)output, output_size);
 
   free(output);
   free(injection);
-  free(html);
-  return 0;
+  free(escaped_base);
+  free(escaped_prefix);
 }
 
 /**
@@ -454,7 +324,7 @@ void handle_embedded_file(connection_t *c, const char *path) {
              file->gzip_encoded ? "Content-Encoding: gzip\r\n" : "", file->size);
 
     send_http_headers(c, STATUS_200, file->mime_type, extra_headers);
-    connection_queue_output_and_flush(c, file->data, file->size);
+    http_send_body(c, file->data, file->size);
   } else {
     /* Non-hashed files (e.g., HTML): use ETag-based negotiation caching */
 
@@ -468,6 +338,6 @@ void handle_embedded_file(connection_t *c, const char *path) {
                             file->gzip_encoded ? "Content-Encoding: gzip" : NULL);
 
     send_http_headers(c, STATUS_200, file->mime_type, extra_headers);
-    connection_queue_output_and_flush(c, file->data, file->size);
+    http_send_body(c, file->data, file->size);
   }
 }

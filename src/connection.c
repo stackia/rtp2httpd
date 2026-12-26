@@ -1357,9 +1357,6 @@ static void handle_playlist_request(connection_t *c) {
   char extra_headers[512];
   char etag[33];
 
-  if (!c)
-    return;
-
   /* Base URL depends on Host/X-Forwarded-* and config; shared by ETag and body */
   base_url = build_proxy_base_url(c->http_req->hostname, c->http_req->x_forwarded_host, c->http_req->x_forwarded_proto);
   if (!base_url) {
@@ -1397,7 +1394,7 @@ static void handle_playlist_request(connection_t *c) {
   http_build_etag_headers(extra_headers, sizeof(extra_headers), playlist_len, etag, NULL);
 
   send_http_headers(c, STATUS_200, "audio/x-mpegurl", extra_headers);
-  connection_queue_output_and_flush(c, (const uint8_t *)playlist, playlist_len);
+  http_send_body(c, (const uint8_t *)playlist, playlist_len);
 
   /* Free the dynamically generated playlist */
   free(playlist);
@@ -1407,9 +1404,6 @@ static void handle_playlist_request(connection_t *c) {
  * requested_gz: 1 if client requested .gz version, 0 for .xml version
  */
 static void handle_epg_request(connection_t *c, int requested_gz) {
-  if (!c)
-    return;
-
   /* Get EPG cache */
   epg_cache_t *epg = epg_get_cache();
 
@@ -1471,21 +1465,5 @@ static void handle_epg_request(connection_t *c, int requested_gz) {
 
   send_http_headers(c, STATUS_200, content_type, extra_headers);
 
-  /* Use sendfile to transmit cached data
-   * Note: epg_fd is owned by EPG cache, so we need to dup it
-   * send_queue_add_file will close the fd when done */
-  int dup_fd = dup(epg_fd);
-  if (dup_fd < 0) {
-    logger(LOG_ERROR, "Failed to dup EPG fd for file transmission: %s", strerror(errno));
-    c->state = CONN_CLOSING;
-    return;
-  }
-
-  /* Queue the file for file transmission */
-  if (connection_queue_file(c, dup_fd, 0, epg_size) < 0) {
-    logger(LOG_ERROR, "Failed to queue EPG file for file transmission");
-    close(dup_fd);
-    c->state = CONN_CLOSING;
-    return;
-  }
+  http_send_file_body(c, epg_fd, epg_size);
 }
