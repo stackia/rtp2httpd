@@ -95,6 +95,7 @@ export interface InitSegmentTrackInfo {
   width?: number;
   height?: number;
   scanType?: "progressive" | "interlaced";
+  fieldOrder?: "tff" | "bff";
   channelCount?: number;
   colourPrimaries?: number;
   transferCharacteristics?: number;
@@ -261,14 +262,17 @@ function parseColourInformation(data: Uint8Array, entry: BoxRange): Partial<Init
   return { colourPrimaries, transferCharacteristics, matrixCoefficients, fullRange };
 }
 
-function parseScanType(data: Uint8Array, entry: BoxRange): InitSegmentTrackInfo["scanType"] {
+function parseScan(data: Uint8Array, entry: BoxRange): Pick<InitSegmentTrackInfo, "scanType" | "fieldOrder"> {
   const fieldBox = findBox(data, entry.start + 78, entry.end, "fiel");
-  if (!fieldBox || !hasBytes(data, fieldBox.start, 1, fieldBox.end)) return undefined;
+  if (!fieldBox || !hasBytes(data, fieldBox.start, 2, fieldBox.end)) return {};
 
   const fieldCount = data[fieldBox.start];
-  if (fieldCount === 1) return "progressive";
-  if (fieldCount === 2) return "interlaced";
-  return undefined;
+  if (fieldCount === 1) return { scanType: "progressive" };
+  if (fieldCount !== 2) return {};
+  // Field that is displayed first: 1 and 14 top, 6 and 9 bottom.
+  const detail = data[fieldBox.start + 1];
+  const fieldOrder = detail === 1 || detail === 14 ? "tff" : detail === 6 || detail === 9 ? "bff" : undefined;
+  return { scanType: "interlaced", fieldOrder };
 }
 
 function parseSampleEntryTrack(
@@ -288,7 +292,7 @@ function parseSampleEntryTrack(
       codec,
       width: width && width > 0 ? width : undefined,
       height: height && height > 0 ? height : undefined,
-      scanType: parseScanType(data, entry),
+      ...parseScan(data, entry),
       ...parseColourInformation(data, entry),
     };
   }

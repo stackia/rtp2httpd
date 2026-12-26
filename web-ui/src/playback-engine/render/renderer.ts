@@ -1,3 +1,4 @@
+import type { PlayerVideoFieldOrder } from "../types";
 import Log from "../utils/logger";
 import { TemporalDenoiser } from "./denoise";
 import { createFilter, type RenderParams, type VideoFilter } from "./filters/types";
@@ -40,6 +41,7 @@ interface RenderTarget {
 interface PendingField {
   /** `frameSerial` of the frame this field belongs to. */
   frame: number;
+  /** 0 = the frame's first field in display order, 1 = its second. */
   field: 0 | 1;
   /** Time of the animation frame that should draw it. */
   presentAt: DOMHighResTimeStamp;
@@ -54,7 +56,7 @@ interface PendingField {
  * plain blit otherwise).
  *
  * Passthrough frames are drawn as they arrive. In the bwdif stage arrival and
- * presentation are decoupled: a frame queues its two fields (top field first) at
+ * presentation are decoupled: a frame queues its two fields (in field order) at
  * evenly spaced times on a smoothed timeline, and a requestAnimationFrame clock
  * draws each on the vsync nearest its time. Drawing on arrival instead would pass
  * the browser's uneven frame delivery on to the screen, and a frame that comes
@@ -95,6 +97,7 @@ export class VideoRenderer {
   private displayHeight = 0;
   private contextLost = false;
   private stageName: RenderStageName = "passthrough";
+  private fieldOrder: PlayerVideoFieldOrder = "tff";
   private readonly onContextLost?: () => void;
   private readonly onContextRestored?: () => void;
 
@@ -193,7 +196,7 @@ export class VideoRenderer {
    * Render a new stream, from another element or from the same one. `frame` is the
    * element's latest frame, when it already has one.
    */
-  setSource(video: HTMLVideoElement, frame?: SourceFrame): void {
+  setSource(video: HTMLVideoElement, fieldOrder: PlayerVideoFieldOrder = "tff", frame?: SourceFrame): void {
     this.cancelFrameCallbacks();
     if (video !== this.video) {
       this.detachSource();
@@ -203,6 +206,7 @@ export class VideoRenderer {
       video.addEventListener("resize", this.handleVideoResize);
       video.addEventListener("seeked", this.handleSeeked);
     }
+    this.fieldOrder = fieldOrder;
     this.handleDiscontinuity();
     this.frameDurationEstimateMs = 40;
     this.setFrameSize(frame?.width ?? 0, frame?.height ?? 0);
@@ -248,6 +252,13 @@ export class VideoRenderer {
     this.denoiser?.reset();
     if (!enabled) this.releaseEnhancementTargets();
     this.primeCanvas();
+  }
+
+  /** Change the field order of the current source; TFF unless known. */
+  setFieldOrder(fieldOrder: PlayerVideoFieldOrder = "tff"): void {
+    if (this.fieldOrder === fieldOrder) return;
+    this.fieldOrder = fieldOrder;
+    if (this.stageName === "bwdif") this.primeCanvas();
   }
 
   /** Switch the source stage while keeping the frame loop running. */
@@ -764,7 +775,10 @@ export class VideoRenderer {
     return true;
   }
 
-  /** Render `field` of the frame uploaded `age` frames ago through the full chain and present it. */
+  /**
+   * Render the first (0) or second (1) displayed field of the frame uploaded `age`
+   * frames ago through the full chain and present it.
+   */
   private drawField(field: 0 | 1, age = 0): void {
     const gl = this.gl;
     const stageFilter = this.stageFilter;
@@ -793,7 +807,7 @@ export class VideoRenderer {
     const params: RenderParams = {
       width,
       height,
-      keepField: field,
+      keepField: this.fieldOrder === "tff" ? field : field === 0 ? 1 : 0,
       isSecondField: field === 1,
       spatialOnly,
       flipY: sourceFlipY,

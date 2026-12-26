@@ -198,4 +198,69 @@ describe("H.264 field-coded video", () => {
       expect(sample.length).toBe(sample.units.reduce((n, u) => n + 4 + u.data.byteLength, 0));
     }
   });
+
+  describe("field order", () => {
+    type Picture = { field?: "top" | "bottom"; frameNum: number; pocLsb: number; deltaPocBottom?: number };
+
+    /** Demux PES packets made of the given pictures and return the reported field orders. */
+    async function fieldOrders(pesPictures: Picture[][]): Promise<string[]> {
+      const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
+      const sps = buildSps();
+      const pps = buildPps({ bottomFieldPicOrder: true });
+      const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+      demux.onError = vi.fn();
+      demux.onTrackMetadata = vi.fn();
+      demux.onDataAvailable = vi.fn();
+      const orders: string[] = [];
+      demux.onFieldOrder = (order) => orders.push(order);
+      const packets = [
+        section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]),
+        section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]),
+        ...pesPictures.flatMap((pictures, i) => {
+          const slices = pictures.map((picture) =>
+            buildSlice({ sps: sps.sps, pps: pps.pps, sliceType: 7, ...picture }),
+          );
+          const headers = i === 0 ? [sps.nal, pps.nal] : [];
+          return pesPackets(annexB(...headers, ...slices), 900000 + i * 3600, 900000 + i * 3600, i === 0);
+        }),
+      ];
+      demux.parseChunks(transport(packets, 188), 0);
+      demux.flushPendingPESPackets();
+      expect(demux.onError).not.toHaveBeenCalled();
+      return orders;
+    }
+
+    const pair = (first: "top" | "bottom", frameNum: number): Picture[] => [
+      { field: first, frameNum, pocLsb: frameNum * 2 },
+      { field: first === "top" ? "bottom" : "top", frameNum, pocLsb: frameNum * 2 + 1 },
+    ];
+    const frames = (count: number, deltaPocBottom: number, from = 0): Picture[][] =>
+      Array.from({ length: count }, (_, i) => [{ frameNum: from + i, pocLsb: (from + i) * 2, deltaPocBottom }]);
+
+    it.each([
+      ["top", "tff"],
+      ["bottom", "bff"],
+    ] as const)("reports %s field first pairs once as %s", async (first, order) => {
+      expect(await fieldOrders([pair(first, 0), pair(first, 1)])).toEqual([order]);
+      // Each field in its own PES.
+      expect(await fieldOrders([...pair(first, 0), ...pair(first, 1)].map((field) => [field]))).toEqual([order]);
+    });
+
+    it("reports the order of frame-coded pictures", async () => {
+      expect(await fieldOrders(frames(3, 1))).toEqual(["tff"]);
+      expect(await fieldOrders(frames(3, -1))).toEqual(["bff"]);
+    });
+
+    it("reports nothing for frames whose fields have the same display time", async () => {
+      expect(await fieldOrders(frames(3, 0))).toEqual([]);
+      expect(await fieldOrders([...frames(1, -1), ...frames(20, 0, 1)])).toEqual(["bff"]);
+    });
+
+    it("follows a lasting change but not short or alternating ones", async () => {
+      expect(await fieldOrders([...frames(3, 1), ...frames(10, -1, 3)])).toEqual(["tff", "bff"]);
+      expect(await fieldOrders([...frames(3, 1), ...frames(3, -1, 3), ...frames(10, 1, 6)])).toEqual(["tff"]);
+      const alternating = Array.from({ length: 10 }, (_, i) => frames(2, i % 2 ? -1 : 1, i * 2)).flat();
+      expect(await fieldOrders(alternating)).toEqual(["tff"]);
+    });
+  });
 });

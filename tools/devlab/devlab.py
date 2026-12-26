@@ -65,12 +65,13 @@ FONT_CANDIDATES = (
 RTSP_PROFILES = ("h264-mp2", "hevc-aac")
 # Profiles offered as multicast live channels.
 MCAST_PROFILES = ("h264-mp2", "hevc-ac3", "hevc-eac3")
-# Interlaced multicast channels for web-player deinterlacing: 1080i TFF (metadata
-# must enable bwdif) plus progressive controls at the gate boundary (1080p must
-# stay progressive, 2160p must be gated off entirely).
-# Tuple: (profile, size, scan) where scan is "tff" | "p".
+# Interlaced multicast channels for web-player deinterlacing: 1080i in both field
+# orders (metadata must enable bwdif and select the order) plus progressive controls
+# at the gate boundary (1080p must stay progressive, 2160p must be gated off entirely).
+# Tuple: (profile, size, scan) where scan is "tff" | "bff" | "p".
 MCAST_SCAN_CHANNELS = (
     ("h264-mp2", "1920x1080", "tff"),
+    ("h264-mp2", "1920x1080", "bff"),
     ("h264-mp2", "1920x1080", "p"),
     ("hevc-aac", "3840x2160", "p"),
 )
@@ -142,12 +143,12 @@ def _tail_file(path: str, max_bytes: int = 4096) -> str:
 def video_args(profile: str, scan: str = "p") -> list[str]:
     """Encoder args for the video stream of *profile* (keyframe every second,
     headers repeated so a client joining mid-stream can start decoding).
-    ``scan`` is "p" (progressive) or "tff" for interlaced H.264."""
-    interlaced = scan == "tff"
+    ``scan`` is "p" (progressive), or "tff" / "bff" for interlaced H.264."""
+    interlaced = scan != "p"
     if profile.startswith("h264"):
         x264_params = "keyint=25:min-keyint=25:scenecut=0:repeat-headers=1"
         if interlaced:
-            x264_params += ":tff=1"
+            x264_params += f":{scan}=1"
         return [
             "-c:v",
             "libx264",
@@ -724,12 +725,13 @@ class MulticastLive:
             # Stream-copy the original bitstream so the exact codecs are relayed.
             return [*common, "-re", "-stream_loop", "-1", "-i", self.ts_file, "-c", "copy", "-f", "rtp_mpegts", out]
         prof = self.profile or "h264-mp2"
-        if self.scan == "tff":
-            # True interlaced TFF with real motion between fields: generate at
+        if self.scan != "p":
+            # True interlaced video with real motion between fields: generate at
             # field rate (50fps), then tinterlace weaves adjacent frames into the
             # two fields of one 25fps interlaced frame. Encoder flags mark the
             # bitstream interlaced so the player can enable bwdif from metadata.
-            vf = f"{live_filter(prof)},tinterlace=mode=interleave_top,fieldorder=tff"
+            first_field = "top" if self.scan == "tff" else "bottom"
+            vf = f"{live_filter(prof)},tinterlace=mode=interleave_{first_field},setfield={self.scan}"
             inputs = lavfi_inputs(self.size, rate=50)
         else:
             vf = live_filter(prof)
@@ -897,7 +899,7 @@ def main() -> int:
         s = MulticastLive(args.ffmpeg, group, args.mcast_port, profile=prof, size=size, scan=scan)
         senders.append(s)
         height = size.split("x")[1]
-        scan_label = f"{height}p" if scan == "p" else f"{height}i-tff"
+        scan_label = f"{height}p" if scan == "p" else f"{height}i-{scan}"
         mcast_channels.append(("mpegts (scan)", f"mcast {scan_label} ({prof})", s.url()))
     for path in args.ts_file:
         if not os.path.isfile(path):

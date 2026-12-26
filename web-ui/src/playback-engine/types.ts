@@ -19,6 +19,8 @@ export interface PlayerError {
 }
 
 export type PlayerVideoScanType = "progressive" | "interlaced";
+/** Which field of an interlaced frame is displayed first: top (`tff`) or bottom (`bff`). */
+export type PlayerVideoFieldOrder = "tff" | "bff";
 export type PlayerDynamicRange = "sdr" | "hdr10" | "hlg";
 
 export interface PlayerRenderState {
@@ -28,12 +30,17 @@ export interface PlayerRenderState {
   deinterlacing: boolean;
 }
 
+/** How the source video was scanned; a missing field order means it is unknown. */
+export interface PlayerVideoScan {
+  scanType?: PlayerVideoScanType;
+  fieldOrder?: PlayerVideoFieldOrder;
+}
+
 export interface PlayerMediaInfo {
-  video?: {
+  video?: PlayerVideoScan & {
     codec?: string;
     width?: number;
     height?: number;
-    scanType?: PlayerVideoScanType;
     frameRate?: number;
     dynamicRange?: PlayerDynamicRange;
   };

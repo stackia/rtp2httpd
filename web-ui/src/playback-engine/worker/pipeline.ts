@@ -471,6 +471,7 @@ class Pipeline {
           width: track.width,
           height: track.height,
           scanType: track.scanType,
+          fieldOrder: track.fieldOrder,
           dynamicRange: dynamicRangeFromTransfer(track.transferCharacteristics),
         },
       });
@@ -863,6 +864,10 @@ class Pipeline {
     };
     demuxer.onPcr = (pcrBase, bytePosition, discontinuity) => {
       this._recordTsPcr(pcrBase, bytePosition, discontinuity);
+    };
+    demuxer.onFieldOrder = (fieldOrder) => {
+      Log.i(this.TAG, `Interlaced field order: ${fieldOrder}`);
+      this._mergeMediaInfo({ video: { fieldOrder } });
     };
 
     const mp2WasmUrl = this._config.wasmDecoders.mp2;

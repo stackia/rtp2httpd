@@ -10,6 +10,7 @@ export interface H264Sps {
   pocType: number;
   log2MaxPocLsb: number;
   deltaPicOrderAlwaysZero: boolean;
+  offsetForTopToBottomField: number;
   maxNumRefFrames: number;
   gapsInFrameNumAllowed: boolean;
   frameMbsOnly: boolean;
@@ -73,12 +74,13 @@ export function parseSps(nal: Uint8Array): H264Sps | null {
     const pocType = br.ue();
     let log2MaxPocLsb = 0;
     let deltaPicOrderAlwaysZero = false;
+    let offsetForTopToBottomField = 0;
     if (pocType === 0) {
       log2MaxPocLsb = br.ue() + 4;
     } else if (pocType === 1) {
       deltaPicOrderAlwaysZero = br.u1() === 1;
-      br.se();
-      br.se();
+      br.se(); // offset_for_non_ref_pic
+      offsetForTopToBottomField = br.se();
       const cycle = br.ue();
       for (let i = 0; i < cycle; i++) {
         br.se();
@@ -101,6 +103,7 @@ export function parseSps(nal: Uint8Array): H264Sps | null {
       pocType,
       log2MaxPocLsb,
       deltaPicOrderAlwaysZero,
+      offsetForTopToBottomField,
       maxNumRefFrames,
       gapsInFrameNumAllowed,
       frameMbsOnly,

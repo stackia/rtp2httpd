@@ -1,5 +1,5 @@
 import "./filters/bwdif";
-import type { PlayerRenderState, PlayerVideoScanType } from "../types";
+import type { PlayerRenderState, PlayerVideoScan } from "../types";
 import Log from "../utils/logger";
 import { isRenderResolutionEligible, type RenderStageName, type SourceFrame, VideoRenderer } from "./renderer";
 
@@ -15,9 +15,9 @@ export interface VideoRenderPipeline {
    * current one loads something else. The output stays as it is until the stream has a
    * frame. Pass its latest `frame` if it already has one, to show it immediately.
    */
-  setSource(video: HTMLVideoElement, scanType?: PlayerVideoScanType, frame?: SourceFrame): void;
-  /** Apply scan-type metadata of the current source; call when media-info updates. */
-  setScanType(scanType?: PlayerVideoScanType): void;
+  setSource(video: HTMLVideoElement, scan?: PlayerVideoScan, frame?: SourceFrame): void;
+  /** Apply scan metadata of the current source; call when media-info updates. */
+  setScan(scan?: PlayerVideoScan): void;
   /** Stop showing the previous stream's picture; call when the new stream cannot be played. */
   dropHeldPicture(): void;
   /**
@@ -43,8 +43,8 @@ export function isVideoRenderSupported(): boolean {
  * The renderer runs only while the decoded frame size is inside the SD/HD render
  * gate AND the pipeline would do more than reproduce the raw video: either
  * picture enhancement is on, or auto deinterlacing is on and metadata declared
- * interlaced scan. Eligible interlaced frames then use bwdif (always TFF);
- * otherwise the source frame is presented directly.
+ * interlaced scan. Eligible interlaced frames then use bwdif in the declared field
+ * order (TFF if unknown); otherwise the source frame is presented directly.
  * Larger frames, both features disabled, suspension, WebGL failures, or missing
  * rVFC support all fall back to the raw video element by reporting active = false.
  */
@@ -58,7 +58,7 @@ export function createVideoRenderPipeline(
       setAutoDeinterlaceEnabled() {},
       setPictureEnhancementEnabled() {},
       setSource() {},
-      setScanType() {},
+      setScan() {},
       dropHeldPicture() {},
       setSuspended() {},
       releaseCanvas() {},
@@ -76,7 +76,7 @@ export function createVideoRenderPipeline(
   let destroyed = false;
   let suspended = false;
   let renderRunning = false;
-  let scanType: PlayerVideoScanType | undefined;
+  let scanType: PlayerVideoScan["scanType"];
   let currentStage: RenderStageName = "passthrough";
   let lastEligibility: boolean | null = null;
   let serializedState = "";
@@ -219,14 +219,14 @@ export function createVideoRenderPipeline(
   };
 
   return {
-    setSource(video, nextScanType, frame) {
+    setSource(video, scan, frame) {
       if (video !== source) {
         source?.removeEventListener("loadeddata", handleLoadedData);
         video.addEventListener("loadeddata", handleLoadedData);
         source = video;
       }
-      scanType = nextScanType;
-      renderer.setSource(video, frame);
+      scanType = scan?.scanType;
+      renderer.setSource(video, scan?.fieldOrder, frame);
       if (frame) {
         apply();
         renderer.showCurrentFrame();
@@ -246,7 +246,9 @@ export function createVideoRenderPipeline(
       renderer.setPictureEnhancementEnabled(next);
       apply();
     },
-    setScanType(next?: PlayerVideoScanType) {
+    setScan(scan) {
+      renderer.setFieldOrder(scan?.fieldOrder);
+      const next = scan?.scanType;
       if (scanType === next) return;
       scanType = next;
       if (next === "interlaced") Log.i(TAG, "Interlaced metadata; enabling bwdif when auto deinterlace is on");

@@ -5,7 +5,13 @@ const { present, upload, filterRender, initProgram, allocate, release } = vi.hoi
   present: vi.fn(),
   upload: vi.fn(),
   /** Textures the bwdif stage reads, newest first. */
-  filterRender: vi.fn((_gl: unknown, _textures: unknown[], _params: { spatialOnly: boolean }) => {}),
+  filterRender: vi.fn(
+    (
+      _gl: unknown,
+      _textures: unknown[],
+      _params: { spatialOnly: boolean; keepField: number; isSecondField: boolean },
+    ) => {},
+  ),
   initProgram: vi.fn(),
   allocate: vi.fn(),
   release: vi.fn(),
@@ -167,7 +173,7 @@ describe("first decoded video frame", () => {
     pipeline = createPipeline(video, canvas);
     pipeline.setPictureEnhancementEnabled(enhancement);
     pipeline.setAutoDeinterlaceEnabled(deinterlace);
-    pipeline.setScanType("interlaced");
+    pipeline.setScan({ scanType: "interlaced" });
 
     // Chromium can deliver rVFC before it advances readyState to HAVE_CURRENT_DATA.
     video.deliverFrame();
@@ -200,7 +206,7 @@ describe("first decoded video frame", () => {
     pipeline = createPipeline(video);
     pipeline.setPictureEnhancementEnabled(false);
     pipeline.setAutoDeinterlaceEnabled(false);
-    pipeline.setScanType("interlaced");
+    pipeline.setScan({ scanType: "interlaced" });
 
     video.deliverFrame();
 
@@ -244,7 +250,7 @@ describe("field presentation", () => {
     canvas = createCanvas();
     pipeline = createPipeline(video, canvas);
     pipeline.setPictureEnhancementEnabled(false);
-    pipeline.setScanType("interlaced");
+    pipeline.setScan({ scanType: "interlaced" });
   });
 
   afterEach(() => {
@@ -292,10 +298,41 @@ describe("field presentation", () => {
     expect(settled.reduce((sum, hold) => sum + hold, 0) / settled.length).toBeCloseTo(1.2, 1);
   });
 
+  /** [keepField, isSecondField] of every field drawn so far. */
+  const drawnFields = () =>
+    filterRender.mock.calls.map(([, , { keepField, isSecondField }]) => [keepField, isSecondField]);
+
+  it.each([
+    { fieldOrder: undefined, first: 0, second: 1 },
+    { fieldOrder: "tff" as const, first: 0, second: 1 },
+    { fieldOrder: "bff" as const, first: 1, second: 0 },
+  ])("draws the fields of a frame in display order: $fieldOrder", ({ fieldOrder, first, second }) => {
+    pipeline.setScan({ scanType: "interlaced", fieldOrder });
+    play(window as unknown as TestWindow, steadyArrivals(20));
+
+    const fields = drawnFields();
+    expect(fields.length).toBeGreaterThan(30);
+    expect(fields).toEqual(fields.map((_, i) => (i % 2 ? [second, true] : [first, false])));
+  });
+
+  it("redraws a paused picture when the field order becomes known", () => {
+    play(window as unknown as TestWindow, steadyArrivals(5));
+    video.paused = true;
+    video.readyState = 4;
+    filterRender.mockClear();
+    upload.mockClear();
+
+    pipeline.setScan({ scanType: "interlaced", fieldOrder: "bff" });
+    pipeline.setScan({ scanType: "interlaced", fieldOrder: "bff" });
+
+    expect(drawnFields()).toEqual([[1, false]]);
+    expect(upload).not.toHaveBeenCalled();
+  });
+
   it("starts a new timeline after a source change", () => {
     const clock = window as unknown as TestWindow;
     play(clock, steadyArrivals(20));
-    pipeline.setSource(video as unknown as HTMLVideoElement, "interlaced");
+    pipeline.setSource(video as unknown as HTMLVideoElement, { scanType: "interlaced" });
     // Media time moves on by 2 s while 2.5 s pass, which must not count as late frames.
     const drawn = play(clock, steadyArrivals(20), 3300, 70);
     expect(Math.max(...holds(drawn).slice(3))).toBe(2);
@@ -357,7 +394,7 @@ describe("source changes", () => {
     newVideo = createPlayingVideo();
     canvas = createCanvas();
     pipeline = createPipeline(oldVideo, canvas);
-    pipeline.setScanType("interlaced");
+    pipeline.setScan({ scanType: "interlaced" });
     play(oldVideo, 10);
     vi.clearAllMocks();
   });
@@ -368,7 +405,7 @@ describe("source changes", () => {
   });
 
   it("shows the new source at once when it already has a frame", () => {
-    pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0.2));
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" }, frameOf(newVideo, 0.2));
 
     expect(pipeline.active).toBe(true);
     expect(upload).toHaveBeenCalledTimes(1);
@@ -377,7 +414,7 @@ describe("source changes", () => {
   });
 
   it("keeps the last picture until the new source has a frame", () => {
-    pipeline.setSource(asElement(newVideo), "interlaced");
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" });
     play(oldVideo, 2, 10);
 
     expect(pipeline.active).toBe(true);
@@ -397,7 +434,7 @@ describe("source changes", () => {
     expect(oldTextures.size).toBe(1);
     vi.clearAllMocks();
 
-    pipeline.setSource(asElement(newVideo), "interlaced");
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" });
     clock.tick(500);
     clock.tick(520);
     expect(present).not.toHaveBeenCalled();
@@ -412,16 +449,26 @@ describe("source changes", () => {
   });
 
   it("applies the scan type of the new source without waiting for media info", () => {
-    pipeline.setSource(asElement(newVideo), "progressive", frameOf(newVideo, 0));
+    pipeline.setSource(asElement(newVideo), { scanType: "progressive" }, frameOf(newVideo, 0));
     play(newVideo, 3, 1);
     expect(filterRender).not.toHaveBeenCalled();
 
-    pipeline.setSource(asElement(oldVideo), "interlaced", frameOf(oldVideo, 0.4));
+    pipeline.setSource(asElement(oldVideo), { scanType: "interlaced" }, frameOf(oldVideo, 0.4));
     expect(filterRender).toHaveBeenCalledTimes(1);
   });
 
+  it("applies the field order of the new source from its first field", () => {
+    const keptFields = () => filterRender.mock.calls.map(([, , { keepField }]) => keepField);
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced", fieldOrder: "bff" }, frameOf(newVideo, 0));
+    expect(keptFields()).toEqual([1]);
+
+    // An unknown order must not inherit the previous source's.
+    pipeline.setSource(asElement(oldVideo), { scanType: "interlaced" }, frameOf(oldVideo, 0.4));
+    expect(keptFields()).toEqual([1, 0]);
+  });
+
   it("redraws the paused new source when a setting changes", () => {
-    pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0));
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" }, frameOf(newVideo, 0));
     newVideo.paused = true;
     vi.clearAllMocks();
 
@@ -443,12 +490,12 @@ describe("source changes", () => {
   });
 
   it("reuses programs and storage across same-size switches, reloads and seeks", () => {
-    pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0));
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" }, frameOf(newVideo, 0));
     play(newVideo, 5, 1);
 
     pipeline.setSource(asElement(newVideo));
     unload(newVideo);
-    pipeline.setScanType("interlaced");
+    pipeline.setScan({ scanType: "interlaced" });
     Object.assign(newVideo, { readyState: 4, videoWidth: 768, videoHeight: 576 });
     newVideo.dispatchEvent(new Event("resize"));
     play(newVideo, 5);
@@ -465,7 +512,7 @@ describe("source changes", () => {
   it("reallocates when the raster changes", () => {
     newVideo.frameWidth = 1920;
     newVideo.frameHeight = 1080;
-    pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0));
+    pipeline.setSource(asElement(newVideo), { scanType: "interlaced" }, frameOf(newVideo, 0));
     play(newVideo, 5, 1);
 
     // Four ring textures and the stage target.
@@ -493,7 +540,7 @@ describe("source changes", () => {
     oldVideo.dispatchEvent(new Event("loadeddata"));
     expect(pipeline.active).toBe(false);
 
-    pipeline.setSource(asElement(newVideo), "progressive", frameOf(newVideo, 0));
+    pipeline.setSource(asElement(newVideo), { scanType: "progressive" }, frameOf(newVideo, 0));
     expect(pipeline.active).toBe(true);
     pipeline.dropHeldPicture();
     expect(pipeline.active).toBe(true);
@@ -517,7 +564,7 @@ describe("source changes", () => {
     pipeline.releaseCanvas();
     expect(canvas.width).toBe(1);
 
-    pipeline.setSource(asElement(oldVideo), "interlaced", frameOf(oldVideo, 0.4));
+    pipeline.setSource(asElement(oldVideo), { scanType: "interlaced" }, frameOf(oldVideo, 0.4));
     expect(pipeline.active).toBe(true);
     expect(canvas.width).toBe(768);
     expect(present).toHaveBeenCalledTimes(1);
@@ -531,7 +578,7 @@ describe("source changes", () => {
       pipeline.setPictureEnhancementEnabled(false);
       pipeline.setAutoDeinterlaceEnabled(false);
       pipeline.setAutoDeinterlaceEnabled(true);
-      pipeline.setScanType("progressive");
+      pipeline.setScan({ scanType: "progressive" });
       oldVideo.dispatchEvent(new Event("seeking"));
       oldVideo.dispatchEvent(new Event("seeked"));
       expect(oldVideo.awaitsFrame).toBe(false);
@@ -540,7 +587,7 @@ describe("source changes", () => {
       pipeline.setSource(asElement(oldVideo));
       expect(oldVideo.awaitsFrame).toBe(false);
 
-      pipeline.setSource(asElement(newVideo), "interlaced", frameOf(newVideo, 0));
+      pipeline.setSource(asElement(newVideo), { scanType: "interlaced" }, frameOf(newVideo, 0));
       clock.tick(1000);
       expect(oldVideo.awaitsFrame).toBe(false);
       expect(newVideo.awaitsFrame).toBe(false);
@@ -569,12 +616,12 @@ describe("source changes", () => {
       pipeline.setSuspended(true);
       pipeline.setPictureEnhancementEnabled(false);
       pipeline.setSource(asElement(newVideo));
-      pipeline.setScanType("progressive");
+      pipeline.setScan({ scanType: "progressive" });
       pipeline.setSuspended(false);
       newVideo.deliverFrame(0);
       expect(pipeline.active).toBe(false);
 
-      pipeline.setScanType("interlaced");
+      pipeline.setScan({ scanType: "interlaced" });
       expect(pipeline.active).toBe(true);
       expect(upload.mock.calls.map((call) => call.at(-1))).toEqual([newVideo]);
     });

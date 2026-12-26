@@ -42,7 +42,7 @@ import {
   type PlayerMediaInfo,
   type PlayerRenderState,
   type PlayerSegment,
-  type PlayerVideoScanType,
+  type PlayerVideoScan,
   type SourceFrame,
   type VideoRenderPipeline,
 } from "../../playback-engine";
@@ -322,7 +322,7 @@ function VideoPlayerComponent({
     b: null,
   });
   /** Synchronous copy of each slot's scan type; the renderer needs it when the slot becomes its source. */
-  const slotScanTypeRef = useRef<Partial<Record<SlotId, PlayerVideoScanType>>>({});
+  const slotScanRef = useRef<Partial<Record<SlotId, PlayerVideoScan>>>({});
   const transitionGenRef = useRef(0);
   const pendingTransitionRef = useRef<PendingTransition | null>(null);
   const hasStartedPlaybackRef = useRef(false);
@@ -682,7 +682,7 @@ function VideoPlayerComponent({
       newPlayer.setVolume(savedVolume);
       newPlayer.setMuted(savedMuted);
       applyPlayerSettings(newPlayer);
-      renderPipelineRef.current?.setSource(newPlayer.mediaElement, slotScanTypeRef.current[newActiveId], frame);
+      renderPipelineRef.current?.setSource(newPlayer.mediaElement, slotScanRef.current[newActiveId], frame);
     }
 
     // The old slot may still be on screen; it is stopped once the new one has replaced it.
@@ -1002,9 +1002,8 @@ function VideoPlayerComponent({
     });
     p.on("media-info", (mediaInfo) => {
       if (slotPlayerRef(slotId).current !== p) return;
-      const scanType = mediaInfo.video?.scanType;
-      slotScanTypeRef.current[slotId] = scanType;
-      if (slotId === getActiveSlotId()) renderPipelineRef.current?.setScanType(scanType);
+      slotScanRef.current[slotId] = mediaInfo.video;
+      if (slotId === getActiveSlotId()) renderPipelineRef.current?.setScan(mediaInfo.video);
       setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: mediaInfo }));
     });
     p.on("time-update", (time) => {
@@ -1064,7 +1063,7 @@ function VideoPlayerComponent({
   );
 
   const clearSlotMediaInfo = useEffectEvent((slotId: SlotId) => {
-    slotScanTypeRef.current[slotId] = undefined;
+    slotScanRef.current[slotId] = undefined;
     setSlotMediaInfo((previousMediaInfo) => ({ ...previousMediaInfo, [slotId]: null }));
   });
 

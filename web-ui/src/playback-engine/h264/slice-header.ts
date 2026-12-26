@@ -470,10 +470,16 @@ export interface H264PictureId {
   field: boolean;
   bottom: boolean;
   reference: boolean;
+  /** Display order (POC) of a field, comparable only with its complementary field. */
+  fieldPoc: number;
+  /** `fieldPoc` counts modulo this value; 0 when it does not wrap. */
+  fieldPocModulus: number;
+  /** POC of a frame's bottom field minus that of its top field. */
+  bottomPocOffset: number;
 }
 
 /**
- * Parse only the leading slice header fields (up to bottom_field_flag).
+ * Parse only the leading slice header fields (up to the picture order count).
  * Cheap enough to run on every slice of a stream.
  */
 export function parseSlicePictureId(nal: Uint8Array, params: ParamLookup): H264PictureId | null {
@@ -502,7 +508,37 @@ export function parseSlicePictureId(nal: Uint8Array, params: ParamLookup): H264P
         bottom = br.u1() === 1;
       }
     }
-    return { firstMb, frameNum, field, bottom, reference: ((nal[0] >> 5) & 3) !== 0 };
+    if (nalType === NAL_IDR) {
+      br.ue(); // idr_pic_id
+    }
+    const hasBottomDelta = pps?.bottomFieldPicOrderInFramePresent === true && !field;
+    let fieldPoc = 0;
+    let fieldPocModulus = 0;
+    let bottomPocOffset = 0;
+    if (sps.pocType === 0) {
+      fieldPoc = br.u(sps.log2MaxPocLsb);
+      fieldPocModulus = 1 << sps.log2MaxPocLsb;
+      if (hasBottomDelta) {
+        bottomPocOffset = br.se();
+      }
+    } else if (sps.pocType === 1) {
+      const delta = sps.deltaPicOrderAlwaysZero ? 0 : br.se();
+      fieldPoc = delta + (bottom ? sps.offsetForTopToBottomField : 0);
+      bottomPocOffset = sps.offsetForTopToBottomField;
+      if (hasBottomDelta && !sps.deltaPicOrderAlwaysZero) {
+        bottomPocOffset += br.se();
+      }
+    }
+    return {
+      firstMb,
+      frameNum,
+      field,
+      bottom,
+      reference: ((nal[0] >> 5) & 3) !== 0,
+      fieldPoc,
+      fieldPocModulus,
+      bottomPocOffset,
+    };
   } catch {
     return null;
   }
@@ -517,4 +553,24 @@ export function isComplementaryField(first: H264PictureId, second: H264PictureId
     first.frameNum === second.frameNum &&
     first.reference === second.reference
   );
+}
+
+/** Field order of a frame, or null when both of its fields have the same display time. */
+export function frameFieldOrder(frame: H264PictureId): "tff" | "bff" | null {
+  if (frame.bottomPocOffset === 0) {
+    return null;
+  }
+  return frame.bottomPocOffset > 0 ? "tff" : "bff";
+}
+
+/** Field order of two complementary fields, given in decoding order (which decides when their POCs are equal). */
+export function fieldPairOrder(first: H264PictureId, second: H264PictureId): "tff" | "bff" {
+  let distance = second.fieldPoc - first.fieldPoc;
+  const modulus = first.fieldPocModulus;
+  if (modulus) {
+    // Shortest way around the counter.
+    distance = ((distance + modulus * 1.5) % modulus) - modulus / 2;
+  }
+  const earlier = distance < 0 ? second : first;
+  return earlier.bottom ? "bff" : "tff";
 }

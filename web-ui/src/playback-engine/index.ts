@@ -27,6 +27,7 @@ export type {
   PlayerMediaInfo,
   PlayerRenderState,
   PlayerSegment,
+  PlayerVideoScan,
   PlayerVideoScanType,
 } from "./types";
 
