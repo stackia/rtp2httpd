@@ -106,8 +106,7 @@ static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *con
   if (r->deliver)
     return r->deliver(r->deliver_arg, buf);
   if (is_snapshot) {
-    return snapshot_process_packet(&conn->stream.snapshot, buf->data_size, (uint8_t *)buf->data + buf->data_offset,
-                                   conn);
+    return snapshot_process_packet(&conn->stream.snapshot, (uint8_t *)buf->data + buf->data_offset, buf->data_size, conn);
   }
   return rtp_queue_buf_direct(conn, buf);
 }
@@ -115,7 +114,7 @@ static int deliver_packet(rtp_reorder_t *r, buffer_ref_t *buf, connection_t *con
 /* Deliver raw packet data (used for FEC-recovered packets) */
 static int deliver_raw_packet(uint8_t *data, int len, connection_t *conn, int is_snapshot) {
   if (is_snapshot) {
-    return snapshot_process_packet(&conn->stream.snapshot, len, data, conn);
+    return snapshot_process_packet(&conn->stream.snapshot, data, len, conn);
   }
   /* Send headers lazily on first data packet (same as rtp_queue_buf_direct) */
   if (!conn->headers_sent) {

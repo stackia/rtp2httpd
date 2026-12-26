@@ -20,6 +20,9 @@
 
 #define STREAM_PLAYBACK_RANGE_SIZE 256
 
+#define TS_PACKET_SIZE 188
+#define TS_SYNC_BYTE 0x47
+
 /* Return values of stream_handle_fd_event() / rtsp_handle_socket_event(). */
 #define STREAM_EVENT_OK 0
 #define STREAM_EVENT_CLOSE (-1)
@@ -208,8 +211,7 @@ void stream_context_destroy(stream_context_t *ctx);
  * or capture I-frame (snapshot)
  * @param ctx Stream context
  * @param buf_ref Buffer reference
- * @return bytes forwarded (>= 0) for streaming, 1 if I-frame captured for
- * snapshot, -1 on error
+ * @return bytes forwarded (>= 0) for streaming, 0 for snapshot, -1 on error
  */
 int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, stream_media_origin_t origin);
 

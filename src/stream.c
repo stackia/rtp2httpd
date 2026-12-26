@@ -24,8 +24,6 @@
 #include <unistd.h>
 
 #define STREAM_METADATA_HEADERS_SIZE 1536
-#define TS_PACKET_SIZE 188
-#define TS_SYNC_BYTE 0x47
 
 /* Single source of truth for the R2H-* response header names.  The order here
  * is the order they appear in the response and in
@@ -354,7 +352,7 @@ int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, str
 
     /* Bare MPEG-TS - pass through directly (no reordering needed) */
     if (ctx->snapshot.initialized) {
-      return snapshot_process_packet(&ctx->snapshot, buf_ref->data_size, data_ptr, ctx->conn);
+      return snapshot_process_packet(&ctx->snapshot, payload, payload_len, ctx->conn);
     }
     return rtp_queue_buf_direct(ctx->conn, buf_ref);
   }
@@ -691,11 +689,10 @@ int stream_tick(stream_context_t *ctx, int64_t now) {
   if (ctx->conn->send_queue.head)
     connection_schedule_write(ctx->conn);
 
-  /* Check snapshot timeout (5 seconds) */
-  if (ctx->snapshot.initialized) {
+  /* A closing connection already has its JPEG or error response queued */
+  if (ctx->snapshot.initialized && ctx->conn->state != CONN_CLOSING) {
     int64_t snapshot_elapsed = now - ctx->snapshot.start_time;
-    if (snapshot_elapsed > SNAPSHOT_TIMEOUT_SEC * 1000) /* 5 seconds */
-    {
+    if (snapshot_elapsed > SNAPSHOT_TIMEOUT_SEC * 1000) {
       logger(LOG_WARN, "Snapshot: Timeout waiting for I-frame (%lld ms)", (long long)snapshot_elapsed);
       snapshot_fallback_to_streaming(&ctx->snapshot, ctx->conn);
     }
