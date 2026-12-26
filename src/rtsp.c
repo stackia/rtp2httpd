@@ -2352,8 +2352,9 @@ static void rtsp_parse_play_metadata(rtsp_session_t *session, const struct phr_h
  * string: servers commonly build Content-Base as "<request URL>/" and expect it
  * back unmodified. Otherwise the last path segment is replaced, ignoring any
  * query string, since that may itself contain slashes.
+ * @return 0 on success, -1 with out empty if the result does not fit
  */
-static void rtsp_resolve_relative_url(const char *base_url, const char *relative, char *out, size_t out_size) {
+static int rtsp_resolve_relative_url(const char *base_url, const char *relative, char *out, size_t out_size) {
   size_t prefix_len = strlen(base_url);
   const char *separator = "";
 
@@ -2371,7 +2372,13 @@ static void rtsp_resolve_relative_url(const char *base_url, const char *relative
       separator = "/";
   }
 
-  snprintf(out, out_size, "%.*s%s%s", (int)prefix_len, base_url, separator, relative);
+  int len = snprintf(out, out_size, "%.*s%s%s", (int)prefix_len, base_url, separator, relative);
+  if (len < 0 || (size_t)len >= out_size) {
+    logger(LOG_ERROR, "RTSP: Resolved control URL too long");
+    out[0] = '\0';
+    return -1;
+  }
+  return 0;
 }
 
 static int rtsp_sdp_describes_mp2t_rtp(const char *sdp_body) {
@@ -2538,8 +2545,8 @@ static void rtsp_parse_describe_sdp(rtsp_session_t *session, const struct phr_he
           snprintf(session->setup_url, sizeof(session->setup_url), "%s", attr);
           logger(LOG_DEBUG, "RTSP: Resolved SETUP URL (absolute): %s", session->setup_url);
         } else {
-          rtsp_resolve_relative_url(base_url, attr, session->setup_url, sizeof(session->setup_url));
-          logger(LOG_DEBUG, "RTSP: Resolved SETUP URL (relative): %s", session->setup_url);
+          if (rtsp_resolve_relative_url(base_url, attr, session->setup_url, sizeof(session->setup_url)) == 0)
+            logger(LOG_DEBUG, "RTSP: Resolved SETUP URL (relative): %s", session->setup_url);
         }
       }
     }
