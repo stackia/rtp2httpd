@@ -264,3 +264,84 @@ describe("H.264 field-coded video", () => {
     });
   });
 });
+
+describe("MPEG audio PES", () => {
+  const AUDIO_PID = 257;
+  let cc = 0;
+
+  function audioPackets(payload: Uint8Array, pts: number): Uint8Array[] {
+    const timestamp = (value: number) => [
+      (2 << 4) | ((Math.floor(value / 2 ** 30) & 7) << 1) | 1,
+      Math.floor(value / 2 ** 22) & 0xff,
+      ((Math.floor(value / 2 ** 15) & 0x7f) << 1) | 1,
+      Math.floor(value / 2 ** 7) & 0xff,
+      ((value & 0x7f) << 1) | 1,
+    ];
+    const pes = new Uint8Array([0, 0, 1, 0xc0, 0, 0, 0x80, 0x80, 5, ...timestamp(pts), ...payload]);
+    const length = pes.length - 6;
+    pes[4] = (length >> 8) & 0xff;
+    pes[5] = length & 0xff;
+    const packets: Uint8Array[] = [];
+    for (let offset = 0; offset < pes.length; ) {
+      const body = Math.min(pes.length - offset, 184);
+      const adaptationBytes = 184 - body;
+      const packet = new Uint8Array(188);
+      packet.set([
+        0x47,
+        (offset === 0 ? 0x40 : 0) | (AUDIO_PID >> 8),
+        AUDIO_PID & 0xff,
+        (adaptationBytes ? 0x30 : 0x10) | (cc++ & 15),
+      ]);
+      let at = 4;
+      if (adaptationBytes) {
+        packet[at++] = adaptationBytes - 1;
+        if (adaptationBytes >= 2) {
+          packet[at++] = 0;
+          packet.fill(0xff, at, 4 + adaptationBytes);
+          at = 4 + adaptationBytes;
+        }
+      }
+      packet.set(pes.subarray(offset, offset + body), at);
+      packets.push(packet);
+      offset += body;
+    }
+    return packets;
+  }
+
+  it.each([
+    ["an aligned", 0],
+    ["a mid-frame", 568],
+  ])("detects transcoded MP2 in %s PES payload", (_label, prefixBytes) => {
+    // MPEG-1 Layer II, 256 kbps, 48 kHz, stereo: 768 bytes per frame.
+    const frame = new Uint8Array(768);
+    frame.set([0xff, 0xfd, 0xc4, 0x00]);
+    const payload = new Uint8Array(prefixBytes + frame.byteLength * 3);
+    if (prefixBytes) {
+      payload.set(frame.subarray(200), 0);
+    }
+    for (let i = 0; i < 3; i++) {
+      payload.set(frame, prefixBytes + i * frame.byteLength);
+    }
+    const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
+    const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x03, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
+    const packets = [pat, pmt, ...audioPackets(payload, 900000)];
+    const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+    demux.onError = vi.fn();
+    demux.onTrackMetadata = vi.fn();
+    const raw: { data: Uint8Array; pts: number | undefined }[] = [];
+    demux.onRawAudioData = (sample) => raw.push(sample);
+    demux.onDataAvailable = vi.fn();
+    demux.parseChunks(transport(packets, 188), 0);
+    demux.flushPendingPESPackets();
+    demux.flushSegmentBoundary();
+
+    expect(demux.onError).not.toHaveBeenCalled();
+    expect(demux.onTrackMetadata).toHaveBeenCalledWith(
+      "audio",
+      expect.objectContaining({ codec: "mp2", audioSampleRate: 48000, channelCount: 2 }),
+    );
+    expect(raw).toHaveLength(1);
+    expect(raw[0].data).toEqual(payload);
+    expect(raw[0].pts).toBe(10000);
+  });
+});
