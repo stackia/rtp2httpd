@@ -308,69 +308,36 @@ void bind_to_upstream_interface(int sock, const char *ifname) {
   }
 }
 
-const char *get_upstream_interface_for_fcc(const char *override, const char *override_fcc) {
-  /* Priority: override_fcc > override > upstream_interface_fcc >
-   * upstream_interface */
-  if (override_fcc && override_fcc[0] != '\0') {
-    return override_fcc;
-  }
-  if (override && override[0] != '\0') {
-    return override;
-  }
-  if (config.upstream_interface_fcc[0] != '\0') {
-    return config.upstream_interface_fcc;
-  }
-  if (config.upstream_interface[0] != '\0') {
-    return config.upstream_interface;
+/* First configured name in order of priority, NULL if there is none */
+static const char *first_ifname(const char *a, const char *b, const char *c, const char *d) {
+  const char *const names[] = {a, b, c, d};
+
+  for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
+    if (names[i] && names[i][0] != '\0')
+      return names[i];
   }
   return NULL;
+}
+
+const char *get_upstream_interface_for_fcc(const char *override, const char *override_fcc) {
+  return first_ifname(override_fcc, override, config.upstream_interface_fcc, config.upstream_interface);
 }
 
 const char *get_upstream_interface_for_rtsp(const char *override) {
-  /* Priority: override > upstream_interface_rtsp > upstream_interface */
-  if (override && override[0] != '\0') {
-    return override;
-  }
-  if (config.upstream_interface_rtsp[0] != '\0') {
-    return config.upstream_interface_rtsp;
-  }
-  if (config.upstream_interface[0] != '\0') {
-    return config.upstream_interface;
-  }
-  return NULL;
+  return first_ifname(override, config.upstream_interface_rtsp, config.upstream_interface, NULL);
 }
 
 const char *get_upstream_interface_for_multicast(const char *override) {
-  /* Priority: override > upstream_interface_multicast > upstream_interface */
-  if (override && override[0] != '\0') {
-    return override;
-  }
-  if (config.upstream_interface_multicast[0] != '\0') {
-    return config.upstream_interface_multicast;
-  }
-  if (config.upstream_interface[0] != '\0') {
-    return config.upstream_interface;
-  }
-  return NULL;
+  return first_ifname(override, config.upstream_interface_multicast, config.upstream_interface, NULL);
 }
 
 const char *get_upstream_interface_for_http(const char *override) {
-  /* Priority: override > upstream_interface_http > upstream_interface */
-  if (override && override[0] != '\0') {
-    return override;
-  }
-  if (config.upstream_interface_http[0] != '\0') {
-    return config.upstream_interface_http;
-  }
-  if (config.upstream_interface[0] != '\0') {
-    return config.upstream_interface;
-  }
-  return NULL;
+  return first_ifname(override, config.upstream_interface_http, config.upstream_interface, NULL);
 }
 
 /**
  * Get local IP address for FCC packets
- * Priority: upstream_interface_fcc > upstream_interface > first non-loopback IP
+ * Uses the FCC upstream interface, else the first non-loopback address
  */
 uint32_t get_local_ip_for_fcc(const char *override, const char *override_fcc) {
   const char *ifname = get_upstream_interface_for_fcc(override, override_fcc);
