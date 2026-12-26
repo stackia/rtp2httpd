@@ -340,166 +340,38 @@ void http_proxy_set_request_headers(http_proxy_session_t *session, const char *h
   }
 }
 
-/* Free the getaddrinfo candidate list (after success or final failure) */
-static void http_proxy_free_connect_results(http_proxy_session_t *session) {
-  if (session->connect_results) {
-    freeaddrinfo(session->connect_results);
-    session->connect_results = NULL;
-    session->connect_next = NULL;
-  }
-}
-
-/* Called when the current socket connected successfully: keep it, drop the
- * remaining candidates, and queue the HTTP request. */
-static int http_proxy_on_connected(http_proxy_session_t *session) {
-  http_proxy_free_connect_results(session);
-
-  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTED);
-
-  /* Build and queue HTTP request */
-  if (http_proxy_build_request(session) < 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Failed to build request");
-    http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
+/**
+ * Connect to the next resolved address.
+ * @return 0 if a connection is in progress, -1 when all addresses failed
+ */
+static int http_proxy_try_next_address(http_proxy_session_t *session) {
+  int sock = upstream_connect_next(&session->connect, session->upstream_ifname, session->epoll_fd, session->conn, NULL);
+  if (sock < 0)
     return -1;
-  }
 
-  http_proxy_set_state(session, HTTP_PROXY_STATE_SENDING_REQUEST);
+  session->socket = sock;
+  http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
+  /* Restart the per-address timeout even if we were already in CONNECTING
+   * (set_state is a no-op for same-state transitions) */
+  session->last_state_change_ms = get_time_ms();
   return 0;
 }
 
 /**
- * Try connecting to the next candidate from the getaddrinfo result list
- * (sequential dual-stack fallback, IPv6/IPv4 in resolver order).
- * On EINPROGRESS the session enters CONNECTING and the poller drives
- * completion; on hard failure the next candidate is tried immediately.
- * @return 0 if a connection succeeded or is in progress, -1 when all
- * candidates are exhausted
- */
-static int http_proxy_try_next_candidate(http_proxy_session_t *session) {
-  while (session->connect_next) {
-    struct addrinfo *rp = session->connect_next;
-    session->connect_next = rp->ai_next;
-
-    int sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (sock < 0) {
-      session->connect_last_errno = errno;
-      continue;
-    }
-    platform_set_nosigpipe(sock);
-
-    if (connection_set_nonblocking(sock) < 0) {
-      session->connect_last_errno = errno;
-      close(sock);
-      continue;
-    }
-
-    /* Bind to upstream interface if configured */
-    bind_to_upstream_interface(sock, session->upstream_ifname);
-
-    int connect_result = connect(sock, rp->ai_addr, rp->ai_addrlen);
-
-    if (connect_result == 0) {
-      /* Immediate connection success (rare, but possible for localhost) */
-      logger(LOG_DEBUG, "HTTP Proxy: Connected immediately to %s:%d (%s)", session->target_host, session->target_port,
-             rp->ai_family == AF_INET6 ? "IPv6" : "IPv4");
-
-      session->socket = sock;
-      if (session->epoll_fd >= 0) {
-        if (poller_add(session->epoll_fd, session->socket,
-                       POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "HTTP Proxy: Failed to add socket to poller: %s", strerror(errno));
-          close(session->socket);
-          session->socket = -1;
-          return -1;
-        }
-        fdmap_set(session->socket, session->conn);
-      }
-
-      return http_proxy_on_connected(session);
-    }
-
-    if (errno == EINPROGRESS || errno == EWOULDBLOCK) {
-      /* Connection in progress - normal for non-blocking sockets */
-      logger(LOG_DEBUG, "HTTP Proxy: Connection to %s:%d in progress (async, %s)", session->target_host,
-             session->target_port, rp->ai_family == AF_INET6 ? "IPv6" : "IPv4");
-
-      session->socket = sock;
-      if (session->epoll_fd >= 0) {
-        if (poller_add(session->epoll_fd, session->socket,
-                       POLLER_OUT | POLLER_IN | POLLER_ERR | POLLER_HUP | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "HTTP Proxy: Failed to add socket to poller: %s", strerror(errno));
-          close(session->socket);
-          session->socket = -1;
-          return -1;
-        }
-        fdmap_set(session->socket, session->conn);
-      }
-
-      http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTING);
-      /* Restart the per-candidate timeout even if we were already in
-       * CONNECTING (set_state is a no-op for same-state transitions) */
-      session->last_state_change_ms = get_time_ms();
-      return 0;
-    }
-
-    /* Hard failure - try next candidate */
-    session->connect_last_errno = errno;
-    logger(LOG_DEBUG, "HTTP Proxy: connect() to %s:%d failed (%s): %s", session->target_host, session->target_port,
-           rp->ai_family == AF_INET6 ? "IPv6" : "IPv4", strerror(errno));
-    close(sock);
-  }
-
-  logger(LOG_ERROR, "HTTP Proxy: Failed to connect to %s:%d: %s", session->target_host, session->target_port,
-         session->connect_last_errno ? strerror(session->connect_last_errno) : "no usable address");
-  http_proxy_free_connect_results(session);
-  return -1;
-}
-
-/**
- * Handle failure of the in-progress connect attempt: close the current
- * socket and fall back to the next address candidate if one remains.
- * @return 0 if another attempt was started, -1 if all candidates failed
+ * Handle failure of the in-progress connect attempt by moving on to the next
+ * address.
+ * @return 0 if another attempt was started, -1 if all addresses failed
  */
 static int http_proxy_handle_connect_failure(http_proxy_session_t *session, int error) {
-  session->connect_last_errno = error;
-  logger(LOG_DEBUG, "HTTP Proxy: Async connect to %s:%d failed: %s", session->target_host, session->target_port,
-         strerror(error));
-
-  if (session->socket >= 0) {
-    worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
-    session->socket = -1;
-  }
-
-  return http_proxy_try_next_candidate(session);
+  upstream_connect_fail(&session->connect, session->epoll_fd, session->socket, error);
+  session->socket = -1;
+  return http_proxy_try_next_address(session);
 }
 
 int http_proxy_connect(http_proxy_session_t *session) {
-  struct addrinfo hints;
-  char port_str[16];
-  int gai_result;
-
-  if (!session || session->socket >= 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Invalid session or already connected");
+  if (upstream_connect_resolve(&session->connect, "HTTP Proxy", session->target_host, session->target_port) < 0)
     return -1;
-  }
-
-  /* Resolve hostname (dual-stack: IPv6 and IPv4 candidates) */
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  snprintf(port_str, sizeof(port_str), "%d", session->target_port);
-
-  gai_result = getaddrinfo(session->target_host, port_str, &hints, &session->connect_results);
-  if (gai_result != 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Cannot resolve hostname %s: %s", session->target_host, gai_strerror(gai_result));
-    session->connect_results = NULL;
-    return -1;
-  }
-
-  session->connect_next = session->connect_results;
-  session->connect_last_errno = 0;
-
-  return http_proxy_try_next_candidate(session);
+  return http_proxy_try_next_address(session);
 }
 
 static int http_proxy_build_request(http_proxy_session_t *session) {
@@ -1273,37 +1145,26 @@ int http_proxy_handle_socket_event(http_proxy_session_t *session, uint32_t event
   }
 
   /* Handle in-progress connect FIRST - before generic error/HUP handling.
-   * A failed candidate (POLLER_ERR/HUP or SO_ERROR) falls back to the next
-   * address from the getaddrinfo list instead of erroring out. */
+   * A failed address falls back to the next one instead of erroring out. */
   if (session->state == HTTP_PROXY_STATE_CONNECTING) {
-    int sock_error = 0;
-    socklen_t error_len = sizeof(sock_error);
-
-    if (getsockopt(session->socket, SOL_SOCKET, SO_ERROR, &sock_error, &error_len) < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: getsockopt(SO_ERROR) failed: %s", strerror(errno));
+    int connect_error = upstream_connect_check(session->socket, events);
+    if (connect_error != 0) {
+      if (http_proxy_handle_connect_failure(session, connect_error) == 0)
+        return 0; /* Next attempt in progress */
       http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
       return -1;
     }
 
-    if (sock_error == 0 && (events & (POLLER_ERR | POLLER_HUP)) && !(events & POLLER_OUT)) {
-      /* Error/hangup event without a definite SO_ERROR - treat as failure */
-      sock_error = ECONNREFUSED;
-    }
-
-    if (sock_error != 0) {
-      if (http_proxy_handle_connect_failure(session, sock_error) < 0) {
-        http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
-        return -1;
-      }
-      return 0; /* Next candidate attempt in progress */
-    }
-
-    /* Connection succeeded */
+    upstream_connect_free(&session->connect);
     logger(LOG_INFO, "HTTP Proxy: Connected to %s:%d", session->target_host, session->target_port);
 
-    if (http_proxy_on_connected(session) < 0) {
+    http_proxy_set_state(session, HTTP_PROXY_STATE_CONNECTED);
+    if (http_proxy_build_request(session) < 0) {
+      logger(LOG_ERROR, "HTTP Proxy: Failed to build request");
+      http_proxy_set_state(session, HTTP_PROXY_STATE_ERROR);
       return -1;
     }
+    http_proxy_set_state(session, HTTP_PROXY_STATE_SENDING_REQUEST);
   }
 
   /* Handle writable socket - send pending request */
@@ -1448,8 +1309,7 @@ int http_proxy_session_cleanup(http_proxy_session_t *session) {
     session->socket = -1;
   }
 
-  /* Free pending connect candidates if any */
-  http_proxy_free_connect_results(session);
+  upstream_connect_free(&session->connect);
 
   /* Free rewrite body buffer if allocated */
   if (session->rewrite_body_buffer) {
@@ -1486,7 +1346,7 @@ int http_proxy_session_tick(http_proxy_session_t *session, int64_t now) {
   int64_t elapsed = now - session->last_state_change_ms;
   if (elapsed >= HTTP_PROXY_TIMEOUT_SEC * 1000) {
     /* Connect timeout: fall back to the next address candidate if any */
-    if (session->state == HTTP_PROXY_STATE_CONNECTING && session->connect_next) {
+    if (session->state == HTTP_PROXY_STATE_CONNECTING && session->connect.next) {
       logger(LOG_INFO, "HTTP Proxy: Connect to %s:%d timed out, trying next address", session->target_host,
              session->target_port);
       if (http_proxy_handle_connect_failure(session, ETIMEDOUT) == 0) {

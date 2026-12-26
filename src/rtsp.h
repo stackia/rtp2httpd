@@ -6,9 +6,7 @@
 #include <sys/types.h>
 
 #include "stun.h"
-
-/* Forward declaration */
-struct addrinfo;
+#include "upstream_connect.h"
 
 /*
  * Endpoint advertised upstream for NAT traversal: either the STUN-discovered
@@ -144,15 +142,10 @@ typedef struct {
   int server_port;                         /* RTSP server port */
   char server_path[RTSP_SERVER_PATH_SIZE]; /* RTSP path with query string */
 
-  /* Dual-stack async connect state (sequential candidate fallback).
-   * connect_results owns the getaddrinfo list; connect_next points to the
-   * next untried candidate. */
-  struct addrinfo *connect_results;
-  struct addrinfo *connect_next;
-  int connect_last_errno;
-  int upstream_family; /* Address family of the connected/connecting upstream
-                          (AF_INET / AF_INET6) */
-  int redirect_count;  /* Number of redirects followed */
+  upstream_connect_t connect; /* Addresses left to try for the control connection */
+  int upstream_family;        /* Address family of the connected/connecting upstream
+                                 (AF_INET / AF_INET6) */
+  int redirect_count;         /* Number of redirects followed */
   char r2h_start[RTSP_TIME_STRING_SIZE];
   char playseek_range_start[RTSP_TIME_STRING_SIZE];
   int use_playseek_range;

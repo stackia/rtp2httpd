@@ -725,15 +725,6 @@ int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url, const c
   return 0;
 }
 
-/* Free the getaddrinfo candidate list (after success or final failure) */
-static void rtsp_free_connect_results(rtsp_session_t *session) {
-  if (session->connect_results) {
-    freeaddrinfo(session->connect_results);
-    session->connect_results = NULL;
-    session->connect_next = NULL;
-  }
-}
-
 static int rtsp_capture_control_endpoints(rtsp_session_t *session) {
   struct sockaddr_storage local_addr;
   struct sockaddr_storage peer_addr;
@@ -806,151 +797,68 @@ fail:
 }
 
 /**
- * Try connecting to the next candidate from the getaddrinfo result list
- * (sequential dual-stack fallback, IPv6/IPv4 in resolver order).
- * Both immediate success and EINPROGRESS leave the session in
- * CONNECTING/RECONNECTING; the poller event drives completion via
- * getsockopt(SO_ERROR).  A hard connect() failure moves on to the next
- * candidate immediately.
- * @return 0 if a connection is in progress, -1 when all candidates failed
+ * Connect to the next resolved address.
+ * @return 0 if a connection is in progress, -1 when all addresses failed
  */
-static int rtsp_try_next_candidate(rtsp_session_t *session) {
-  while (session->connect_next) {
-    struct addrinfo *rp = session->connect_next;
-    session->connect_next = rp->ai_next;
+static int rtsp_try_next_address(rtsp_session_t *session) {
+  int family = session->upstream_family;
+  int sock =
+      upstream_connect_next(&session->connect, session->upstream_ifname, session->epoll_fd, session->conn, &family);
+  if (sock < 0)
+    return -1;
 
-    int sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-    if (sock < 0) {
-      session->connect_last_errno = errno;
-      continue;
-    }
-    platform_set_nosigpipe(sock);
-
-    if (connection_set_nonblocking(sock) < 0) {
-      session->connect_last_errno = errno;
-      close(sock);
-      continue;
-    }
-
-    bind_to_upstream_interface(sock, session->upstream_ifname);
-
-    int connect_result = connect(sock, rp->ai_addr, rp->ai_addrlen);
-
-    if (connect_result == 0 || errno == EINPROGRESS || errno == EWOULDBLOCK) {
-      logger(LOG_DEBUG, "RTSP: Connection to %s:%d in progress (%s)", session->server_host, session->server_port,
-             rp->ai_family == AF_INET6 ? "IPv6" : "IPv4");
-
-      /* If early STUN/UDP sockets were created for a different address family
-       * (dual-stack fallback switched family), drop them and reset STUN state;
-       * they will be recreated with the correct family before SETUP */
-      if (session->rtp_socket >= 0 && session->upstream_family != rp->ai_family) {
-        rtsp_close_udp_sockets(session, "upstream address family changed");
-        memset(&session->stun, 0, sizeof(session->stun));
-      }
-
-      session->socket = sock;
-      session->upstream_family = rp->ai_family;
-
-      /* Register socket with poller; completion is detected via POLLER_OUT
-       * (also for the rare immediate-success case, where SO_ERROR is 0) */
-      if (session->epoll_fd >= 0) {
-        if (poller_add(session->epoll_fd, session->socket,
-                       POLLER_OUT | POLLER_IN | POLLER_ERR | POLLER_HUP | POLLER_RDHUP) < 0) {
-          logger(LOG_ERROR, "RTSP: Failed to add socket to poller: %s", strerror(errno));
-          close(session->socket);
-          session->socket = -1;
-          return -1;
-        }
-        fdmap_set(session->socket, session->conn);
-      }
-
-      /* Keep RECONNECTING (teardown reconnect path) as-is; otherwise enter
-       * CONNECTING.  Refresh the timestamp manually for the per-candidate
-       * timeout because set_state is a no-op for same-state transitions. */
-      if (session->state != RTSP_STATE_RECONNECTING) {
-        rtsp_session_set_state(session, RTSP_STATE_CONNECTING);
-      }
-      session->last_state_change_ms = get_time_ms();
-      return 0;
-    }
-
-    /* Hard failure - try next candidate */
-    session->connect_last_errno = errno;
-    logger(LOG_DEBUG, "RTSP: connect() to %s:%d failed (%s): %s", session->server_host, session->server_port,
-           rp->ai_family == AF_INET6 ? "IPv6" : "IPv4", strerror(errno));
-    close(sock);
+  /* UDP sockets created early for STUN must match the family of the control
+   * connection. They are recreated before SETUP. */
+  if (session->rtp_socket >= 0 && session->upstream_family != family) {
+    rtsp_close_udp_sockets(session, "upstream address family changed");
+    memset(&session->stun, 0, sizeof(session->stun));
   }
 
-  logger(LOG_ERROR, "RTSP: Failed to connect to %s:%d: %s", session->server_host, session->server_port,
-         session->connect_last_errno ? strerror(session->connect_last_errno) : "no usable address");
-  rtsp_free_connect_results(session);
-  return -1;
+  session->socket = sock;
+  session->upstream_family = family;
+
+  /* Keep RECONNECTING (teardown reconnect path) as-is; otherwise enter
+   * CONNECTING. Refresh the timestamp manually for the per-address timeout
+   * because set_state is a no-op for same-state transitions. */
+  if (session->state != RTSP_STATE_RECONNECTING)
+    rtsp_session_set_state(session, RTSP_STATE_CONNECTING);
+  session->last_state_change_ms = get_time_ms();
+  return 0;
 }
 
 /**
- * Handle failure of the in-progress connect attempt: close the current
- * socket and fall back to the next address candidate if one remains.
- * @return 0 if another attempt was started, -1 if all candidates failed
+ * Handle failure of the in-progress connect attempt by moving on to the next
+ * address.
+ * @return 0 if another attempt was started, -1 if all addresses failed
  */
 static int rtsp_handle_connect_failure(rtsp_session_t *session, int error) {
-  session->connect_last_errno = error;
-  logger(LOG_DEBUG, "RTSP: Async connect to %s:%d failed: %s", session->server_host, session->server_port,
-         strerror(error));
-
-  if (session->socket >= 0) {
-    worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
-    session->socket = -1;
-  }
-
-  return rtsp_try_next_candidate(session);
+  upstream_connect_fail(&session->connect, session->epoll_fd, session->socket, error);
+  session->socket = -1;
+  return rtsp_try_next_address(session);
 }
 
 int rtsp_connect(rtsp_session_t *session) {
-  struct addrinfo hints;
-  char port_str[16];
-  int gai_result;
-
   /* A fresh control connection: any close seen on the previous one (redirect,
    * TEARDOWN reconnect) no longer applies. */
   session->peer_closed = 0;
   session->interleaved_skip = 0;
   session->connect_generation++;
 
-  /* Resolve hostname first (dual-stack: IPv6 and IPv4 candidates), so the
-   * upstream address family is known before creating UDP/STUN sockets */
-  rtsp_free_connect_results(session);
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_STREAM;
-  snprintf(port_str, sizeof(port_str), "%d", session->server_port);
-
-  gai_result = getaddrinfo(session->server_host, port_str, &hints, &session->connect_results);
-  if (gai_result != 0) {
-    logger(LOG_ERROR, "RTSP: Cannot resolve hostname %s: %s", session->server_host, gai_strerror(gai_result));
-    session->connect_results = NULL;
+  if (upstream_connect_resolve(&session->connect, "RTSP", session->server_host, session->server_port) < 0)
     return -1;
+  session->upstream_family = session->connect.next->ai_family;
+
+  /* Start STUN discovery in parallel with the TCP connect. The UDP socket has
+   * to match the upstream address family, so this cannot happen before the
+   * host is resolved. A redirect keeps the discovery already under way. */
+  if (!session->metadata_probe && !session->teardown_requested && config.rtsp_stun_server &&
+      config.rtsp_stun_server[0] != '\0' && session->rtp_socket < 0 && !session->stun.in_progress &&
+      !session->stun.completed) {
+    if (rtsp_setup_udp_sockets(session) == 0 && stun_send_request(&session->stun, session->rtp_socket) == 0)
+      logger(LOG_DEBUG, "RTSP: Started STUN discovery before TCP connect");
   }
 
-  session->connect_next = session->connect_results;
-  session->connect_last_errno = 0;
-  if (session->connect_results) {
-    session->upstream_family = session->connect_results->ai_family;
-  }
-
-  /* Start STUN discovery early - before TCP connect
-   * This allows STUN to run in parallel with TCP connection establishment
-   * Only do this on initial connect (not on redirect or reconnect for TEARDOWN)
-   * Check: UDP socket not yet created and STUN not already in progress/completed */
-  if (!session->metadata_probe && config.rtsp_stun_server && config.rtsp_stun_server[0] != '\0' &&
-      session->rtp_socket < 0 && !session->stun.in_progress && !session->stun.completed) {
-    if (rtsp_setup_udp_sockets(session) == 0) {
-      if (stun_send_request(&session->stun, session->rtp_socket) == 0) {
-        logger(LOG_DEBUG, "RTSP: Started STUN discovery before TCP connect");
-      }
-    }
-  }
-
-  return rtsp_try_next_candidate(session);
+  return rtsp_try_next_address(session);
 }
 
 /**
@@ -1000,34 +908,18 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
   int result;
 
   /* Handle in-progress connect FIRST (both initial and reconnect for
-   * TEARDOWN).  A failed candidate falls back to the next address from the
-   * getaddrinfo list instead of erroring out. */
+   * TEARDOWN). A failed address falls back to the next one instead of erroring
+   * out. */
   if (session->state == RTSP_STATE_CONNECTING || session->state == RTSP_STATE_RECONNECTING) {
-    int sock_error = 0;
-    socklen_t error_len = sizeof(sock_error);
-
-    /* Check if connection succeeded using getsockopt */
-    if (getsockopt(session->socket, SOL_SOCKET, SO_ERROR, &sock_error, &error_len) < 0) {
-      logger(LOG_ERROR, "RTSP: getsockopt(SO_ERROR) failed: %s", strerror(errno));
+    int connect_error = upstream_connect_check(session->socket, events);
+    if (connect_error != 0) {
+      if (rtsp_handle_connect_failure(session, connect_error) == 0)
+        return 0; /* Next attempt in progress */
       rtsp_session_set_state(session, RTSP_STATE_ERROR);
       return -1;
     }
 
-    if (sock_error == 0 && (events & (POLLER_ERR | POLLER_HUP | POLLER_RDHUP)) && !(events & POLLER_OUT)) {
-      /* Error/hangup event without a definite SO_ERROR - treat as failure */
-      sock_error = ECONNREFUSED;
-    }
-
-    if (sock_error != 0) {
-      if (rtsp_handle_connect_failure(session, sock_error) == 0) {
-        return 0; /* Next candidate attempt in progress */
-      }
-      rtsp_session_set_state(session, RTSP_STATE_ERROR);
-      return -1;
-    }
-
-    /* Connection succeeded - drop remaining candidates */
-    rtsp_free_connect_results(session);
+    upstream_connect_free(&session->connect);
     logger(LOG_INFO, "RTSP: Connected to %s:%d", session->server_host, session->server_port);
     rtsp_capture_control_endpoints(session);
 
@@ -1951,7 +1843,7 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
     if (timeout_sec > 0 && elapsed >= timeout_sec * 1000) {
       /* Connect timeout: fall back to the next address candidate if any */
       if ((session->state == RTSP_STATE_CONNECTING || session->state == RTSP_STATE_RECONNECTING) &&
-          session->connect_next) {
+          session->connect.next) {
         logger(LOG_INFO, "RTSP: Connect to %s:%d timed out, trying next address", session->server_host,
                session->server_port);
         if (rtsp_handle_connect_failure(session, ETIMEDOUT) == 0) {
@@ -2283,8 +2175,7 @@ void rtsp_force_cleanup(rtsp_session_t *session) {
 
   rtsp_close_udp_sockets(session, "cleanup");
 
-  /* Free pending connect candidates if any */
-  rtsp_free_connect_results(session);
+  upstream_connect_free(&session->connect);
 
   /* Reset response buffer position */
   session->response_buffer_pos = 0;

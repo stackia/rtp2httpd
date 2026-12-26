@@ -2,12 +2,12 @@
 #define __HTTP_PROXY_H__
 
 #include "http_chunked_decoder.h"
+#include "upstream_connect.h"
 #include <stdint.h>
 #include <sys/types.h>
 
 /* Forward declarations */
 struct connection_s;
-struct addrinfo;
 
 /* ========== HTTP PROXY BUFFER SIZE CONFIGURATION ========== */
 
@@ -63,12 +63,7 @@ typedef struct {
   int target_port;
   char target_path[HTTP_PROXY_PATH_SIZE];
 
-  /* Dual-stack async connect state (sequential candidate fallback).
-   * connect_results owns the getaddrinfo list; connect_next points to the
-   * next untried candidate. */
-  struct addrinfo *connect_results;
-  struct addrinfo *connect_next;
-  int connect_last_errno;
+  upstream_connect_t connect; /* Addresses left to try */
 
   /* Request method from client (GET, POST, PUT, DELETE, etc.) */
   char method[16];
