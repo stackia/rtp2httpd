@@ -4,18 +4,18 @@ Compare **rtp2httpd**, **[msd_lite](https://github.com/rozhuk-im/msd_lite)**, **
 
 ## Test Environment and Versions
 
-- Test date: 2026-09-06.
+- Test date: 2026-12-27.
 - Host: Apple M3 Max; Parallels Ubuntu 24.04 virtual machine with 16 vCPUs and 16 GiB RAM.
-- System: Linux 6.8.0-138-generic, aarch64; all programs run natively on ARM64.
+- System: Linux 6.8.0-139-generic, aarch64; all programs run natively on ARM64.
 - Compiler: GCC 13.3.0. rtp2httpd uses Release and `ENABLE_AGGRESSIVE_OPT=ON`; msd_lite uses `-O3`, LTO, and the same inlining, loop-unrolling, and vectorization options; udpxy uses `-O3 -flto`. TVGate uses its official release binary.
 - Multicast input and HTTP output both use `lo`, with no kernel network tuning. `net.core.rmem_max` and `net.core.wmem_max` are both 212992; TCP congestion control is cubic.
 
 | Program   | Tested version                                                                                                                     |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| rtp2httpd | [v3.17.0-beta.1](https://github.com/stackia/rtp2httpd/releases/tag/v3.17.0-beta.1)                                                 |
-| msd_lite  | [`fa68e131`](https://github.com/rozhuk-im/msd_lite/commit/fa68e131343fb58c67ad77b2d26f2cb7c49a2c95), 2026-07-20; liblcb `e2f420a2` |
-| udpxy     | [`31d4bcfa`](https://github.com/pcherenkov/udpxy/commit/31d4bcfabaade59d3efdee015df7979febf76bae), 2026-04-13                      |
-| TVGate    | [v3.2.0](https://github.com/qist/tvgate/releases/tag/v3.2.0), 2026-09-06                                                           |
+| rtp2httpd | [v3.18.1](https://github.com/stackia/rtp2httpd/releases/tag/v3.18.1)                                                               |
+| msd_lite  | [`4543cb88`](https://github.com/rozhuk-im/msd_lite/commit/4543cb88e138af872b4aa57fcefc218149cde108), 2026-11-21; liblcb `acb0c1fd` |
+| udpxy     | [`b111bce3`](https://github.com/pcherenkov/udpxy/commit/b111bce39851e8917b670a75d0d952425f102bd0), 2026-12-13                      |
+| TVGate    | [v3.4.12](https://github.com/qist/tvgate/releases/tag/v3.4.12), 2026-12-13                                                         |
 
 ## Measurement Method
 
@@ -40,36 +40,36 @@ msd_lite retains the upstream example's 48 KiB receive watermark, 64 KiB send wa
 
 ## Results
 
-CPU and memory statistics include every completed measurement in each scenario. They measure resource consumption under the specified load, without certifying forwarding correctness or maximum sustainable throughput.
+CPU and memory statistics include every completed measurement in each scenario. They measure resource consumption under the specified load, without certifying forwarding correctness or maximum sustainable throughput. At 400 Mbps, every program had at least one trial with minor kernel UDP drops, and udpxy had them in all four; udpxy also had drops in one trial with 8 clients sharing one channel. The highest loss in any trial was about 0.13%.
 
 ### CPU Utilization
 
 Values are the means of per-trial average CPU utilization.
 
-| Scenario                        | rtp2httpd | msd_lite |  udpxy |  TVGate |
-| ------------------------------- | --------: | -------: | -----: | ------: |
-| 8 channels, 40 Mbps each        |  🏆 3.69% |   12.28% | 23.02% |  56.65% |
-| 8 clients, one 40 Mbps channel  |  🏆 4.87% |    5.58% | 30.92% |  45.09% |
-| 64 clients, one 20 Mbps channel |  🏆 4.78% |    5.50% | 59.93% | 115.08% |
-| 1 client, 400 Mbps              | 🏆 12.88% |   15.46% | 26.45% |  57.86% |
+| Scenario                        | rtp2httpd | msd_lite |  udpxy | TVGate |
+| ------------------------------- | --------: | -------: | -----: | -----: |
+| 8 channels, 40 Mbps each        |  🏆 3.25% |    9.49% | 19.00% | 57.70% |
+| 8 clients, one 40 Mbps channel  |  🏆 5.59% |    6.02% | 34.90% | 50.74% |
+| 64 clients, one 20 Mbps channel |  🏆 5.08% |    6.36% | 64.32% | 89.00% |
+| 1 client, 400 Mbps              | 🏆 15.35% |   17.97% | 35.86% | 61.94% |
 
 ### PSS Memory (MiB)
 
 | Scenario                        | rtp2httpd | msd_lite |   udpxy | TVGate |
 | ------------------------------- | --------: | -------: | ------: | -----: |
-| 8 channels, 40 Mbps each        |      1.86 |     8.95 | 🏆 0.79 |  25.82 |
-| 8 clients, one 40 Mbps channel  |      1.13 |     1.35 | 🏆 0.79 |  22.76 |
-| 64 clients, one 20 Mbps channel |   🏆 1.30 |     1.37 |    4.55 |  46.26 |
-| 1 client, 400 Mbps              |      1.26 |     1.34 | 🏆 0.32 |  19.16 |
+| 8 channels, 40 Mbps each        |      2.28 |     8.95 | 🏆 0.79 |  46.61 |
+| 8 clients, one 40 Mbps channel  |      1.04 |     1.35 | 🏆 0.79 |  23.88 |
+| 64 clients, one 20 Mbps channel |   🏆 1.28 |     1.37 |    4.61 |  35.12 |
+| 1 client, 400 Mbps              |      1.26 |     1.34 | 🏆 0.32 |  22.73 |
 
 ### USS Memory (MiB)
 
 | Scenario                        | rtp2httpd | msd_lite |   udpxy | TVGate |
 | ------------------------------- | --------: | -------: | ------: | -----: |
-| 8 channels, 40 Mbps each        |      1.24 |     8.94 | 🏆 0.52 |  25.82 |
-| 8 clients, one 40 Mbps channel  |   🏆 0.51 |     1.34 |    0.52 |  22.76 |
-| 64 clients, one 20 Mbps channel |   🏆 0.68 |     1.35 |    3.96 |  46.26 |
-| 1 client, 400 Mbps              |      0.63 |     1.33 | 🏆 0.12 |  19.16 |
+| 8 channels, 40 Mbps each        |      1.74 |     8.94 | 🏆 0.53 |  46.61 |
+| 8 clients, one 40 Mbps channel  |   🏆 0.49 |     1.34 |    0.52 |  23.88 |
+| 64 clients, one 20 Mbps channel |   🏆 0.74 |     1.35 |    4.01 |  35.12 |
+| 1 client, 400 Mbps              |      0.71 |     1.33 | 🏆 0.11 |  22.73 |
 
 ## Appendix: Performance Optimization Strategies in rtp2httpd
 
@@ -77,7 +77,7 @@ Values are the means of per-trial average CPU utilization.
 
 Connections allocate RTSP or HTTP proxy state only for the protocol they use. FEC group tables are allocated when recovery groups need to be stored. HTTP input buffers and parsed requests use separate anonymous memory mappings: input storage is released after parsing and routing, while ordinary media streams release parsed request data after generating response headers. HTTP proxies retain the request headers and body they still use. Temporary request pages can return directly to the operating system instead of remaining in the heap alongside long-lived connections.
 
-Ordinary shared multicast clients use the source's reorder window instead of allocating unused private arrays. Private windows are allocated for RTSP, FCC, snapshots, or FEC processing. When FEC appears during a stream, both existing clients and later subscribers receive their own windows.
+Ordinary multicast clients start with a small private reorder window of 32 slots, then switch to the source's window once aligned, so packets are no longer reordered per client. Only FEC needs the large 512-slot window. When FEC appears during a stream, existing clients receive independent copies of the shared window, and later subscribers use their own.
 
 The packet pool starts with 128 buffers and grows in increments of 128. The control pool starts with 16 and grows in increments of 16. The worker periodically reclaims completely idle segments while retaining a base capacity. Client queue budgets are calculated separately from the initial allocation, so reducing initial memory does not reduce the existing buffering allowance.
 
