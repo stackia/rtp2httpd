@@ -682,8 +682,10 @@ function PlayerPage() {
                 />
               </Activity>
               <Activity mode={renderedSidebarView === "epg" ? "visible" : "hidden"}>
+                {/* A guide can be hundreds of rows, so a channel change must not rebuild it while hidden.
+                    Opening it is a transition: the rows render before the view is revealed. */}
                 <EPGView
-                  channelId={currentEpgChannelId}
+                  channelId={renderedSidebarView === "epg" ? currentEpgChannelId : null}
                   epgData={epgData}
                   onProgramSelect={handleProgramSelect}
                   onCopyMediaLink={handleProgramCopyLink}
