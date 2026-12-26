@@ -13,13 +13,6 @@
 #include <sys/mman.h>
 #endif
 
-#define WORKER_STATS_INC(field)                                                                                        \
-  do {                                                                                                                 \
-    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
-      status_shared->worker_stats[worker_id].field++;                                                                  \
-    }                                                                                                                  \
-  } while (0)
-
 static uint64_t buffer_pool_time_us(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);

@@ -448,20 +448,7 @@ static int parse_seek_offset_value(char *value, int *out_begin_offset_seconds, i
   return 0;
 }
 
-/**
- * Find a query parameter, copy its URL-decoded value into the caller's buffer,
- * and remove the parameter from the query string in place. If the parameter is
- * present multiple times, only the first occurrence's value is returned and
- * every subsequent duplicate is also stripped to prevent the leftover copies
- * from leaking into the upstream URI (where they could even override the value
- * we just extracted).
- *
- * @return  1 if the param was present and decoded successfully,
- *          0 if the param was absent,
- *         -1 on decode failure or value too long for the buffer (param is
- *            still removed from the query in those cases).
- */
-static int extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size) {
+int service_extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size) {
   if (!query_start_ptr || !*query_start_ptr || !param_name || !out_value || out_size == 0)
     return 0;
 
@@ -542,13 +529,13 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
   *out_seek_mode_tz_offset_seconds = 0;
   *out_seek_mode_window_seconds = SEEK_MODE_DEFAULT_WINDOW_SECONDS;
 
-  if (extract_query_param(&query_start, "r2h-seek-name", r2h_seek_name_buf, sizeof(r2h_seek_name_buf)) == 1) {
+  if (service_extract_query_param(&query_start, "r2h-seek-name", r2h_seek_name_buf, sizeof(r2h_seek_name_buf)) == 1) {
     has_seek_name = 1;
     logger(LOG_DEBUG, "Found r2h-seek-name parameter: %s", r2h_seek_name_buf);
   }
 
   char offset_buf[32];
-  if (extract_query_param(&query_start, "r2h-seek-offset", offset_buf, sizeof(offset_buf)) == 1) {
+  if (service_extract_query_param(&query_start, "r2h-seek-offset", offset_buf, sizeof(offset_buf)) == 1) {
     char offset_log_buf[sizeof(offset_buf)];
     strncpy(offset_log_buf, offset_buf, sizeof(offset_log_buf) - 1);
     offset_log_buf[sizeof(offset_log_buf) - 1] = '\0';
@@ -565,7 +552,7 @@ int service_extract_seek_params(char *query_start, char **out_seek_param_name, c
   }
 
   char mode_buf[96];
-  if (extract_query_param(&query_start, "r2h-seek-mode", mode_buf, sizeof(mode_buf)) == 1) {
+  if (service_extract_query_param(&query_start, "r2h-seek-mode", mode_buf, sizeof(mode_buf)) == 1) {
     parse_seek_mode_value(mode_buf, &seek_mode, &seek_mode_tz_explicit, &seek_mode_tz_offset_seconds,
                           &seek_mode_window_seconds);
     if (seek_mode == SEEK_MODE_RANGE) {
@@ -749,7 +736,7 @@ static void service_extract_ifname_params(char *query_start, char **out_ifname, 
   /* Extract r2h-ifname-fcc first (the trailing '=' check inside
    * extract_query_param keeps it from matching r2h-ifname). */
   char ifname_fcc_buf[IFNAMSIZ];
-  if (extract_query_param(&query_start, "r2h-ifname-fcc", ifname_fcc_buf, sizeof(ifname_fcc_buf)) == 1) {
+  if (service_extract_query_param(&query_start, "r2h-ifname-fcc", ifname_fcc_buf, sizeof(ifname_fcc_buf)) == 1) {
     *out_ifname_fcc = strdup(ifname_fcc_buf);
     if (*out_ifname_fcc) {
       logger(LOG_DEBUG, "Found r2h-ifname-fcc parameter: %s", *out_ifname_fcc);
@@ -757,7 +744,7 @@ static void service_extract_ifname_params(char *query_start, char **out_ifname, 
   }
 
   char ifname_buf[IFNAMSIZ];
-  if (extract_query_param(&query_start, "r2h-ifname", ifname_buf, sizeof(ifname_buf)) == 1) {
+  if (service_extract_query_param(&query_start, "r2h-ifname", ifname_buf, sizeof(ifname_buf)) == 1) {
     *out_ifname = strdup(ifname_buf);
     if (*out_ifname) {
       logger(LOG_DEBUG, "Found r2h-ifname parameter: %s", *out_ifname);
@@ -771,7 +758,7 @@ static void service_strip_query_param(char *query_start, const char *param_name)
   if (!query_start || *query_start != '?' || !param_name)
     return;
 
-  if (extract_query_param(&query_start, param_name, ignored_value, sizeof(ignored_value)) == 1) {
+  if (service_extract_query_param(&query_start, param_name, ignored_value, sizeof(ignored_value)) == 1) {
     logger(LOG_DEBUG, "Stripped %s from upstream URL", param_name);
   }
 }
@@ -794,7 +781,7 @@ static void service_extract_seek_tz_param(char *query_start, int *out_explicit, 
   if (!query_start || *query_start != '?')
     return;
 
-  if (extract_query_param(&query_start, "r2h-seek-tz", tz_buf, sizeof(tz_buf)) != 1)
+  if (service_extract_query_param(&query_start, "r2h-seek-tz", tz_buf, sizeof(tz_buf)) != 1)
     return;
 
   if (timezone_parse_utc_offset(tz_buf, &tz_seconds, &tz_endptr) != 0 || !tz_endptr || *tz_endptr != '\0') {

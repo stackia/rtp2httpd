@@ -52,6 +52,26 @@ int64_t get_realtime_ms(void) {
   return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
+int str_appendf(char *buf, size_t size, size_t *len, const char *format, ...) {
+  va_list ap;
+  int written;
+
+  if (*len >= size)
+    return -1;
+
+  va_start(ap, format);
+  written = vsnprintf(buf + *len, size - *len, format, ap);
+  va_end(ap);
+
+  if (written < 0 || (size_t)written >= size - *len) {
+    buf[*len] = '\0';
+    return -1;
+  }
+
+  *len += (size_t)written;
+  return 0;
+}
+
 size_t json_escaped_len(const char *value) {
   size_t len = 0;
 

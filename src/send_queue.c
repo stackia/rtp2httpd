@@ -13,17 +13,6 @@
 /* Global buffered output state */
 send_buffer_state_t send_buffer_state = {0};
 
-/**
- * Helper macro to access this worker's statistics in shared memory
- * Falls back to no-op if shared memory not available
- */
-#define WORKER_STATS_INC(field)                                                                                        \
-  do {                                                                                                                 \
-    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
-      status_shared->worker_stats[worker_id].field++;                                                                  \
-    }                                                                                                                  \
-  } while (0)
-
 void send_buffer_register_stream_client(void) { send_buffer_state.active_streams++; }
 
 void send_buffer_unregister_stream_client(void) {

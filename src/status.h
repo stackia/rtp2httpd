@@ -380,4 +380,12 @@ int status_handle_sse_notification(connection_t *conn_head);
  */
 int status_handle_sse_heartbeat(connection_t *c, int64_t now);
 
+/* Bump a counter in this worker's shared stats, if they are available */
+#define WORKER_STATS_INC(field)                                                                                        \
+  do {                                                                                                                 \
+    if (status_shared && worker_id >= 0 && worker_id < STATUS_MAX_WORKERS) {                                           \
+      status_shared->worker_stats[worker_id].field++;                                                                  \
+    }                                                                                                                  \
+  } while (0)
+
 #endif /* __STATUS_H__ */

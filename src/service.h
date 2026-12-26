@@ -351,4 +351,19 @@ service_t *service_hashmap_get(const char *url);
 int service_resolve_upstream_url(const char *url, const char *seek_param_name, const seek_parse_result_t *parse_result,
                                  char *output, size_t output_size);
 
+/**
+ * Find a query parameter, copy its URL-decoded value into the caller's buffer,
+ * and remove the parameter from the query string in place. If the parameter is
+ * present multiple times, only the first occurrence's value is returned and
+ * every subsequent duplicate is also stripped to prevent the leftover copies
+ * from leaking into the upstream URI (where they could even override the value
+ * we just extracted).
+ *
+ * @return  1 if the param was present and decoded successfully,
+ *          0 if the param was absent,
+ *         -1 on decode failure or value too long for the buffer (param is
+ *            still removed from the query in those cases).
+ */
+int service_extract_query_param(char **query_start_ptr, const char *param_name, char *out_value, size_t out_size);
+
 #endif /* SERVICE_H */
