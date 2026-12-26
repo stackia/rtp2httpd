@@ -187,11 +187,13 @@ export function flacStreamInfo(sampleRate: number, channelCount: number, blockSi
 function moof(trackId: number, sequenceNumber: number, baseMediaDecodeTime: number, samples: MP4Sample[]): Uint8Array {
   const mfhd = box("mfhd", words([0, sequenceNumber]));
   const tfhd = box("tfhd", words([0, trackId]));
+  // The field is unsigned, but a source whose timestamps restart can lead to before the start.
+  const decodeTime = Math.max(0, baseMediaDecodeTime);
   // Sample-rate timescales outgrow 32 bits after about a day.
-  const decodeTimeHigh = Math.floor(baseMediaDecodeTime / 0x100000000);
+  const decodeTimeHigh = Math.floor(decodeTime / 0x100000000);
   const tfdt = box(
     "tfdt",
-    decodeTimeHigh > 0 ? words([0x01000000, decodeTimeHigh, baseMediaDecodeTime]) : words([0, baseMediaDecodeTime]),
+    decodeTimeHigh > 0 ? words([0x01000000, decodeTimeHigh, decodeTime]) : words([0, decodeTime]),
   );
   const sdtp = box(
     "sdtp",
