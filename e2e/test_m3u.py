@@ -1100,6 +1100,33 @@ class TestM3UHTTPExternal:
             r2h.stop()
             upstream.stop()
 
+    def test_every_worker_keeps_refreshing_with_short_interval(self, r2h_binary):
+        """Loads are staggered by one second per worker; an interval no longer than that still repeats."""
+        upstream = MockHTTPUpstream(
+            routes={"/list.m3u": {"status": 200, "body": "#EXTM3U\n#EXTINF:-1,Channel\nrtp://239.10.0.1:5000\n"}}
+        )
+        upstream.start()
+        r2h = R2HProcess(
+            r2h_binary,
+            find_free_port(),
+            extra_args=["-v", "4", "-w", "2", "-M", f"http://127.0.0.1:{upstream.port}/list.m3u", "-I", "1"],
+            capture_log=True,
+        )
+        try:
+            r2h.start()
+            loads = 0
+            deadline = time.monotonic() + 10
+            while loads < 3 and time.monotonic() < deadline:
+                time.sleep(0.1)
+                loads = sum(
+                    "[Worker 1]" in line and "Starting async reload of external M3U" in line
+                    for line in r2h.read_log().splitlines()
+                )
+            assert loads >= 3
+        finally:
+            r2h.stop()
+            upstream.stop()
+
 
 # ---------------------------------------------------------------------------
 # Multiple sources per channel with $label suffix in M3U
