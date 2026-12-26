@@ -10,6 +10,7 @@ vi.hoisted(() => vi.stubGlobal("self", globalThis));
 const { ADTS_AAC } = await import("./aac");
 const { splitAudioFrames } = await import("./audio-frame");
 const { createAvcConfig } = await import("./h264");
+const { parseH265Sps } = await import("./h265");
 const { default: TSDemuxer } = await import("./ts-demuxer");
 const { parseVuiPrefix } = await import("./video-info");
 
@@ -93,6 +94,46 @@ function ac3Frame(): Uint8Array {
   return frame;
 }
 
+describe("program map", () => {
+  it("is only read from the first section", () => {
+    const demux = new TSDemuxer(PROBE);
+    const configs: TrackMetadata[] = [];
+    demux.onTrackMetadata = (_type, meta) => configs.push(meta);
+    const pmt = (sectionNumber: number, streamType: number) =>
+      section(256, [
+        2,
+        0xb0,
+        18,
+        0,
+        1,
+        0xc1,
+        sectionNumber,
+        1,
+        0xe1,
+        1,
+        0xf0,
+        0,
+        streamType,
+        0xe1,
+        1,
+        0xf0,
+        0,
+        0,
+        0,
+        0,
+        0,
+      ]);
+    const packets = [
+      section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]),
+      pmt(0, StreamType.ac3),
+      pmt(1, StreamType.aac),
+      ...pesPackets(0xbd, ac3Frame(), 900000),
+    ];
+    demux.parseChunks(new Uint8Array(packets.flatMap((packet) => [...packet])), 0);
+    expect(configs).toMatchObject([{ originalCodec: "ac-3" }]);
+  });
+});
+
 describe("audio configuration", () => {
   it("is announced once per change of the AAC channels", () => {
     const payloads = [2, 2, 1, 1, 1, 2, 2].map((channels) => adtsFrame(channels));
@@ -115,7 +156,13 @@ describe("audio configuration", () => {
   });
 });
 
-function h265Sps(width: number, height: number): Uint8Array {
+interface H265SpsOptions {
+  /** Picture order counts of the long-term reference pictures, if they are enabled. */
+  longTermPictures?: number[];
+  frameRate?: number;
+}
+
+function h265Sps(width: number, height: number, { longTermPictures, frameRate }: H265SpsOptions = {}): Uint8Array {
   const w = new BitWriter();
   w.u(16, 0x4201);
   w.u(8, 0x01); // VPS id, one sub-layer, temporal id nesting
@@ -127,7 +174,21 @@ function h265Sps(width: number, height: number): Uint8Array {
   for (const value of [4, 0, 0, 0, 3, 0, 3, 0, 0]) w.ue(value); // buffering and block sizes
   w.u(4, 0); // scaling lists, AMP, SAO, PCM
   w.ue(0); // short-term reference picture sets
-  w.u(5, 0); // long-term pictures, temporal MVP, intra smoothing, VUI, extension
+  w.u1(longTermPictures ? 1 : 0);
+  if (longTermPictures) {
+    w.ue(longTermPictures.length);
+    for (const poc of longTermPictures) w.u(9, poc << 1); // 8-bit POC LSB, used_by_curr_pic_lt_sps_flag
+  }
+  w.u(2, 0); // temporal MVP, intra smoothing
+  w.u1(frameRate ? 1 : 0); // VUI
+  if (frameRate) {
+    w.u(8, 0); // aspect ratio, overscan, video signal type, chroma location, field and frame info, display window
+    w.u1(1);
+    w.u(32, 1);
+    w.u(32, frameRate);
+    w.u(3, 0); // POC timing, HRD, bitstream restrictions
+  }
+  w.u1(0); // extension
   w.trailingBits();
   return escapeRbsp(w.finish());
 }
@@ -170,6 +231,21 @@ describe("video configuration", () => {
     expect(configs.map(({ hvcc }) => [...(hvcc as Uint8Array).subarray(22, 28 + vps.length)])).toEqual(
       configs.map(() => [3, 0xa0, 0, 1, 0, vps.length, ...vps]),
     );
+  });
+
+  it.each([
+    { longTermPictures: undefined },
+    { longTermPictures: [] },
+    { longTermPictures: [3] },
+    { longTermPictures: [0, 5, 255, 170] },
+  ])("reads the H.265 frame rate after long-term reference pictures ($longTermPictures)", ({ longTermPictures }) => {
+    const sps = parseH265Sps(h265Sps(1920, 1080, { longTermPictures, frameRate: 50 }));
+    expect(sps?.video).toMatchObject({
+      frameRate: 50,
+      refSampleDuration: 20,
+      codecWidth: 1920,
+      mayBeInterlaced: false,
+    });
   });
 
   it.each([

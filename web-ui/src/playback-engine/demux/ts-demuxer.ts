@@ -645,7 +645,8 @@ class TSDemuxer {
   private parsePMT(section: Uint8Array): void {
     const program = (section[3] << 8) | section[4];
     const is_current = (section[5] & 0x01) !== 0;
-    if (section[0] !== 0x02 || !is_current || program !== this.current_program_) {
+    const section_number = section[6];
+    if (section[0] !== 0x02 || !is_current || section_number !== 0 || program !== this.current_program_) {
       return;
     }
     const pmt: ProgramMap = { pcrPid: -1 };

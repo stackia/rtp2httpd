@@ -149,7 +149,8 @@ export function parseH265Sps(nal: Uint8Array): H265Sps | null {
     }
     skipShortTermRefPicSets(br);
     if (br.u1()) {
-      br.pos += br.ue() * (log2MaxPocLsb + 1); // long-term reference pictures
+      const longTermPictures = br.ue();
+      br.pos += longTermPictures * (log2MaxPocLsb + 1);
     }
     br.u(2); // sps_temporal_mvp_enabled_flag, strong_intra_smoothing_enabled_flag
 

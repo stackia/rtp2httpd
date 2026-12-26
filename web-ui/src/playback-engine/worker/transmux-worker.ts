@@ -10,7 +10,7 @@ let gen = 0;
 type WithoutGen<Event> = Event extends unknown ? Omit<Event, "gen"> : never;
 
 function post(event: WithoutGen<WorkerEvent>, transfer: Transferable[] = []): void {
-  self.postMessage({ ...event, gen }, { transfer });
+  (self as unknown as Worker).postMessage({ ...event, gen }, transfer);
 }
 
 function createPipeline(segments: PlayerSegment[], config: PlayerConfig): Pipeline {
