@@ -78,8 +78,6 @@ typedef struct {
   char response_content_type[HTTP_PROXY_CONTENT_TYPE_SIZE]; /* Content-Type */
   ssize_t content_length;                                   /* Content-Length (-1 if chunked or unknown) */
   ssize_t bytes_received;                                   /* Bytes of body received so far */
-  int headers_received;                                     /* Flag: headers fully received */
-  int headers_forwarded;                                    /* Flag: headers forwarded to client */
   int transfer_encoding_seen;                               /* Upstream sent Transfer-Encoding */
   int response_is_chunked;                                  /* Final supported transfer coding is chunked */
   int unsupported_transfer_coding;                          /* Transfer-Encoding includes unsupported coding */

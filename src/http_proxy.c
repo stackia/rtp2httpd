@@ -141,8 +141,6 @@ void http_proxy_session_init(http_proxy_session_t *session) {
   session->target_port = 80; /* Default HTTP port */
   session->content_length = -1;
   session->bytes_received = 0;
-  session->headers_received = 0;
-  session->headers_forwarded = 0;
   session->upstream_paused = 0;
   session->cleanup_done = 0;
 }
@@ -718,6 +716,31 @@ static int http_proxy_emit_decoded_body(void *opaque, const uint8_t *data, size_
   return http_proxy_append_rewrite_body((http_proxy_session_t *)opaque, data, len);
 }
 
+/* Queue optional r2h-token Set-Cookie, then the header-block terminator. */
+static int http_proxy_queue_cookie_and_end_headers(http_proxy_session_t *session) {
+  if (session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
+    char set_cookie_header[HTTP_COOKIE_BUFFER_SIZE];
+    int cookie_len =
+        http_build_r2h_token_cookie_header(set_cookie_header, sizeof(set_cookie_header), http_proxy_get_cookie_path());
+    if (cookie_len > 0 && cookie_len < (int)sizeof(set_cookie_header)) {
+      if (connection_queue_output(session->conn, (const uint8_t *)set_cookie_header, cookie_len) < 0) {
+        logger(LOG_ERROR, "HTTP Proxy: Failed to send Set-Cookie header");
+        return -1;
+      }
+      logger(LOG_DEBUG, "HTTP Proxy: Injected Set-Cookie header for r2h-token");
+    } else if (cookie_len < 0) {
+      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
+    }
+    session->conn->should_set_r2h_cookie = 0;
+  }
+
+  if (connection_queue_output(session->conn, (const uint8_t *)"\r\n", 2) < 0) {
+    logger(LOG_ERROR, "HTTP Proxy: Failed to send header terminator");
+    return -1;
+  }
+  return 0;
+}
+
 /**
  * Finalize M3U body rewriting: rewrite the buffered body and send the
  * response (headers + rewritten body) to the client.
@@ -765,70 +788,23 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
 
   /* Build and send response headers with new Content-Length
    * Passthrough original headers except Content-Length, Transfer-Encoding, and Trailer */
-  char headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE];
-  char *hdr_ptr = headers;
-  size_t hdr_remaining = sizeof(headers);
-  int headers_len = 0;
+  /* Room for a response that filled the receive buffer, plus the new
+   * Content-Length line */
+  char headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE + 64];
+  size_t headers_len = 0;
+  int failed = 0;
 
-  if (session->saved_response_headers) {
-    /* Rebuild headers in place; the saved copy is not needed after finalization. */
-    char *line = strtok(session->saved_response_headers, "\r\n");
-    while (line != NULL) {
-      /* Skip headers that need to be modified */
-      if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
-          strncasecmp(line, "Trailer:", 8) == 0) {
-        /* Skip - will add correct Content-Length later */
-      } else {
-        /* Pass through this header */
-        int written = snprintf(hdr_ptr, hdr_remaining, "%s\r\n", line);
-        if (written > 0 && (size_t)written < hdr_remaining) {
-          hdr_ptr += written;
-          hdr_remaining -= written;
-          headers_len += written;
-        }
-      }
-      line = strtok(NULL, "\r\n");
-    }
-
-    /* Add correct Content-Length */
-    int cl_written = snprintf(hdr_ptr, hdr_remaining, "Content-Length: %zu\r\n", rewritten_size);
-    if (cl_written > 0 && (size_t)cl_written < hdr_remaining) {
-      hdr_ptr += cl_written;
-      hdr_remaining -= cl_written;
-      headers_len += cl_written;
-    }
-  } else {
-    /* Fallback: build minimal headers */
-    headers_len = snprintf(headers, sizeof(headers),
-                           "HTTP/1.1 %d OK\r\n"
-                           "Content-Type: %s\r\n"
-                           "Content-Length: %zu\r\n"
-                           "Connection: close\r\n",
-                           session->response_status_code, session->response_content_type, rewritten_size);
-    hdr_ptr = headers + headers_len;
-    hdr_remaining = sizeof(headers) - headers_len;
+  /* Rebuild headers in place; the saved copy is not needed after finalization. */
+  for (char *line = strtok(session->saved_response_headers, "\r\n"); line; line = strtok(NULL, "\r\n")) {
+    if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
+        strncasecmp(line, "Trailer:", 8) == 0)
+      continue;
+    failed |= str_appendf(headers, sizeof(headers), &headers_len, "%s\r\n", line);
   }
+  failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Length: %zu\r\n", rewritten_size);
 
-  /* Inject Set-Cookie header if needed */
-  if (session->conn && session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
-    int cookie_written = http_build_r2h_token_cookie_header(hdr_ptr, hdr_remaining, http_proxy_get_cookie_path());
-    if (cookie_written > 0 && (size_t)cookie_written < hdr_remaining) {
-      hdr_ptr += cookie_written;
-      hdr_remaining -= cookie_written;
-      headers_len += cookie_written;
-    } else if (cookie_written < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
-    }
-    session->conn->should_set_r2h_cookie = 0;
-  }
-
-  /* Add final CRLF to end headers */
-  int final_written = snprintf(hdr_ptr, hdr_remaining, "\r\n");
-  if (final_written > 0) {
-    headers_len += final_written;
-  }
-
-  if (connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0) {
+  if (failed || connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0 ||
+      http_proxy_queue_cookie_and_end_headers(session) < 0) {
     free(rewritten);
     logger(LOG_ERROR, "HTTP Proxy: Failed to send rewritten headers");
     return -1;
@@ -841,10 +817,7 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     return -1;
   }
 
-  session->headers_forwarded = 1;
-  if (session->conn) {
-    session->conn->headers_sent = 1;
-  }
+  session->conn->headers_sent = 1;
 
   bytes_forwarded = (int)(headers_len + rewritten_size);
   free(rewritten);
@@ -878,9 +851,13 @@ static int http_proxy_consume_rewrite_body(http_proxy_session_t *session, const 
 
 static int http_proxy_handle_upstream_end(http_proxy_session_t *session) {
   if (session->needs_body_rewrite) {
-    if (session->response_is_chunked &&
-        http_chunked_decoder_finish(&session->chunked_decoder) != HTTP_CHUNKED_DECODE_DONE) {
-      logger(LOG_ERROR, "HTTP Proxy: Truncated chunked M3U response body");
+    /* A shortened playlist would get a matching Content-Length and look
+     * complete to the player, so refuse it instead. */
+    int truncated = session->response_is_chunked
+                        ? http_chunked_decoder_finish(&session->chunked_decoder) != HTTP_CHUNKED_DECODE_DONE
+                        : session->bytes_received < session->content_length;
+    if (truncated) {
+      logger(LOG_ERROR, "HTTP Proxy: Truncated M3U response body");
       return -1;
     }
     return http_proxy_finalize_rewrite(session);
@@ -1007,20 +984,14 @@ static int http_proxy_try_receive_response(http_proxy_session_t *session) {
   session->response_buffer_pos += received;
   int socket_progress = (int)received;
 
-  /* Try to parse headers */
-  if (!session->headers_received) {
-    int result = http_proxy_parse_response_headers(session);
-    if (result < 0) {
-      return -1;
-    }
-    if (result == 0) {
-      return socket_progress; /* Progress: keep draining edge-triggered sockets */
-    }
-    /* result > 0 means headers complete, state is now STREAMING */
-  }
+  int result = http_proxy_parse_response_headers(session);
+  if (result < 0)
+    return -1;
+  if (result == 0)
+    return socket_progress; /* Progress: keep draining edge-triggered sockets */
 
   /* Forward any body data that came with headers (in response_buffer) */
-  if (session->headers_received && session->response_buffer_pos > 0) {
+  if (session->response_buffer_pos > 0) {
     if (session->needs_body_rewrite) {
       /* Buffer or decode initial body data for rewriting */
       size_t initial_size = session->response_buffer_pos;
@@ -1070,31 +1041,6 @@ static void http_proxy_mark_redirect_seek_tz(const http_proxy_session_t *session
     return;
   if (service_append_seek_tz_utc(rewritten, rewritten_size) == 1)
     logger(LOG_DEBUG, "HTTP Proxy: Marked redirect seek times as UTC");
-}
-
-/* Queue optional r2h-token Set-Cookie, then the header-block terminator. */
-static int http_proxy_queue_cookie_and_end_headers(http_proxy_session_t *session) {
-  if (session->conn->should_set_r2h_cookie && config.r2h_token && config.r2h_token[0] != '\0') {
-    char set_cookie_header[HTTP_COOKIE_BUFFER_SIZE];
-    int cookie_len =
-        http_build_r2h_token_cookie_header(set_cookie_header, sizeof(set_cookie_header), http_proxy_get_cookie_path());
-    if (cookie_len > 0 && cookie_len < (int)sizeof(set_cookie_header)) {
-      if (connection_queue_output(session->conn, (const uint8_t *)set_cookie_header, cookie_len) < 0) {
-        logger(LOG_ERROR, "HTTP Proxy: Failed to send Set-Cookie header");
-        return -1;
-      }
-      logger(LOG_DEBUG, "HTTP Proxy: Injected Set-Cookie header for r2h-token");
-    } else if (cookie_len < 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to build Set-Cookie header for r2h-token");
-    }
-    session->conn->should_set_r2h_cookie = 0;
-  }
-
-  if (connection_queue_output(session->conn, (const uint8_t *)"\r\n", 2) < 0) {
-    logger(LOG_ERROR, "HTTP Proxy: Failed to send header terminator");
-    return -1;
-  }
-  return 0;
 }
 
 static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
@@ -1153,8 +1099,6 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
     }
   }
 
-  session->headers_received = 1;
-
   /* Check if a successful response body needs rewriting (M3U content). URL
    * extension takes precedence; fall back to Content-Type only when the URL
    * is not M3U-like. Non-2xx responses must retain normal HTTP semantics,
@@ -1180,27 +1124,27 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
       session->needs_body_rewrite = 1;
       logger(LOG_DEBUG, "HTTP Proxy: M3U content detected, will rewrite body");
     } else if (session->content_length == -1) {
-      /* Chunked or unknown length - try to buffer if reasonable */
       session->needs_body_rewrite = 1;
       logger(LOG_DEBUG, "HTTP Proxy: M3U content with unknown length, will buffer");
-    } else {
+    } else if (session->content_length != 0) {
       logger(LOG_WARN, "HTTP Proxy: M3U content too large for rewriting (%zd bytes)", session->content_length);
     }
 
     /* Save original response headers for passthrough during rewrite */
     if (session->needs_body_rewrite) {
       session->saved_response_headers = malloc(header_len + 1);
-      if (session->saved_response_headers) {
-        memcpy(session->saved_response_headers, session->response_buffer, header_len);
-        session->saved_response_headers[header_len] = '\0';
-        logger(LOG_DEBUG, "HTTP Proxy: Saved %zu bytes of response headers for rewrite", header_len);
+      if (!session->saved_response_headers) {
+        logger(LOG_ERROR, "HTTP Proxy: Failed to save response headers for rewrite");
+        return -1;
       }
+      memcpy(session->saved_response_headers, session->response_buffer, header_len);
+      session->saved_response_headers[header_len] = '\0';
     }
   }
 
   /* Forward response headers to client - flush immediately */
   /* Skip header forwarding if body needs rewriting (Content-Length may change) */
-  if (!session->headers_forwarded && session->conn && !session->needs_body_rewrite) {
+  if (!session->needs_body_rewrite) {
     /*
      * For redirect responses (30x), we need to rewrite the Location header
      * to point back through the proxy. We rebuild headers line by line.
@@ -1295,8 +1239,7 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
         return -1;
     }
 
-    session->headers_forwarded = 1;
-    session->conn->headers_sent = 1; /* Mark headers as sent */
+    session->conn->headers_sent = 1;
     logger(LOG_DEBUG, "HTTP Proxy: Forwarded %zu bytes of headers to client", header_len);
 
     /* Flush headers immediately - don't use queue_output_and_flush which sets

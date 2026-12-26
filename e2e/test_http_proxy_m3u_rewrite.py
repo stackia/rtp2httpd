@@ -379,6 +379,54 @@ class TestM3URewriteRelativeURL:
         finally:
             upstream.stop()
 
+    def test_slash_in_playlist_query_is_not_a_directory(self, shared_r2h):
+        """Signed playlist URLs often carry '/' in the query string."""
+        upstream = _make_m3u_upstream("/live/playlist.m3u8", "#EXTM3U\n#EXTINF:10,\nseg0.ts\n")
+        try:
+            status, _, text = _m3u_get(shared_r2h, upstream.port, "/live/playlist.m3u8?sig=a/b")
+            assert status == 200
+            assert text.splitlines()[2].endswith(f"/http/127.0.0.1:{upstream.port}/live/seg0.ts")
+        finally:
+            upstream.stop()
+
+
+# ---------------------------------------------------------------------------
+# Non-HTTP schemes
+# ---------------------------------------------------------------------------
+
+
+class TestM3URewriteOtherSchemes:
+    """Absolute URLs must never be resolved against the playlist location."""
+
+    @pytest.mark.parametrize(
+        "url, proxied",
+        [
+            ("rtsp://10.0.0.1:554/ch1?a=1", "/rtsp/10.0.0.1:554/ch1?a=1"),
+            ("RTSP://10.0.0.1/ch1", "/rtsp/10.0.0.1/ch1"),
+            ("rtp://239.1.1.1:5000", "/rtp/239.1.1.1:5000"),
+            ("udp://239.1.1.1:5000", "/udp/239.1.1.1:5000"),
+        ],
+    )
+    def test_supported_scheme_goes_through_proxy(self, shared_r2h, url, proxied):
+        upstream = _make_m3u_upstream("/list/channels.m3u", f"#EXTM3U\n#EXTINF:-1,ch\n{url}\n")
+        try:
+            status, _, text = _m3u_get(shared_r2h, upstream.port, "/list/channels.m3u")
+            assert status == 200
+            assert text.splitlines()[2] == f"http://127.0.0.1:{shared_r2h.port}{proxied}"
+        finally:
+            upstream.stop()
+
+    @pytest.mark.parametrize("uri", ["data:text/plain;base64,AAAA/BBBB==", "skd://key-id"])
+    def test_unsupported_scheme_kept(self, shared_r2h, uri):
+        m3u = f'#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI="{uri}"\n#EXTINF:10,\nseg0.ts\n'
+        upstream = _make_m3u_upstream("/live/playlist.m3u8", m3u)
+        try:
+            status, _, text = _m3u_get(shared_r2h, upstream.port, "/live/playlist.m3u8")
+            assert status == 200
+            assert text.splitlines()[1] == m3u.splitlines()[1]
+        finally:
+            upstream.stop()
+
 
 # ---------------------------------------------------------------------------
 # https:// URLs should NOT be rewritten
@@ -909,6 +957,40 @@ class TestM3URewriteChunked:
                 timeout=2.0,
             )
             assert status == 503
+        finally:
+            upstream.stop()
+
+
+class TestM3URewriteFraming:
+    def test_truncated_content_length_body_returns_503(self, shared_r2h):
+        """A shortened playlist must not be served as a complete one."""
+        body = b"#EXTM3U\n#EXTINF:10,\nseg0.ts\n"
+        headers = f"HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl\r\nContent-Length: {len(body) + 50}\r\n\r\n"
+        upstream = _RawHTTPResponseUpstream(headers.encode() + body, keep_open=False)
+        upstream.start()
+        try:
+            status, _, _ = _m3u_get(shared_r2h, upstream.port, "/short.m3u8")
+            assert status == 503
+        finally:
+            upstream.stop()
+
+    def test_header_block_at_receive_limit_stays_terminated(self, shared_r2h):
+        """The rewritten Content-Length can need more digits than the original,
+        so a header block that filled the receive buffer grows."""
+        body = "#EXTM3U\n" + "#EXTINF:1,\na.ts\n" * 4
+        assert len(body) < 100
+        upstream = _make_padded_header_m3u_upstream(body)
+        try:
+            with socket.create_connection(("127.0.0.1", shared_r2h.port), timeout=_TIMEOUT) as sock:
+                sock.sendall(f"GET /http/127.0.0.1:{upstream.port}/pad.m3u8 HTTP/1.0\r\n\r\n".encode())
+                response = b""
+                while chunk := sock.recv(65536):
+                    response += chunk
+            headers, separator, rewritten = response.partition(b"\r\n\r\n")
+            assert separator
+            assert headers.endswith(f"Content-Length: {len(rewritten)}".encode())
+            assert len(rewritten) >= 100
+            assert rewritten.startswith(b"#EXTM3U\n")
         finally:
             upstream.stop()
 
