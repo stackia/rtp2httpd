@@ -98,14 +98,14 @@ Useful for players whose User-Agent cannot be changed, or when you need to state
 
 Controls whether "Range Seek mode" is enabled (see [Two Modes for Time-Shifted Playback](#two-modes-for-time-shifted-playback) above).
 
-| Value                                          | Behavior                                                                  |
-| ---------------------------------------------- | ------------------------------------------------------------------------- |
-| omitted / `passthrough`                        | Default. Use Playseek passthrough                                         |
+| Value                                          | Behavior                                                                                     |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| omitted / `passthrough`                        | Default. Use Playseek passthrough                                                            |
 | `range` / `range()`                            | Enable Range Seek; TZ derived from `r2h-seek-tz` or UA `TZ/` (UTC if neither), window 1 hour |
-| `range(UTC+8)` / `range(UTC-5)` / `range(UTC)` | Explicit timezone, window defaults to 1 hour                              |
-| `range(7200)`                                  | TZ auto-derived, window 7200 seconds                                      |
-| `range(UTC+8/7200)`                            | Explicit TZ and explicit window                                           |
-| `range(/7200)`                                 | TZ auto-derived + explicit window                                         |
+| `range(UTC+8)` / `range(UTC-5)` / `range(UTC)` | Explicit timezone, window defaults to 1 hour                                                 |
+| `range(7200)`                                  | TZ auto-derived, window 7200 seconds                                                         |
+| `range(UTC+8/7200)`                            | Explicit TZ and explicit window                                                              |
+| `range(/7200)`                                 | TZ auto-derived + explicit window                                                            |
 
 Window must be in 1–86400 seconds. Unrecognized values are treated as `passthrough` (the request never fails).
 
@@ -126,21 +126,21 @@ Sent to upstream as a `Range: npt=<time>-` header in the RTSP `PLAY` request. If
 
 rtp2httpd recognizes the time formats below. **Output format always matches the input** (preserves `Z`, `±HH:MM`, `±HHMM`, `GMT`, and similar suffixes).
 
-| Format                              | Example                       | Self-contained TZ |
-| ----------------------------------- | ----------------------------- | ----------------- |
-| Unix timestamp (≤10 digits)         | `1704096000`                  | Yes (UTC)         |
-| 14-digit `yyyyMMddHHmmss`           | `20240101120000`              | No                |
-| 14-digit + `GMT` suffix             | `20240101120000GMT`           | Yes (UTC)         |
-| 14-digit + `±HHMM`                  | `20240101200000+0800`         | Yes               |
-| 14-digit + space + `±HHMM` (XMLTV)  | `20240101200000 +0800`        | Yes               |
-| Compact ISO 8601                    | `20240101T120000`             | No                |
-| Compact ISO 8601 + `Z`              | `20240101T120000Z`            | Yes (UTC)         |
-| Compact ISO 8601 + `±HH:MM`         | `20240101T200000+08:00`       | Yes               |
-| Compact ISO 8601 + `±HHMM`          | `20240101T200000+0800`        | Yes               |
-| Full ISO 8601                       | `2024-01-01T12:00:00`         | No                |
-| Full ISO 8601 + `Z` / `±HH:MM`      | `2024-01-01T12:00:00Z`        | Yes               |
-| Full ISO 8601 + `±HHMM`             | `2024-01-01T20:00:00+0800`    | Yes               |
-| Full ISO 8601 + milliseconds        | `2024-01-01T12:00:00.123Z`    | Depends on suffix |
+| Format                             | Example                    | Self-contained TZ |
+| ---------------------------------- | -------------------------- | ----------------- |
+| Unix timestamp (≤10 digits)        | `1704096000`               | Yes (UTC)         |
+| 14-digit `yyyyMMddHHmmss`          | `20240101120000`           | No                |
+| 14-digit + `GMT` suffix            | `20240101120000GMT`        | Yes (UTC)         |
+| 14-digit + `±HHMM`                 | `20240101200000+0800`      | Yes               |
+| 14-digit + space + `±HHMM` (XMLTV) | `20240101200000 +0800`     | Yes               |
+| Compact ISO 8601                   | `20240101T120000`          | No                |
+| Compact ISO 8601 + `Z`             | `20240101T120000Z`         | Yes (UTC)         |
+| Compact ISO 8601 + `±HH:MM`        | `20240101T200000+08:00`    | Yes               |
+| Compact ISO 8601 + `±HHMM`         | `20240101T200000+0800`     | Yes               |
+| Full ISO 8601                      | `2024-01-01T12:00:00`      | No                |
+| Full ISO 8601 + `Z` / `±HH:MM`     | `2024-01-01T12:00:00Z`     | Yes               |
+| Full ISO 8601 + `±HHMM`            | `2024-01-01T20:00:00+0800` | Yes               |
+| Full ISO 8601 + milliseconds       | `2024-01-01T12:00:00.123Z` | Depends on suffix |
 
 For "self-contained TZ" formats rtp2httpd skips timezone derivation — any external timezone configuration (`r2h-seek-tz`, UA `TZ/...`, `r2h-seek-mode=range(<TZ>)`) is ignored, but `r2h-seek-offset` still applies. For "no TZ" formats, see "Timezone Derivation" below.
 

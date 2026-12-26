@@ -10,12 +10,12 @@ Compare **rtp2httpd**, **[msd_lite](https://github.com/rozhuk-im/msd_lite)**, **
 - Compiler: GCC 13.3.0. rtp2httpd uses Release and `ENABLE_AGGRESSIVE_OPT=ON`; msd_lite uses `-O3`, LTO, and the same inlining, loop-unrolling, and vectorization options; udpxy uses `-O3 -flto`. TVGate uses its official release binary.
 - Multicast input and HTTP output both use `lo`, with no kernel network tuning. `net.core.rmem_max` and `net.core.wmem_max` are both 212992; TCP congestion control is cubic.
 
-| Program | Tested version |
-| --- | --- |
-| rtp2httpd | [v3.17.0-beta.1](https://github.com/stackia/rtp2httpd/releases/tag/v3.17.0-beta.1) |
-| msd_lite | [`fa68e131`](https://github.com/rozhuk-im/msd_lite/commit/fa68e131343fb58c67ad77b2d26f2cb7c49a2c95), 2026-07-20; liblcb `e2f420a2` |
-| udpxy | [`31d4bcfa`](https://github.com/pcherenkov/udpxy/commit/31d4bcfabaade59d3efdee015df7979febf76bae), 2026-04-13 |
-| TVGate | [v3.2.0](https://github.com/qist/tvgate/releases/tag/v3.2.0), 2026-09-06 |
+| Program   | Tested version                                                                                                                     |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| rtp2httpd | [v3.17.0-beta.1](https://github.com/stackia/rtp2httpd/releases/tag/v3.17.0-beta.1)                                                 |
+| msd_lite  | [`fa68e131`](https://github.com/rozhuk-im/msd_lite/commit/fa68e131343fb58c67ad77b2d26f2cb7c49a2c95), 2026-07-20; liblcb `e2f420a2` |
+| udpxy     | [`31d4bcfa`](https://github.com/pcherenkov/udpxy/commit/31d4bcfabaade59d3efdee015df7979febf76bae), 2026-04-13                      |
+| TVGate    | [v3.2.0](https://github.com/qist/tvgate/releases/tag/v3.2.0), 2026-09-06                                                           |
 
 ## Measurement Method
 
@@ -31,12 +31,12 @@ msd_lite retains the upstream example's 48 KiB receive watermark, 64 KiB send wa
 
 ## Test Scenarios
 
-| Scenario | Clients | Multicast sources | Payload rate per source | Repetitions | Warmup / sampling per trial |
-| --- | ---: | ---: | ---: | ---: | --- |
-| Multiple channels | 8 | 8 | 40 Mbps | 4 | 5 s / 15 s |
-| 8 clients sharing one channel | 8 | 1 | 40 Mbps | 4 | 5 s / 15 s |
-| 64 clients sharing one channel | 64 | 1 | 20 Mbps | 4 | 5 s / 15 s |
-| High bitrate | 1 | 1 | 400 Mbps | 4 | 5 s / 15 s |
+| Scenario                       | Clients | Multicast sources | Payload rate per source | Repetitions | Warmup / sampling per trial |
+| ------------------------------ | ------: | ----------------: | ----------------------: | ----------: | --------------------------- |
+| Multiple channels              |       8 |                 8 |                 40 Mbps |           4 | 5 s / 15 s                  |
+| 8 clients sharing one channel  |       8 |                 1 |                 40 Mbps |           4 | 5 s / 15 s                  |
+| 64 clients sharing one channel |      64 |                 1 |                 20 Mbps |           4 | 5 s / 15 s                  |
+| High bitrate                   |       1 |                 1 |                400 Mbps |           4 | 5 s / 15 s                  |
 
 ## Results
 
@@ -46,30 +46,30 @@ CPU and memory statistics include every completed measurement in each scenario. 
 
 Values are the means of per-trial average CPU utilization.
 
-| Scenario | rtp2httpd | msd_lite | udpxy | TVGate |
-| --- | ---: | ---: | ---: | ---: |
-| 8 channels, 40 Mbps each | 🏆 3.69% | 12.28% | 23.02% | 56.65% |
-| 8 clients, one 40 Mbps channel | 🏆 4.87% | 5.58% | 30.92% | 45.09% |
-| 64 clients, one 20 Mbps channel | 🏆 4.78% | 5.50% | 59.93% | 115.08% |
-| 1 client, 400 Mbps | 🏆 12.88% | 15.46% | 26.45% | 57.86% |
+| Scenario                        | rtp2httpd | msd_lite |  udpxy |  TVGate |
+| ------------------------------- | --------: | -------: | -----: | ------: |
+| 8 channels, 40 Mbps each        |  🏆 3.69% |   12.28% | 23.02% |  56.65% |
+| 8 clients, one 40 Mbps channel  |  🏆 4.87% |    5.58% | 30.92% |  45.09% |
+| 64 clients, one 20 Mbps channel |  🏆 4.78% |    5.50% | 59.93% | 115.08% |
+| 1 client, 400 Mbps              | 🏆 12.88% |   15.46% | 26.45% |  57.86% |
 
 ### PSS Memory (MiB)
 
-| Scenario | rtp2httpd | msd_lite | udpxy | TVGate |
-| --- | ---: | ---: | ---: | ---: |
-| 8 channels, 40 Mbps each | 1.86 | 8.95 | 🏆 0.79 | 25.82 |
-| 8 clients, one 40 Mbps channel | 1.13 | 1.35 | 🏆 0.79 | 22.76 |
-| 64 clients, one 20 Mbps channel | 🏆 1.30 | 1.37 | 4.55 | 46.26 |
-| 1 client, 400 Mbps | 1.26 | 1.34 | 🏆 0.32 | 19.16 |
+| Scenario                        | rtp2httpd | msd_lite |   udpxy | TVGate |
+| ------------------------------- | --------: | -------: | ------: | -----: |
+| 8 channels, 40 Mbps each        |      1.86 |     8.95 | 🏆 0.79 |  25.82 |
+| 8 clients, one 40 Mbps channel  |      1.13 |     1.35 | 🏆 0.79 |  22.76 |
+| 64 clients, one 20 Mbps channel |   🏆 1.30 |     1.37 |    4.55 |  46.26 |
+| 1 client, 400 Mbps              |      1.26 |     1.34 | 🏆 0.32 |  19.16 |
 
 ### USS Memory (MiB)
 
-| Scenario | rtp2httpd | msd_lite | udpxy | TVGate |
-| --- | ---: | ---: | ---: | ---: |
-| 8 channels, 40 Mbps each | 1.24 | 8.94 | 🏆 0.52 | 25.82 |
-| 8 clients, one 40 Mbps channel | 🏆 0.51 | 1.34 | 0.52 | 22.76 |
-| 64 clients, one 20 Mbps channel | 🏆 0.68 | 1.35 | 3.96 | 46.26 |
-| 1 client, 400 Mbps | 0.63 | 1.33 | 🏆 0.12 | 19.16 |
+| Scenario                        | rtp2httpd | msd_lite |   udpxy | TVGate |
+| ------------------------------- | --------: | -------: | ------: | -----: |
+| 8 channels, 40 Mbps each        |      1.24 |     8.94 | 🏆 0.52 |  25.82 |
+| 8 clients, one 40 Mbps channel  |   🏆 0.51 |     1.34 |    0.52 |  22.76 |
+| 64 clients, one 20 Mbps channel |   🏆 0.68 |     1.35 |    3.96 |  46.26 |
+| 1 client, 400 Mbps              |      0.63 |     1.33 | 🏆 0.12 |  19.16 |
 
 ## Appendix: Performance Optimization Strategies in rtp2httpd
 

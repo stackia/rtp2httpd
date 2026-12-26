@@ -41,24 +41,24 @@ Example output:
 
 `log-format` uses nginx-style `$variable` placeholders. The following placeholders are supported:
 
-| Placeholder | Description |
-| --- | --- |
-| `$time_iso8601` | Local time in ISO 8601 format, for example `2026-06-25T20:10:12+08:00` |
-| `$time_local` | Local time in nginx-style format, for example `25/Jun/2026:20:10:12 +0800` |
-| `$msec` | Unix timestamp with millisecond precision, for example `1782389412.123` |
-| `$client_addr` | Client address shown on the status page |
-| `$remote_addr` | Client IP or address parsed from `$client_addr` |
-| `$remote_port` | Client port parsed from `$client_addr`; outputs `-` when no port is available |
-| `$worker_pid` | PID of the worker process handling the request |
-| `$request` | Request method and Service URL, for example `GET /rtp/239.0.0.1:1234` |
-| `$request_method` | HTTP request method, for example `GET` |
-| `$service_url` | Service URL requested by the client |
-| `$host` | HTTP `Host` header |
-| `$http_user_agent` | HTTP `User-Agent` header |
-| `$http_x_forwarded_for` | HTTP `X-Forwarded-For` header |
-| `$service_type` | Service type: `rtp`, `rtsp`, or `http` |
-| `$upstream_url` | Actual upstream URL |
-| `$$` | Outputs a literal `$` |
+| Placeholder             | Description                                                                   |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| `$time_iso8601`         | Local time in ISO 8601 format, for example `2026-06-25T20:10:12+08:00`        |
+| `$time_local`           | Local time in nginx-style format, for example `25/Jun/2026:20:10:12 +0800`    |
+| `$msec`                 | Unix timestamp with millisecond precision, for example `1782389412.123`       |
+| `$client_addr`          | Client address shown on the status page                                       |
+| `$remote_addr`          | Client IP or address parsed from `$client_addr`                               |
+| `$remote_port`          | Client port parsed from `$client_addr`; outputs `-` when no port is available |
+| `$worker_pid`           | PID of the worker process handling the request                                |
+| `$request`              | Request method and Service URL, for example `GET /rtp/239.0.0.1:1234`         |
+| `$request_method`       | HTTP request method, for example `GET`                                        |
+| `$service_url`          | Service URL requested by the client                                           |
+| `$host`                 | HTTP `Host` header                                                            |
+| `$http_user_agent`      | HTTP `User-Agent` header                                                      |
+| `$http_x_forwarded_for` | HTTP `X-Forwarded-For` header                                                 |
+| `$service_type`         | Service type: `rtp`, `rtsp`, or `http`                                        |
+| `$upstream_url`         | Actual upstream URL                                                           |
+| `$$`                    | Outputs a literal `$`                                                         |
 
 Unknown placeholders are output as-is. Empty values are output as `-`. Quotes, backslashes, newlines, and control characters in log values are escaped. Each log line is limited to 8192 bytes.
 

@@ -47,7 +47,6 @@ uclient-fetch -q -O - https://raw.githubusercontent.com/stackia/rtp2httpd/main/s
 > - <https://www.right.com.cn/forum/forum.php?mod=viewthread&tid=8461513&fromuid=402348>
 > - <https://github.com/jarod360/rtp2httpd/releases>
 
-
 ### 必需配置项
 
 1. **基本设置 - 启用**：勾选启用 rtp2httpd

@@ -142,12 +142,12 @@ rtp2httpd can recognize and convert the following URL formats:
 
 ### Conversion Examples
 
-| Original URL                                | Converted URL                             |
-| ------------------------------------------- | ----------------------------------------- |
-| `rtp://239.253.64.120:5140`                 | `http://hostname:5140/CCTV-1`             |
-| `rtsp://10.0.0.50:554/live`                 | `http://hostname:5140/CCTV-2`             |
-| `http://router:5140/rtp/239.1.1.1:1234`     | `http://hostname:5140/ChannelName`        |
-| `http://10.0.0.60/live/stream.m3u8` (HLS source) | `http://hostname:5140/ChannelName`        |
+| Original URL                                     | Converted URL                      |
+| ------------------------------------------------ | ---------------------------------- |
+| `rtp://239.253.64.120:5140`                      | `http://hostname:5140/CCTV-1`      |
+| `rtsp://10.0.0.50:554/live`                      | `http://hostname:5140/CCTV-2`      |
+| `http://router:5140/rtp/239.1.1.1:1234`          | `http://hostname:5140/ChannelName` |
+| `http://10.0.0.60/live/stream.m3u8` (HLS source) | `http://hostname:5140/ChannelName` |
 
 **Service Name Extraction Rule**: Use the text after the last comma in the `#EXTINF` line as the service name.
 

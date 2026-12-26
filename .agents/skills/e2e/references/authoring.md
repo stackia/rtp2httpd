@@ -14,15 +14,15 @@ Paths below are relative to the repository root. Read the relevant helper implem
 
 ## Where to find helpers
 
-| Need | Source under `e2e/` |
-| --- | --- |
-| Binary and common fixtures | `conftest.py` |
-| Public helper exports | `helpers/__init__.py` |
-| Worker port ranges and readiness | `helpers/ports.py` |
-| Daemon lifecycle, startup logs, config | `helpers/r2h_process.py`, `helpers/config.py` |
-| HTTP/Unix requests, stream reads, ETags, upstream path assertions | `helpers/http.py` |
-| HTTP, RTSP, FCC, STUN upstreams | Matching `helpers/mock_*.py` |
-| RTP packets and multicast senders | `helpers/rtp.py` |
+| Need                                                              | Source under `e2e/`                           |
+| ----------------------------------------------------------------- | --------------------------------------------- |
+| Binary and common fixtures                                        | `conftest.py`                                 |
+| Public helper exports                                             | `helpers/__init__.py`                         |
+| Worker port ranges and readiness                                  | `helpers/ports.py`                            |
+| Daemon lifecycle, startup logs, config                            | `helpers/r2h_process.py`, `helpers/config.py` |
+| HTTP/Unix requests, stream reads, ETags, upstream path assertions | `helpers/http.py`                             |
+| HTTP, RTSP, FCC, STUN upstreams                                   | Matching `helpers/mock_*.py`                  |
+| RTP packets and multicast senders                                 | `helpers/rtp.py`                              |
 
 ## Shared process example
 

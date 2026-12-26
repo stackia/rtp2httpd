@@ -32,22 +32,22 @@ scripts/benchmark.sh rtp2httpd msd_lite \
 
 Default paths can all be overridden with `--binary NAME=/absolute/path`:
 
-| Name | Default executable |
-| --- | --- |
-| `rtp2httpd` | `build/rtp2httpd` |
-| `msd_lite` | `../msd_lite/build/src/msd_lite` |
-| `udpxy` | `../udpxy/chipmunk/udpxy` |
-| `tvgate` | `../tvgate/TVGate-linux-arm64` |
-| `baseline` | Must be supplied explicitly |
+| Name        | Default executable               |
+| ----------- | -------------------------------- |
+| `rtp2httpd` | `build/rtp2httpd`                |
+| `msd_lite`  | `../msd_lite/build/src/msd_lite` |
+| `udpxy`     | `../udpxy/chipmunk/udpxy`        |
+| `tvgate`    | `../tvgate/TVGate-linux-arm64`   |
+| `baseline`  | Must be supplied explicitly      |
 
 Use a clean checkout or separate build directory when refreshing competitors; preserve any existing local changes. Resolve upstream versions before the run and supply `--revision NAME=COMMIT_OR_TAG` for every binary. The report records the exact tested revisions and build settings. TVGate is tested using its official native release binary; verify the release asset's SHA-256 before extracting it.
 
-| Case | Clients | Sources | Payload rate per source |
-| --- | ---: | ---: | ---: |
-| `shared64` | 64 | 1 | 20 Mbps |
-| `distinct8` | 8 | 8 | 40 Mbps |
-| `shared8` | 8 | 1 | 40 Mbps |
-| `high400` | 1 | 1 | 400 Mbps |
+| Case        | Clients | Sources | Payload rate per source |
+| ----------- | ------: | ------: | ----------------------: |
+| `shared64`  |      64 |       1 |                 20 Mbps |
+| `distinct8` |       8 |       8 |                 40 Mbps |
+| `shared8`   |       8 |       1 |                 40 Mbps |
+| `high400`   |       1 |       1 |                400 Mbps |
 
 `--cases`, `--repetitions`, `--duration`, `--warmup`, `--server-cpu`, `--load-cpus`, `--controller-cpu`, and `--output` customize the run. `--tvgate-single-cpu` optionally restricts TVGate to `--server-cpu`; leave it unset to test default scheduling. Program order rotates and reverses across repetitions. Each trial starts fresh server and load processes; tests run sequentially.
 

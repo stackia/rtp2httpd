@@ -22,6 +22,11 @@
       "tailwindDirectives": true
     }
   },
+  "markdown": {
+    "parser": {
+      "frontmatter": true
+    }
+  },
   "formatter": {
     "lineWidth": 120,
     "indentStyle": "space"

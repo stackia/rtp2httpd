@@ -41,24 +41,24 @@ $client_addr [$time_iso8601] "$service_url" $service_type "$upstream_url"
 
 `log-format` 使用类似 nginx 的 `$变量` 形式。支持的占位符如下：
 
-| 占位符 | 说明 |
-| --- | --- |
-| `$time_iso8601` | 本地时间，ISO 8601 格式，例如 `2026-06-25T20:10:12+08:00` |
-| `$time_local` | 本地时间，nginx 风格格式，例如 `25/Jun/2026:20:10:12 +0800` |
-| `$msec` | Unix 时间戳，精确到毫秒，例如 `1782389412.123` |
-| `$client_addr` | 状态页面显示的客户端地址 |
-| `$remote_addr` | 从 `$client_addr` 拆出的客户端 IP 或地址 |
-| `$remote_port` | 从 `$client_addr` 拆出的客户端端口；没有端口时输出 `-` |
-| `$worker_pid` | 处理该请求的 worker 进程 PID |
-| `$request` | 请求方法和 Service URL，例如 `GET /rtp/239.0.0.1:1234` |
-| `$request_method` | HTTP 请求方法，例如 `GET` |
-| `$service_url` | 客户端访问的 Service URL |
-| `$host` | HTTP `Host` 头 |
-| `$http_user_agent` | HTTP `User-Agent` 头 |
-| `$http_x_forwarded_for` | HTTP `X-Forwarded-For` 头 |
-| `$service_type` | 服务类型：`rtp`、`rtsp` 或 `http` |
-| `$upstream_url` | 实际上游 URL |
-| `$$` | 输出字面量 `$` |
+| 占位符                  | 说明                                                        |
+| ----------------------- | ----------------------------------------------------------- |
+| `$time_iso8601`         | 本地时间，ISO 8601 格式，例如 `2026-06-25T20:10:12+08:00`   |
+| `$time_local`           | 本地时间，nginx 风格格式，例如 `25/Jun/2026:20:10:12 +0800` |
+| `$msec`                 | Unix 时间戳，精确到毫秒，例如 `1782389412.123`              |
+| `$client_addr`          | 状态页面显示的客户端地址                                    |
+| `$remote_addr`          | 从 `$client_addr` 拆出的客户端 IP 或地址                    |
+| `$remote_port`          | 从 `$client_addr` 拆出的客户端端口；没有端口时输出 `-`      |
+| `$worker_pid`           | 处理该请求的 worker 进程 PID                                |
+| `$request`              | 请求方法和 Service URL，例如 `GET /rtp/239.0.0.1:1234`      |
+| `$request_method`       | HTTP 请求方法，例如 `GET`                                   |
+| `$service_url`          | 客户端访问的 Service URL                                    |
+| `$host`                 | HTTP `Host` 头                                              |
+| `$http_user_agent`      | HTTP `User-Agent` 头                                        |
+| `$http_x_forwarded_for` | HTTP `X-Forwarded-For` 头                                   |
+| `$service_type`         | 服务类型：`rtp`、`rtsp` 或 `http`                           |
+| `$upstream_url`         | 实际上游 URL                                                |
+| `$$`                    | 输出字面量 `$`                                              |
 
 未知占位符会按原样输出。空值会输出为 `-`。日志值中的引号、反斜杠、换行和控制字符会被转义，单行日志最长 8192 字节。
 

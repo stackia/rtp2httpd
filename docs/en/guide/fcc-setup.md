@@ -36,19 +36,16 @@ If your region is not in the list, you need to capture packets from your IPTV se
 1. **Install Wireshark**: Install the Wireshark packet capture tool on your PC
 
 2. **Connect the Set-Top Box**:
-
    - Method 1: Use a network tap or mirror port
    - Method 2: Set the PC as the gateway of the set-top box for traffic interception
 
    Specific methods are not detailed here, as there are many online tutorials.
 
 3. **Find the channel list request and search for key fields**:
-
    - Look for the `ChannelFCCIP` field: FCC server IP address
    - Look for the `ChannelFCCPort` field: FCC server port number
 
 4. **Or directly identify FCC protocol packets**:
-
    - Alternatively, you can try to play directly and trigger the FCC process by switching channels to capture FCC protocol packets
    - Download and install the [Wireshark FCC Protocol Plugin](https://github.com/stackia/rtp2httpd/blob/main/wireshark-support/README.md)
    - Filter by `fcc` to locate FCC protocol packets and record the remote IP and port
@@ -133,12 +130,10 @@ Then you need to configure port forwarding on the upstream router to forward thi
 1. **Use a fast-starting player**: Ensure the player itself starts fast enough and does not become a bottleneck, such as the [built-in web player](/en/guide/web-player).
 
 2. **Observe channel switching speed**:
-
    - FCC enabled: Channel switching delay < 1s
    - FCC not enabled: Channel switching delay 2-5 seconds
 
 3. **Check logs**:
-
    - `FCC: Unicast stream started successfully` indicates that the FCC address is valid and the unicast stream was successfully received.
    - `FCC: Server response timeout (80 ms) from <IP>:<port>, falling back to multicast` means the FCC server did not respond at all. There are two possible causes:
      1. The FCC address is invalid.

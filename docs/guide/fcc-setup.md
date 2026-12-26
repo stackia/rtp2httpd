@@ -36,19 +36,16 @@ FCC 服务器缓存了各频道最近的关键帧。当播放器换台时：
 1. **安装 Wireshark**：在 PC 上安装 Wireshark 抓包工具
 
 2. **连接机顶盒**：
-
    - 方式 1：使用网络分路器或镜像端口
    - 方式 2：将 PC 设置为机顶盒的网关进行中间人抓包
 
    具体方式这里不再详述，网络教程很多。
 
 3. **找到频道清单请求，搜索关键字段**：
-
    - 查找 `ChannelFCCIP` 字段：FCC 服务器 IP 地址
    - 查找 `ChannelFCCPort` 字段：FCC 服务器端口号
 
 4. **或者直接识别 FCC 协议包**：
-
    - 或者你也可以直接尝试播放，通过换台触发 FCC 流程，直接抓 FCC 协议包
    - 下载安装 [Wireshark FCC 协议插件](https://github.com/stackia/rtp2httpd/blob/main/wireshark-support/README.md)
    - 通过筛选 `fcc` 定位 FCC 协议包，记录下对端 IP 和端口
@@ -133,12 +130,10 @@ fcc-listen-port-range = 40000-40100
 1. **使用起播较快播放器**：确保播放器本身起播速度足够快，不能成为瓶颈，例如 [内置 Web 播放器](./web-player.md)。
 
 2. **观察换台速度**：
-
    - 正常启用 FCC：换台延迟 < 1s
    - 未启用 FCC：换台延迟 2-5 秒
 
 3. **查看日志**：
-
    - 出现 `FCC: Unicast stream started successfully` 表示 FCC 地址有效，并且成功收到单播流。
    - 出现 `FCC: Server response timeout (80 ms) from <IP>:<端口>, falling back to multicast` 表示 FCC 服务器完全没有回应，有两种可能
      1. FCC 地址无效。
