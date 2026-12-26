@@ -50,7 +50,7 @@ from .mock_rtsp import (
     MockRTSPServerZTE,
 )
 from .mock_stun import MockSTUNServer
-from .native import run_native_test
+from .native import build_preload_library, run_native_test
 from .ports import (
     find_free_port,
     find_free_udp_port,
@@ -84,6 +84,7 @@ __all__ = [
     "assert_etag_cache_behavior",
     "assert_head_matches_get",
     "build_config",
+    "build_preload_library",
     "build_single_service_config",
     "extract_catchup_source",
     "find_free_port",
