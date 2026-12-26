@@ -158,7 +158,6 @@ If you are a player developer, it is recommended to integrate the preview image 
    ```
 
 2. **Determine handling based on response Content-Type**:
-
    - If response is `Content-Type: image/jpeg`: Render JPEG image directly
    - If response is another type: Server does not support snapshot, attempt to decode media stream
 

@@ -128,73 +128,73 @@ The built-in web player supports the following time placeholder formats, which c
 
 ### `${}` Format (uses long format)
 
-| Placeholder                   | Description                                           | Example Output           |
-| ----------------------------- | ----------------------------------------------------- | ------------------------ |
-| `${utc}`                      | Program start time (UTC, ISO8601 format)              | 2025-01-15T10:30:45.000Z |
-| `${utc:yyyyMMddHHmmss}`       | Program start time (UTC, custom long format)          | 20250115103045           |
-| `${utcend}`                   | Program end time (UTC, ISO8601 format)                | 2025-01-15T12:30:45.000Z |
-| `${utcend:yyyyMMddHHmmss}`    | Program end time (UTC, custom long format)            | 20250115123045           |
-| `${start}`                    | Same as `${utc}`                                      | 2025-01-15T10:30:45.000Z |
-| `${start:yyyyMMddHHmmss}`     | Same as `${utc:yyyyMMddHHmmss}`                       | 20250115103045           |
-| `${end}`                      | Same as `${utcend}`                                   | 2025-01-15T12:30:45.000Z |
-| `${end:yyyyMMddHHmmss}`       | Same as `${utcend:yyyyMMddHHmmss}`                    | 20250115123045           |
-| `${lutc}`                     | Current time (UTC, ISO8601 format)                    | 2025-01-15T14:00:00.000Z |
-| `${lutc:yyyyMMddHHmmss}`      | Current time (UTC, custom long format)                | 20250115140000           |
-| `${now}`                      | Same as `${lutc}`                                     | 2025-01-15T14:00:00.000Z |
-| `${now:yyyyMMddHHmmss}`       | Same as `${lutc:yyyyMMddHHmmss}`                      | 20250115140000           |
-| `${timestamp}`                | Current Unix timestamp (seconds)                      | 1736949600               |
-| `${timestamp:yyyyMMddHHmmss}` | Same as `${lutc:yyyyMMddHHmmss}`                      | 20250115140000           |
-| `${(b)yyyyMMddHHmmss}`        | Program start time (local time, long format)          | 20250115183045           |
-| `${(e)yyyyMMddHHmmss}`        | Program end time (local time, long format)            | 20250115203045           |
-| `${(b)yyyyMMdd\|UTC}`         | Program start time (UTC, long format)                 | 20250115103045           |
-| `${(e)yyyyMMdd\|UTC}`         | Program end time (UTC, long format)                   | 20250115123045           |
-| `${(b)yyyyMMdd:utc}`          | Same as `${(b)yyyyMMdd\|UTC}`                         | 20250115103045           |
-| `${(e)yyyyMMdd:utc}`          | Same as `${(e)yyyyMMdd\|UTC}`                         | 20250115123045           |
-| `${(b)timestamp}`             | Program start time Unix timestamp (seconds)           | 1736937045               |
-| `${(e)timestamp}`             | Program end time Unix timestamp (seconds)             | 1736944245               |
-| `${yyyy}`                     | Program start time: 4-digit year (local time)         | 2025                     |
-| `${MM}`                       | Program start time: month 01-12 (local time)          | 01                       |
-| `${dd}`                       | Program start time: day 01-31 (local time)            | 15                       |
-| `${HH}`                       | Program start time: hour 00-23 (local time)           | 18                       |
-| `${mm}`                       | Program start time: minute 00-59 (local time)         | 30                       |
-| `${ss}`                       | Program start time: second 00-59 (local time)         | 45                       |
-| `${duration}`                 | Program duration (seconds)                            | 7200                     |
-| `${offset}`                   | Seconds elapsed since program start                   | 12600                    |
+| Placeholder                   | Description                                   | Example Output           |
+| ----------------------------- | --------------------------------------------- | ------------------------ |
+| `${utc}`                      | Program start time (UTC, ISO8601 format)      | 2025-01-15T10:30:45.000Z |
+| `${utc:yyyyMMddHHmmss}`       | Program start time (UTC, custom long format)  | 20250115103045           |
+| `${utcend}`                   | Program end time (UTC, ISO8601 format)        | 2025-01-15T12:30:45.000Z |
+| `${utcend:yyyyMMddHHmmss}`    | Program end time (UTC, custom long format)    | 20250115123045           |
+| `${start}`                    | Same as `${utc}`                              | 2025-01-15T10:30:45.000Z |
+| `${start:yyyyMMddHHmmss}`     | Same as `${utc:yyyyMMddHHmmss}`               | 20250115103045           |
+| `${end}`                      | Same as `${utcend}`                           | 2025-01-15T12:30:45.000Z |
+| `${end:yyyyMMddHHmmss}`       | Same as `${utcend:yyyyMMddHHmmss}`            | 20250115123045           |
+| `${lutc}`                     | Current time (UTC, ISO8601 format)            | 2025-01-15T14:00:00.000Z |
+| `${lutc:yyyyMMddHHmmss}`      | Current time (UTC, custom long format)        | 20250115140000           |
+| `${now}`                      | Same as `${lutc}`                             | 2025-01-15T14:00:00.000Z |
+| `${now:yyyyMMddHHmmss}`       | Same as `${lutc:yyyyMMddHHmmss}`              | 20250115140000           |
+| `${timestamp}`                | Current Unix timestamp (seconds)              | 1736949600               |
+| `${timestamp:yyyyMMddHHmmss}` | Same as `${lutc:yyyyMMddHHmmss}`              | 20250115140000           |
+| `${(b)yyyyMMddHHmmss}`        | Program start time (local time, long format)  | 20250115183045           |
+| `${(e)yyyyMMddHHmmss}`        | Program end time (local time, long format)    | 20250115203045           |
+| `${(b)yyyyMMdd\|UTC}`         | Program start time (UTC, long format)         | 20250115103045           |
+| `${(e)yyyyMMdd\|UTC}`         | Program end time (UTC, long format)           | 20250115123045           |
+| `${(b)yyyyMMdd:utc}`          | Same as `${(b)yyyyMMdd\|UTC}`                 | 20250115103045           |
+| `${(e)yyyyMMdd:utc}`          | Same as `${(e)yyyyMMdd\|UTC}`                 | 20250115123045           |
+| `${(b)timestamp}`             | Program start time Unix timestamp (seconds)   | 1736937045               |
+| `${(e)timestamp}`             | Program end time Unix timestamp (seconds)     | 1736944245               |
+| `${yyyy}`                     | Program start time: 4-digit year (local time) | 2025                     |
+| `${MM}`                       | Program start time: month 01-12 (local time)  | 01                       |
+| `${dd}`                       | Program start time: day 01-31 (local time)    | 15                       |
+| `${HH}`                       | Program start time: hour 00-23 (local time)   | 18                       |
+| `${mm}`                       | Program start time: minute 00-59 (local time) | 30                       |
+| `${ss}`                       | Program start time: second 00-59 (local time) | 45                       |
+| `${duration}`                 | Program duration (seconds)                    | 7200                     |
+| `${offset}`                   | Seconds elapsed since program start           | 12600                    |
 
 ### `{}` Format (uses short format)
 
-| Placeholder              | Description                                            | Example Output           |
-| ------------------------ | ------------------------------------------------------ | ------------------------ |
-| `{utc}`                  | Program start time (UTC, ISO8601 format)               | 2025-01-15T10:30:45.000Z |
-| `{utc:YmdHMS}`           | Program start time (UTC, custom short format)          | 20250115103045           |
-| `{utcend}`               | Program end time (UTC, ISO8601 format)                 | 2025-01-15T12:30:45.000Z |
-| `{utcend:YmdHMS}`        | Program end time (UTC, custom short format)            | 20250115123045           |
-| `{start}`                | Same as `{utc}`                                        | 2025-01-15T10:30:45.000Z |
-| `{start:YmdHMS}`         | Same as `{utc:YmdHMS}`                                 | 20250115103045           |
-| `{end}`                  | Same as `{utcend}`                                     | 2025-01-15T12:30:45.000Z |
-| `{end:YmdHMS}`           | Same as `{utcend:YmdHMS}`                              | 20250115123045           |
-| `{lutc}`                 | Current time (UTC, ISO8601 format)                     | 2025-01-15T14:00:00.000Z |
-| `{lutc:YmdHMS}`          | Current time (UTC, custom short format)                | 20250115140000           |
-| `{now}`                  | Same as `{lutc}`                                       | 2025-01-15T14:00:00.000Z |
-| `{now:YmdHMS}`           | Same as `{lutc:YmdHMS}`                                | 20250115140000           |
-| `{timestamp}`            | Current Unix timestamp (seconds)                       | 1736949600               |
-| `{timestamp:YmdHMS}`     | Same as `{lutc:YmdHMS}`                                | 20250115140000           |
-| `{(b)YmdHMS}`            | Program start time (local time, short format)          | 20250115183045           |
-| `{(e)YmdHMS}`            | Program end time (local time, short format)            | 20250115203045           |
-| `{(b)YmdHMS\|UTC}`       | Program start time (UTC, short format)                 | 20250115103045           |
-| `{(e)YmdHMS\|UTC}`       | Program end time (UTC, short format)                   | 20250115123045           |
-| `{(b)YmdHMS:utc}`        | Same as `{(b)YmdHMS\|UTC}`                             | 20250115103045           |
-| `{(e)YmdHMS:utc}`        | Same as `{(e)YmdHMS\|UTC}`                             | 20250115123045           |
-| `{(b)timestamp}`         | Program start time Unix timestamp (seconds)            | 1736937045               |
-| `{(e)timestamp}`         | Program end time Unix timestamp (seconds)              | 1736944245               |
-| `{Y}`                    | Program start time: 4-digit year (local time)          | 2025                     |
-| `{m}`                    | Program start time: month 01-12 (local time)           | 01                       |
-| `{d}`                    | Program start time: day 01-31 (local time)             | 15                       |
-| `{H}`                    | Program start time: hour 00-23 (local time)            | 18                       |
-| `{M}`                    | Program start time: minute 00-59 (local time)          | 30                       |
-| `{S}`                    | Program start time: second 00-59 (local time)          | 45                       |
-| `{duration}`             | Program duration (seconds)                             | 7200                     |
-| `{offset}`               | Seconds elapsed since program start                    | 12600                    |
+| Placeholder          | Description                                   | Example Output           |
+| -------------------- | --------------------------------------------- | ------------------------ |
+| `{utc}`              | Program start time (UTC, ISO8601 format)      | 2025-01-15T10:30:45.000Z |
+| `{utc:YmdHMS}`       | Program start time (UTC, custom short format) | 20250115103045           |
+| `{utcend}`           | Program end time (UTC, ISO8601 format)        | 2025-01-15T12:30:45.000Z |
+| `{utcend:YmdHMS}`    | Program end time (UTC, custom short format)   | 20250115123045           |
+| `{start}`            | Same as `{utc}`                               | 2025-01-15T10:30:45.000Z |
+| `{start:YmdHMS}`     | Same as `{utc:YmdHMS}`                        | 20250115103045           |
+| `{end}`              | Same as `{utcend}`                            | 2025-01-15T12:30:45.000Z |
+| `{end:YmdHMS}`       | Same as `{utcend:YmdHMS}`                     | 20250115123045           |
+| `{lutc}`             | Current time (UTC, ISO8601 format)            | 2025-01-15T14:00:00.000Z |
+| `{lutc:YmdHMS}`      | Current time (UTC, custom short format)       | 20250115140000           |
+| `{now}`              | Same as `{lutc}`                              | 2025-01-15T14:00:00.000Z |
+| `{now:YmdHMS}`       | Same as `{lutc:YmdHMS}`                       | 20250115140000           |
+| `{timestamp}`        | Current Unix timestamp (seconds)              | 1736949600               |
+| `{timestamp:YmdHMS}` | Same as `{lutc:YmdHMS}`                       | 20250115140000           |
+| `{(b)YmdHMS}`        | Program start time (local time, short format) | 20250115183045           |
+| `{(e)YmdHMS}`        | Program end time (local time, short format)   | 20250115203045           |
+| `{(b)YmdHMS\|UTC}`   | Program start time (UTC, short format)        | 20250115103045           |
+| `{(e)YmdHMS\|UTC}`   | Program end time (UTC, short format)          | 20250115123045           |
+| `{(b)YmdHMS:utc}`    | Same as `{(b)YmdHMS\|UTC}`                    | 20250115103045           |
+| `{(e)YmdHMS:utc}`    | Same as `{(e)YmdHMS\|UTC}`                    | 20250115123045           |
+| `{(b)timestamp}`     | Program start time Unix timestamp (seconds)   | 1736937045               |
+| `{(e)timestamp}`     | Program end time Unix timestamp (seconds)     | 1736944245               |
+| `{Y}`                | Program start time: 4-digit year (local time) | 2025                     |
+| `{m}`                | Program start time: month 01-12 (local time)  | 01                       |
+| `{d}`                | Program start time: day 01-31 (local time)    | 15                       |
+| `{H}`                | Program start time: hour 00-23 (local time)   | 18                       |
+| `{M}`                | Program start time: minute 00-59 (local time) | 30                       |
+| `{S}`                | Program start time: second 00-59 (local time) | 45                       |
+| `{duration}`         | Program duration (seconds)                    | 7200                     |
+| `{offset}`           | Seconds elapsed since program start           | 12600                    |
 
 ### Format Description
 

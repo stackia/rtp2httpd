@@ -158,7 +158,6 @@ ffmpeg-args = -hwaccel v4l2m2m
    ```
 
 2. **根据响应的 Content-Type 决定处理方式**：
-
    - 如果响应 `Content-Type: image/jpeg`：直接渲染 JPEG 图片
    - 如果响应其他类型：说明服务器不支持快照，尝试解码媒体流
 

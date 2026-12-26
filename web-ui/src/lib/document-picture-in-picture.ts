@@ -21,8 +21,7 @@ const DOCUMENT_PIP_MAX_WIDTH = 640;
 const DOCUMENT_PIP_FALLBACK_WIDTH = 480;
 
 export function getDocumentPictureInPicture(): DocumentPictureInPictureController | null {
-  const documentPictureInPicture = (window as WindowWithDocumentPictureInPicture).documentPictureInPicture;
-  return documentPictureInPicture?.requestWindow ? documentPictureInPicture : null;
+  return (window as WindowWithDocumentPictureInPicture).documentPictureInPicture ?? null;
 }
 
 export function isDocumentPictureInPictureSupported(): boolean {

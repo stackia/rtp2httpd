@@ -230,9 +230,9 @@ Suitable for scenarios requiring custom builds or development debugging.
 sudo apt-get install build-essential cmake pkg-config curl
 
 # Install Node.js LTS (for building Web UI)
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x | sudo -E bash -
 sudo apt-get install -y nodejs
-corepack enable
+sudo npm install -g pnpm
 ```
 
 ### Build Steps

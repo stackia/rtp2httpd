@@ -30,15 +30,15 @@ uv run python tools/udp-replay/udp_replay.py <pcapng_file> [options]
 
 ## Options
 
-| Option                  | Description                                                       |
-| ----------------------- | ----------------------------------------------------------------- |
+| Option                  | Description                                                        |
+| ----------------------- | ------------------------------------------------------------------ |
 | `-i, --interface IFACE` | Linux-only multicast interface override; omit for OS default route |
-| `--direct`              | Replay immediately to captured multicast destinations             |
-| `-v, --verbose`         | Show verbose output                                               |
-| `--loss PERCENT`        | Simulate packet loss (0-100%, default: 0)                         |
-| `--reorder PERCENT`     | Simulate packet reordering (0-100%, default: 0)                   |
-| `--speed MULTIPLIER`    | Playback speed multiplier, for example `2.0` for 2x (default: 1)  |
-| `--continuous`          | Continuous replay without gaps, with incrementing RTP seq numbers |
+| `--direct`              | Replay immediately to captured multicast destinations              |
+| `-v, --verbose`         | Show verbose output                                                |
+| `--loss PERCENT`        | Simulate packet loss (0-100%, default: 0)                          |
+| `--reorder PERCENT`     | Simulate packet reordering (0-100%, default: 0)                    |
+| `--speed MULTIPLIER`    | Playback speed multiplier, for example `2.0` for 2x (default: 1)   |
+| `--continuous`          | Continuous replay without gaps, with incrementing RTP seq numbers  |
 
 ## Examples
 

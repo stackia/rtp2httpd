@@ -97,16 +97,16 @@ For detailed information on time-shift parameter handling (timezone, offset), se
 
 RTSP, standard multicast, and FCC streams carry the following `R2H-*` metadata in the HTTP response headers:
 
-| Response Header | Meaning |
-| --- | --- |
-| `R2H-Upstream-Protocol` | Upstream type: `rtsp` or `multicast`. FCC streams are also reported as `multicast`. |
-| `R2H-Upstream-Transport` | Transport negotiated by RTSP: `tcp-interleaved` or `udp`. |
-| `R2H-Upstream-Payload` | Confirmed MPEG-TS encapsulation: `mp2t-rtp` or `mp2t-direct`. |
-| `R2H-Playback-Scale` | Playback scale explicitly confirmed by the RTSP `PLAY` response. |
-| `R2H-Playback-Range` | Playback range explicitly confirmed by the RTSP `PLAY` response. |
-| `R2H-Media-Duration` | Duration of a finite SDP `npt` range, in seconds. |
-| `R2H-FCC-Type` | Configured FCC protocol: `telecom` or `huawei`. |
-| `R2H-FCC-Status` | `active` when playback starts from FCC unicast; `fallback` when it starts from multicast. |
+| Response Header          | Meaning                                                                                   |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| `R2H-Upstream-Protocol`  | Upstream type: `rtsp` or `multicast`. FCC streams are also reported as `multicast`.       |
+| `R2H-Upstream-Transport` | Transport negotiated by RTSP: `tcp-interleaved` or `udp`.                                 |
+| `R2H-Upstream-Payload`   | Confirmed MPEG-TS encapsulation: `mp2t-rtp` or `mp2t-direct`.                             |
+| `R2H-Playback-Scale`     | Playback scale explicitly confirmed by the RTSP `PLAY` response.                          |
+| `R2H-Playback-Range`     | Playback range explicitly confirmed by the RTSP `PLAY` response.                          |
+| `R2H-Media-Duration`     | Duration of a finite SDP `npt` range, in seconds.                                         |
+| `R2H-FCC-Type`           | Configured FCC protocol: `telecom` or `huawei`.                                           |
+| `R2H-FCC-Status`         | `active` when playback starts from FCC unicast; `fallback` when it starts from multicast. |
 
 ## Download Filename
 
@@ -169,14 +169,14 @@ See [Time Processing Guide](/en/guide/time-processing) for details.
 
 When the upstream returns `301` / `302` / `303` / `307` / `308`, rtp2httpd rewrites the `Location` header by scheme so the player stays on this instance:
 
-| Upstream `Location` | Forwarded to the client |
-| --- | --- |
-| `http://iptv.example.com:8080/path` | `/http/iptv.example.com:8080/path` |
-| `rtsp://iptv.example.com:554/path?auth=...` | `/rtsp/iptv.example.com:554/path?auth=...` |
-| `rtp://239.0.0.1:1234` | `/rtp/239.0.0.1:1234` |
-| `udp://239.0.0.1:1234` | `/udp/239.0.0.1:1234` |
-| `/rtsp/iptv.example.com:554/path` (root-relative) | forwarded unchanged |
-| `https://...` or other unsupported schemes | forwarded unchanged |
+| Upstream `Location`                               | Forwarded to the client                    |
+| ------------------------------------------------- | ------------------------------------------ |
+| `http://iptv.example.com:8080/path`               | `/http/iptv.example.com:8080/path`         |
+| `rtsp://iptv.example.com:554/path?auth=...`       | `/rtsp/iptv.example.com:554/path?auth=...` |
+| `rtp://239.0.0.1:1234`                            | `/rtp/239.0.0.1:1234`                      |
+| `udp://239.0.0.1:1234`                            | `/udp/239.0.0.1:1234`                      |
+| `/rtsp/iptv.example.com:554/path` (root-relative) | forwarded unchanged                        |
+| `https://...` or other unsupported schemes        | forwarded unchanged                        |
 
 The rewrite covers the same URL formats M3U transform recognizes: `http://`, `rtsp://`, `rtp://`, and `udp://`. This covers the case where `catchup-source` first points to an HTTP auth/token service, which then 302-redirects to the real playback URL. If `app-path-prefix` is configured, rewritten locations include that prefix.
 
@@ -278,10 +278,10 @@ When you force-disconnect a client, rtp2httpd closes that connection immediately
 
 **Service control** (equivalent to sending Unix signals to the supervisor):
 
-| Action | Equivalent Signal | API |
-| --- | --- | --- |
-| Reload config | `SIGHUP` | `POST /status/api/reload-config` |
-| Restart workers | `SIGUSR1` | `POST /status/api/restart-workers` |
+| Action          | Equivalent Signal | API                                |
+| --------------- | ----------------- | ---------------------------------- |
+| Reload config   | `SIGHUP`          | `POST /status/api/reload-config`   |
+| Restart workers | `SIGUSR1`         | `POST /status/api/restart-workers` |
 
 Replace `/status` with your actual `status-page-path` value. See [Configuration Reference — Runtime Configuration Management](/en/reference/configuration#runtime-configuration-management) for details.
 

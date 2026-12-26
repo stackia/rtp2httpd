@@ -22,6 +22,4 @@ export type LoaderErrorDetail =
   | typeof PlayerErrors.EARLY_EOF;
 
 export type DemuxErrorDetail =
-  | typeof PlayerErrors.FORMAT_ERROR
-  | typeof PlayerErrors.FORMAT_UNSUPPORTED
-  | typeof PlayerErrors.CODEC_UNSUPPORTED;
+  typeof PlayerErrors.FORMAT_ERROR | typeof PlayerErrors.FORMAT_UNSUPPORTED | typeof PlayerErrors.CODEC_UNSUPPORTED;

@@ -97,16 +97,16 @@ http://192.168.1.1:5140/rtsp/iptv.example.com:554/channel1?r2h-ifname=eth0
 
 RTSP、普通组播和 FCC 流会在 HTTP Headers 带上以下 `R2H-*` Metadata：
 
-| 响应头 | 含义 |
-| --- | --- |
-| `R2H-Upstream-Protocol` | 上游类型：`rtsp` 或 `multicast`。FCC 流也属于 `multicast`。 |
-| `R2H-Upstream-Transport` | RTSP 实际协商的传输方式：`tcp-interleaved` 或 `udp`。 |
-| `R2H-Upstream-Payload` | 已确认的 MPEG-TS 封装：`mp2t-rtp` 或 `mp2t-direct`。 |
-| `R2H-Playback-Scale` | RTSP `PLAY` 响应明确确认的播放速率。 |
-| `R2H-Playback-Range` | RTSP `PLAY` 响应明确确认的播放范围。 |
-| `R2H-Media-Duration` | SDP 有限 `npt` 范围的时长，单位为秒。 |
-| `R2H-FCC-Type` | 已配置的 FCC 协议：`telecom` 或 `huawei`。 |
-| `R2H-FCC-Status` | 从 FCC 单播起播为 `active`；从组播起播为 `fallback`。 |
+| 响应头                   | 含义                                                        |
+| ------------------------ | ----------------------------------------------------------- |
+| `R2H-Upstream-Protocol`  | 上游类型：`rtsp` 或 `multicast`。FCC 流也属于 `multicast`。 |
+| `R2H-Upstream-Transport` | RTSP 实际协商的传输方式：`tcp-interleaved` 或 `udp`。       |
+| `R2H-Upstream-Payload`   | 已确认的 MPEG-TS 封装：`mp2t-rtp` 或 `mp2t-direct`。        |
+| `R2H-Playback-Scale`     | RTSP `PLAY` 响应明确确认的播放速率。                        |
+| `R2H-Playback-Range`     | RTSP `PLAY` 响应明确确认的播放范围。                        |
+| `R2H-Media-Duration`     | SDP 有限 `npt` 范围的时长，单位为秒。                       |
+| `R2H-FCC-Type`           | 已配置的 FCC 协议：`telecom` 或 `huawei`。                  |
+| `R2H-FCC-Status`         | 从 FCC 单播起播为 `active`；从组播起播为 `fallback`。       |
 
 ## 下载文件名
 
@@ -169,14 +169,14 @@ http://192.168.1.1:5140/http/iptv.example.com/channel1?r2h-ifname=eth0
 
 当上游返回 `301` / `302` / `303` / `307` / `308` 时，rtp2httpd 会按协议改写 `Location`，让播放器继续走本实例：
 
-| 上游 `Location` | 转发给客户端 |
-| --- | --- |
-| `http://iptv.example.com:8080/path` | `/http/iptv.example.com:8080/path` |
-| `rtsp://iptv.example.com:554/path?auth=...` | `/rtsp/iptv.example.com:554/path?auth=...` |
-| `rtp://239.0.0.1:1234` | `/rtp/239.0.0.1:1234` |
-| `udp://239.0.0.1:1234` | `/udp/239.0.0.1:1234` |
-| `/rtsp/iptv.example.com:554/path`（根路径相对地址） | 原样转发 |
-| `https://...` 或其他未支持的协议 | 原样转发 |
+| 上游 `Location`                                     | 转发给客户端                               |
+| --------------------------------------------------- | ------------------------------------------ |
+| `http://iptv.example.com:8080/path`                 | `/http/iptv.example.com:8080/path`         |
+| `rtsp://iptv.example.com:554/path?auth=...`         | `/rtsp/iptv.example.com:554/path?auth=...` |
+| `rtp://239.0.0.1:1234`                              | `/rtp/239.0.0.1:1234`                      |
+| `udp://239.0.0.1:1234`                              | `/udp/239.0.0.1:1234`                      |
+| `/rtsp/iptv.example.com:554/path`（根路径相对地址） | 原样转发                                   |
+| `https://...` 或其他未支持的协议                    | 原样转发                                   |
 
 改写范围与 M3U 可识别的 URL 格式一致：`http://`、`rtsp://`、`rtp://`、`udp://`。这适用于 `catchup-source` 先指向一个 HTTP 鉴权/换链服务，再由该服务 302 到真实播放地址的场景。如果配置了 `app-path-prefix`，改写后的地址会带上此前缀。
 
@@ -278,9 +278,9 @@ http://192.168.1.1:5140/status
 
 **服务控制**（等效于向 supervisor 发送 Unix 信号）：
 
-| 操作 | 等效信号 | API |
-| --- | --- | --- |
-| 重载配置 | `SIGHUP` | `POST /status/api/reload-config` |
+| 操作         | 等效信号  | API                                |
+| ------------ | --------- | ---------------------------------- |
+| 重载配置     | `SIGHUP`  | `POST /status/api/reload-config`   |
 | 重启工作进程 | `SIGUSR1` | `POST /status/api/restart-workers` |
 
 将 `/status` 替换为实际的 `status-page-path` 配置值。详见 [配置参数详解 — 运行时配置管理](../reference/configuration.md#运行时配置管理)。

@@ -290,10 +290,10 @@ rtp2httpd supports configuration hot reload: after editing the configuration fil
 
 ### Signal Reference
 
-| Signal | Action |
-| --- | --- |
-| `SIGHUP` | Hot reload configuration: re-read and apply settings from the config file |
-| `SIGUSR1` | Restart all worker processes |
+| Signal    | Action                                                                    |
+| --------- | ------------------------------------------------------------------------- |
+| `SIGHUP`  | Hot reload configuration: re-read and apply settings from the config file |
+| `SIGUSR1` | Restart all worker processes                                              |
 
 **Examples** (replace `12345` with the supervisor process PID):
 
