@@ -1,16 +1,22 @@
 """
 E2E tests for miscellaneous RTSP features.
 
-Covers HEAD requests, unreachable server handling, r2h-duration
-(stream duration query), and timeout handling.
+Covers HEAD requests, unreachable server handling, authentication,
+keepalive, oversized interleaved frames, r2h-duration (stream duration
+query), and timeout handling.
 
 Note: r2h-seek-mode opt-in semantics, recent-clock playback, and
 configured-service query-merge precedence live in test_rtsp_seek_mode.py.
 """
 
+import hashlib
 import json
+import re
 import socket
+import struct
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from helpers import (
@@ -22,6 +28,7 @@ from helpers import (
     find_free_port,
     http_get,
     http_request,
+    make_rtp_packet,
     stream_get,
 )
 
@@ -120,6 +127,162 @@ class TestRTSPInvalidServer:
             timeout=8.0,
         )
         assert status in (0, 500, 502, 503)
+
+
+# ===================================================================
+# Authentication
+# ===================================================================
+
+
+class TestRTSPAuthentication:
+    @pytest.mark.parametrize("method", ["OPTIONS", "DESCRIBE", "SETUP", "PLAY"])
+    def test_challenged_request_is_retried(self, shared_r2h, method):
+        """Servers may challenge any stage of the handshake, not just DESCRIBE."""
+        rtsp = MockRTSPServer(num_packets=50, challenge_once=method, challenge='Digest realm="mock", nonce="n1"')
+        rtsp.start()
+        try:
+            status, _, body = stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/user:pass@127.0.0.1:{rtsp.port}/stream",
+                read_bytes=1316,
+                timeout=6.0,
+            )
+            assert status == 200
+            assert len(body) >= 1316
+            stages = ["OPTIONS", "DESCRIBE", "SETUP", "PLAY"]
+            stages.insert(stages.index(method), method)
+            assert rtsp.requests_received[:5] == stages
+        finally:
+            rtsp.stop()
+
+    @pytest.mark.parametrize("token_len", [600, 1700])
+    def test_digest_covers_long_urls(self, shared_r2h, token_len):
+        """Signed catchup URLs are long; the digest must still cover all of it."""
+        rtsp = MockRTSPServer(num_packets=50, challenge_once="DESCRIBE", challenge='Digest realm="mock", nonce="n1"')
+        rtsp.start()
+        try:
+            status, _, _ = stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/user:pass@127.0.0.1:{rtsp.port}/stream?token={'z' * token_len}",
+                read_bytes=1316,
+                timeout=6.0,
+            )
+            assert status == 200
+            retry = [r for r in rtsp.requests_detailed if r["method"] == "DESCRIBE"][1]
+
+            def md5(text):
+                return hashlib.md5(text.encode()).hexdigest()
+
+            expected = md5(f"{md5('user:mock:pass')}:n1:{md5('DESCRIBE:' + retry['uri'])}")
+            match = re.search(r'response="([^"]*)"', retry["headers"]["Authorization"])
+            assert match and match[1] == expected
+        finally:
+            rtsp.stop()
+
+
+# ===================================================================
+# Keepalive and interleaved framing
+# ===================================================================
+
+
+class _KeepaliveRTSPServer(MockRTSPServer):
+    """Streams until told to stop and rejects GET_PARAMETER with 405."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.keepalive_received = threading.Event()
+
+    def _after_play(self, conn, addr):
+        conn.settimeout(0.05)
+        seq = 0
+        while not self._stop.is_set():
+            payload = make_rtp_packet(seq & 0xFFFF, (seq * 3600) & 0xFFFFFFFF)
+            conn.sendall(b"$" + struct.pack("!BH", 0, len(payload)) + payload)
+            seq += 1
+            try:
+                request = conn.recv(4096).decode()
+            except TimeoutError:
+                continue
+            if not request:
+                return
+            method = request.split()[0]
+            self.requests_received.append(method)
+            cseq = re.search(r"CSeq: (\d+)", request)[1]
+            status = "405 Method Not Allowed" if method == "GET_PARAMETER" else "200 OK"
+            conn.sendall(f"RTSP/1.0 {status}\r\nCSeq: {cseq}\r\n\r\n".encode())
+            if method == "TEARDOWN":
+                return
+            self.keepalive_received.set()
+
+
+class TestRTSPKeepalive:
+    @pytest.mark.slow
+    def test_keepalive_method_follows_server_support(self, shared_r2h):
+        """The advertised methods pick the keepalive request, and a server that
+        rejects GET_PARAMETER must not lose the stream."""
+        servers = {
+            "OPTIONS": _KeepaliveRTSPServer(),
+            "GET_PARAMETER": _KeepaliveRTSPServer(options_public=None),
+        }
+
+        def play(method, rtsp):
+            """Return bytes received after the keepalive was answered."""
+            after = 0
+            with socket.create_connection(("127.0.0.1", shared_r2h.port), timeout=10) as sock:
+                sock.sendall(f"GET /rtsp/127.0.0.1:{rtsp.port}/{method} HTTP/1.0\r\n\r\n".encode())
+                deadline = time.monotonic() + 40
+                while time.monotonic() < deadline and after < 20 * 1316:
+                    answered = rtsp.keepalive_received.is_set()
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    if answered:
+                        after += len(chunk)
+            return after
+
+        for rtsp in servers.values():
+            rtsp.start()
+        try:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                received = dict(zip(servers, executor.map(play, servers.keys(), servers.values()), strict=True))
+            for method, rtsp in servers.items():
+                assert rtsp.requests_received[4] == method
+                assert received[method] >= 20 * 1316, f"stream ended after the {method} keepalive"
+        finally:
+            for rtsp in servers.values():
+                rtsp.stop()
+
+
+class TestRTSPOversizedFrame:
+    @pytest.mark.parametrize("size", [2000, 5000, 60000])
+    def test_playback_continues_after_oversized_frame(self, shared_r2h, size):
+        """A frame that cannot fit a packet buffer is dropped on its own, even
+        when it is larger than the receive buffer or contains '$' bytes."""
+
+        class Server(MockRTSPServer):
+            def _after_play(self, conn, addr):
+                self._num_packets = 20
+                super()._after_play(conn, addr)
+                conn.sendall(b"$" + struct.pack("!BH", 0, size) + b"$\x00\x00\x10" * (size // 4))
+                super()._after_play(conn, addr)
+
+        rtsp = Server(encapsulate_rtp=False)
+        rtsp.start()
+        try:
+            status, _, body = stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}/stream",
+                read_bytes=1 << 20,
+                timeout=6.0,
+            )
+            assert status == 200
+            assert len(body) == 40 * 1316
+            assert all(body[index] == 0x47 for index in range(0, len(body), 188))
+        finally:
+            rtsp.stop()
 
 
 # ===================================================================
@@ -333,6 +496,26 @@ class TestRTSPDurationQuery:
 
 class TestRTSPStartSeek:
     """r2h-start handling for RTSP time-based seeking."""
+
+    def test_url_without_path_keeps_query(self, shared_r2h):
+        """rtsp://host:port?query has no path; the query must not end up in
+        the port, and rtp2httpd parameters are still consumed."""
+        rtsp = MockRTSPServer(num_packets=500)
+        rtsp.start()
+        try:
+            stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}?id=7&r2h-start=30",
+                read_bytes=4096,
+                timeout=_STREAM_TIMEOUT,
+            )
+            describe = next(r for r in rtsp.requests_detailed if r["method"] == "DESCRIBE")
+            play = next(r for r in rtsp.requests_detailed if r["method"] == "PLAY")
+            assert describe["uri"].endswith("/?id=7"), describe["uri"]
+            assert play["headers"].get("Range") == "npt=30-"
+        finally:
+            rtsp.stop()
 
     def test_start_adds_range_header(self, shared_r2h):
         """r2h-start should be forwarded as Range: npt=<value>- in PLAY."""

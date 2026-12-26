@@ -42,78 +42,24 @@ static void stun_gen_transaction_id(unsigned char tid[STUN_TRANSACTION_ID_SIZE])
   }
 }
 
-/**
- * Parse host[:port] string, supporting "[IPv6]:port", bracketed and bare
- * IPv6 literals, hostnames, and IPv4.
- * @param server_str Input string like "stun.miwifi.com:3478" or "[2001:db8::1]:3478"
- * @param host Output host buffer (brackets stripped)
- * @param host_size Size of host buffer
- * @param port Output port (default STUN_DEFAULT_PORT if not specified)
- * @return 0 on success, -1 on error
- */
-static int stun_parse_server(const char *server_str, char *host, size_t host_size, int *port) {
-  *port = STUN_DEFAULT_PORT;
-  if (parse_host_port(server_str, host, host_size, port) < 0) {
-    return -1;
+/* Remember the first server address the socket can reach. Takes ownership of
+ * results. */
+static int stun_set_server(stun_state_t *state, struct addrinfo *results, int family) {
+  const struct addrinfo *addr = resolver_find_family(results, family);
+
+  if (addr) {
+    memcpy(&state->server_addr, addr->ai_addr, addr->ai_addrlen);
+    state->server_addr_len = addr->ai_addrlen;
+  } else {
+    logger(LOG_WARN, "STUN: Server has no %s address", family == AF_INET6 ? "IPv6" : "IPv4");
   }
-  return 0;
+  freeaddrinfo(results);
+  return addr ? 0 : -1;
 }
 
-int stun_send_request(stun_state_t *state, int socket_fd) {
-  struct addrinfo hints, *res = NULL, *rp = NULL;
-  struct sockaddr_storage local_addr;
-  socklen_t local_addr_len = sizeof(local_addr);
-  int socket_family = AF_UNSPEC;
-  char host[256];
-  char port_str[16];
-  int port;
+static int stun_send_request(stun_state_t *state, int socket_fd) {
   uint8_t request[STUN_HEADER_SIZE];
   ssize_t sent;
-
-  if (!state || socket_fd < 0) {
-    return -1;
-  }
-
-  /* Check if STUN server is configured */
-  if (!config.rtsp_stun_server || config.rtsp_stun_server[0] == '\0') {
-    return -1;
-  }
-
-  /* Parse server address */
-  if (stun_parse_server(config.rtsp_stun_server, host, sizeof(host), &port) < 0) {
-    logger(LOG_WARN, "STUN: Failed to parse server address: %s", config.rtsp_stun_server);
-    return -1;
-  }
-
-  /* Determine the socket's address family so we only send to a compatible
-   * STUN server address */
-  if (getsockname(socket_fd, (struct sockaddr *)&local_addr, &local_addr_len) == 0) {
-    socket_family = local_addr.ss_family;
-  }
-
-  /* Resolve STUN server (dual-stack) */
-  memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_UNSPEC;
-  hints.ai_socktype = SOCK_DGRAM;
-  hints.ai_protocol = IPPROTO_UDP;
-
-  snprintf(port_str, sizeof(port_str), "%d", port);
-  if (getaddrinfo(host, port_str, &hints, &res) != 0) {
-    logger(LOG_WARN, "STUN: Failed to resolve server: %s", host);
-    return -1;
-  }
-
-  /* Pick the first address compatible with the socket's family */
-  for (rp = res; rp != NULL; rp = rp->ai_next) {
-    if (socket_family == AF_UNSPEC || rp->ai_family == socket_family) {
-      break;
-    }
-  }
-  if (!rp) {
-    logger(LOG_WARN, "STUN: No %s address for server %s", socket_family == AF_INET6 ? "IPv6" : "IPv4", host);
-    freeaddrinfo(res);
-    return -1;
-  }
 
   /* Generate transaction ID */
   stun_gen_transaction_id(state->transaction_id);
@@ -139,22 +85,64 @@ int stun_send_request(stun_state_t *state, int socket_fd) {
   memcpy(request + 8, state->transaction_id, STUN_TRANSACTION_ID_SIZE);
 
   /* Send request */
-  sent = sendto(socket_fd, request, sizeof(request), 0, rp->ai_addr, rp->ai_addrlen);
-  freeaddrinfo(res);
+  sent = sendto(socket_fd, request, sizeof(request), 0, (const struct sockaddr *)&state->server_addr,
+                state->server_addr_len);
 
   if (sent != sizeof(request)) {
     logger(LOG_WARN, "STUN: Failed to send request: %s", strerror(errno));
     return -1;
   }
 
-  /* Update state */
   state->in_progress = 1;
   state->request_time_ms = get_time_ms();
 
-  logger(LOG_DEBUG, "STUN: Sent Binding Request to %s:%d (attempt %d/%d)", host, port, state->retry_count + 1,
-         STUN_MAX_RETRIES + 1);
+  logger(LOG_DEBUG, "STUN: Sent Binding Request (attempt %d/%d)", state->retry_count + 1, STUN_MAX_RETRIES + 1);
 
   return 0;
+}
+
+int stun_start(stun_state_t *state, int socket_fd, int family, int epoll_fd, struct connection_s *conn) {
+  char host[256];
+  int port = STUN_DEFAULT_PORT;
+  struct addrinfo *results;
+  int result;
+
+  stun_reset(state);
+
+  if (parse_host_port(config.rtsp_stun_server, host, sizeof(host), &port) < 0) {
+    logger(LOG_WARN, "STUN: Failed to parse server address: %s", config.rtsp_stun_server);
+    return -1;
+  }
+
+  result = resolver_start(&state->resolver, host, port, SOCK_DGRAM, epoll_fd, conn, &results);
+  if (result < 0)
+    return -1;
+  if (result > 0)
+    return stun_set_server(state, results, family) < 0 ? -1 : stun_send_request(state, socket_fd);
+
+  state->in_progress = 1;
+  state->request_time_ms = get_time_ms();
+  return 0;
+}
+
+int stun_handle_resolved(stun_state_t *state, int socket_fd, int family) {
+  struct addrinfo *results;
+  int result = resolver_finish(&state->resolver, &results);
+
+  if (result == 0)
+    return 0;
+  if (result > 0 && stun_set_server(state, results, family) == 0 && stun_send_request(state, socket_fd) == 0)
+    return 0;
+
+  logger(LOG_WARN, "STUN: Server unavailable, using local port");
+  state->in_progress = 0;
+  state->completed = 1;
+  return 1;
+}
+
+void stun_reset(stun_state_t *state) {
+  resolver_cancel(&state->resolver);
+  memset(state, 0, sizeof(*state));
 }
 
 int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
@@ -165,6 +153,9 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
   if (!state || !data || len < STUN_HEADER_SIZE) {
     return -1;
   }
+  /* Nothing has been asked yet, so there is no transaction ID to match */
+  if (state->server_addr_len == 0)
+    return -1;
 
   /* Parse header */
   msg_type = ((uint16_t)data[0] << 8) | data[1];
@@ -218,7 +209,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         inet_ntop(AF_INET, &ina, ip_str, sizeof(ip_str));
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         state->mapped_ip4 = ina;
         state->in_progress = 0;
         state->completed = 1;
@@ -241,7 +231,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         }
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         state->in_progress = 0;
         state->completed = 1;
 
@@ -260,7 +249,6 @@ int stun_parse_response(stun_state_t *state, const uint8_t *data, size_t len) {
         uint16_t port = ((uint16_t)data[val_off + 2] << 8) | data[val_off + 3];
 
         state->mapped_rtp_port = port;
-        state->mapped_rtcp_port = port + 1;
         if (family == STUN_ADDR_FAMILY_IPV4) {
           /* MAPPED-ADDRESS carries the address unobfuscated */
           memcpy(&state->mapped_ip4.s_addr, data + val_off + 4, 4);
@@ -302,9 +290,16 @@ int stun_check_timeout(stun_state_t *state, int socket_fd) {
     if (state->retry_count > STUN_MAX_RETRIES) {
       /* Give up, proceed without STUN */
       logger(LOG_WARN, "STUN: Timeout after %d attempts, using local port", state->retry_count);
+      resolver_cancel(&state->resolver);
       state->in_progress = 0;
       state->completed = 1;
       return 1;
+    }
+
+    if (state->server_addr_len == 0) {
+      /* Still looking up the server */
+      state->request_time_ms = now;
+      return 0;
     }
 
     /* Retry */

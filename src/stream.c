@@ -356,6 +356,12 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
     return mcast_session_handle_event(&ctx->mcast, fd, now);
   }
 
+  /* Host name lookups finished */
+  if ((ctx->rtsp && ctx->rtsp->initialized) && rtsp_is_resolver_fd(ctx->rtsp, fd))
+    return rtsp_handle_resolver_event(ctx->rtsp, fd);
+  if ((ctx->http_proxy && ctx->http_proxy->initialized) && resolver_has_fd(&ctx->http_proxy->connect.resolver, fd))
+    return http_proxy_handle_resolver_event(ctx->http_proxy);
+
   /* Process RTSP socket events */
   if ((ctx->rtsp && ctx->rtsp->initialized) && ctx->rtsp->socket >= 0 && fd == ctx->rtsp->socket) {
     /* Handle RTSP socket events (handshake and RTP data in PLAYING state) */
@@ -430,7 +436,7 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
     logger(LOG_ERROR, "RTSP: Failed to resolve upstream URL");
     return -1;
   }
-  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url, NULL, NULL) < 0) {
+  if (rtsp_parse_server_url(ctx->rtsp, resolved_rtsp_url) < 0) {
     logger(LOG_ERROR, "RTSP: Failed to parse URL");
     return -1;
   }

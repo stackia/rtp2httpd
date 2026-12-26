@@ -6,9 +6,11 @@
 #ifndef __STUN_H__
 #define __STUN_H__
 
+#include "resolver.h"
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/socket.h>
 
 /* STUN protocol constants */
 #define STUN_DEFAULT_PORT 3478
@@ -21,24 +23,39 @@
  * Embedded in rtsp_session_t for per-session STUN handling
  */
 typedef struct {
-  int in_progress;                                        /* STUN request is pending */
-  int completed;                                          /* STUN completed (success or timeout) */
-  int64_t request_time_ms;                                /* Timestamp when request was sent */
+  int in_progress;                                        /* Server lookup or request is pending */
+  int completed;                                          /* STUN completed (success or failure) */
+  resolver_t resolver;                                    /* Server lookup */
+  struct sockaddr_storage server_addr;                    /* STUN server */
+  socklen_t server_addr_len;                              /* 0 until the server is known */
+  int64_t request_time_ms;                                /* Timestamp of the current attempt */
   int retry_count;                                        /* Number of retries attempted */
   uint16_t mapped_rtp_port;                               /* Discovered mapped RTP port (0=none) */
-  uint16_t mapped_rtcp_port;                              /* Discovered mapped RTCP port (0=none) */
   struct in_addr mapped_ip4;                              /* Discovered mapped IPv4 address (INADDR_ANY=none) */
   unsigned char transaction_id[STUN_TRANSACTION_ID_SIZE]; /* Transaction ID */
 } stun_state_t;
 
 /**
- * Send STUN Binding Request from the specified socket
- * The socket should be the RTP socket to ensure NAT mapping is for that socket
+ * Start discovering the public mapping of a UDP socket. The configured server
+ * may need a lookup first, which counts against the retry budget.
  * @param state STUN state structure
  * @param socket_fd UDP socket to send from (typically RTP socket)
- * @return 0 on success, -1 on error
+ * @param family Address family of the socket
+ * @param epoll_fd Poller for the server lookup
+ * @param conn Connection that receives the lookup event
+ * @return 0 if discovery is in progress, -1 on error
  */
-int stun_send_request(stun_state_t *state, int socket_fd);
+int stun_start(stun_state_t *state, int socket_fd, int family, int epoll_fd, struct connection_s *conn);
+
+/**
+ * Continue once the server has been looked up. Call for events on the
+ * descriptor of state->resolver.
+ * @return 0 if still in progress, 1 if STUN completed without a mapping
+ */
+int stun_handle_resolved(stun_state_t *state, int socket_fd, int family);
+
+/** Abandon any discovery and forget the mapping */
+void stun_reset(stun_state_t *state);
 
 /**
  * Parse STUN Binding Response and extract mapped address

@@ -3,12 +3,12 @@
 
 #include <netinet/in.h>
 #include <stdint.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 
+#include "resolver.h"
 #include "stun.h"
-
-/* Forward declaration */
-struct addrinfo;
+#include "upstream_connect.h"
 
 /*
  * Endpoint advertised upstream for NAT traversal: either the STUN-discovered
@@ -37,9 +37,6 @@ typedef struct {
 /* RTSP response buffer - for server responses and SDP descriptions */
 #define RTSP_RESPONSE_BUFFER_SIZE 4096
 
-/* RTSP request buffer - for building outgoing requests */
-#define RTSP_REQUEST_BUFFER_SIZE 4096
-
 /* RTSP headers buffer - for extra headers in requests */
 #define RTSP_HEADERS_BUFFER_SIZE 1024
 
@@ -60,18 +57,18 @@ typedef struct {
 
 #define RTSP_CREDENTIAL_SIZE 128
 
+/* Authorization header - the Digest form repeats the full request URL */
+#define RTSP_AUTH_HEADER_SIZE (RTSP_SERVER_URL_SIZE + RTSP_HEADERS_BUFFER_SIZE)
+
+/* RTSP request buffer - request line, Authorization and the other headers */
+#define RTSP_REQUEST_BUFFER_SIZE (RTSP_SERVER_URL_SIZE + RTSP_AUTH_HEADER_SIZE + 2 * RTSP_HEADERS_BUFFER_SIZE)
+
 /* URL copy buffer - for URL parsing operations. Same sizing rationale as
  * RTSP_SERVER_URL_SIZE. */
 #define RTSP_URL_COPY_SIZE 2048
 
 /* Time conversion buffers - for playseek time formatting */
 #define RTSP_TIME_STRING_SIZE 64
-
-/* Port string buffer - for port number conversion */
-#define RTSP_PORT_STRING_SIZE 16
-
-/* Header parsing buffer - for individual header values */
-#define RTSP_HEADER_PREFIX_SIZE 64
 
 /* ========== RTSP MESSAGE TYPES ========== */
 
@@ -105,8 +102,7 @@ typedef enum {
   RTSP_STATE_SENDING_TEARDOWN,  /* Sending TEARDOWN request */
   RTSP_STATE_AWAITING_TEARDOWN, /* Waiting for TEARDOWN response */
   RTSP_STATE_TEARDOWN_COMPLETE, /* TEARDOWN complete, ready to close */
-  RTSP_STATE_PAUSED,
-  RTSP_STATE_ERROR
+  RTSP_STATE_ERROR              /* Reported to the client status only; cleanup follows at once */
 } rtsp_state_t;
 
 /* Transport mode types */
@@ -141,15 +137,10 @@ typedef struct {
   int server_port;                         /* RTSP server port */
   char server_path[RTSP_SERVER_PATH_SIZE]; /* RTSP path with query string */
 
-  /* Dual-stack async connect state (sequential candidate fallback).
-   * connect_results owns the getaddrinfo list; connect_next points to the
-   * next untried candidate. */
-  struct addrinfo *connect_results;
-  struct addrinfo *connect_next;
-  int connect_last_errno;
-  int upstream_family; /* Address family of the connected/connecting upstream
-                          (AF_INET / AF_INET6) */
-  int redirect_count;  /* Number of redirects followed */
+  upstream_connect_t connect; /* Addresses left to try for the control connection */
+  int upstream_family;        /* Address family of the connected/connecting upstream
+                                 (AF_INET / AF_INET6) */
+  int redirect_count;         /* Number of redirects followed */
   char r2h_start[RTSP_TIME_STRING_SIZE];
   char playseek_range_start[RTSP_TIME_STRING_SIZE];
   int use_playseek_range;
@@ -204,24 +195,20 @@ typedef struct {
   int rtp_channel;  /* RTP interleaved channel (usually 0) */
   int rtcp_channel; /* RTCP interleaved channel (usually 1) */
 
-  /* RTP/UDP transport info (preserved for future use) */
-  int rtp_socket;                                 /* Local RTP receiving socket */
-  int rtcp_socket;                                /* Local RTCP receiving socket */
-  int local_rtp_port;                             /* Local RTP port */
-  int local_rtcp_port;                            /* Local RTCP port */
-  int server_rtp_port;                            /* Server RTP port */
-  int server_rtcp_port;                           /* Server RTCP port */
-  char server_source_addr[RTSP_SERVER_HOST_SIZE]; /* Server UDP source address
-                                                     for NAT traversal */
+  /* RTP/UDP transport info */
+  int rtp_socket;                            /* Local RTP receiving socket */
+  int rtcp_socket;                           /* Local RTCP receiving socket */
+  int local_rtp_port;                        /* Local RTP port */
+  int local_rtcp_port;                       /* Local RTCP port */
+  int server_rtp_port;                       /* Server RTP port */
+  int server_rtcp_port;                      /* Server RTCP port */
+  resolver_t media_source_resolver;          /* Lookup of the Transport source= host */
+  struct sockaddr_storage media_source_addr; /* Where the server sends media from */
+  socklen_t media_source_addr_len;           /* 0 if the server did not say */
 
   /* STUN NAT traversal state */
   stun_state_t stun; /* STUN state for discovering mapped UDP port */
 
-  /* Statistics */
-  uint64_t packets_dropped; /* Packets dropped due to backpressure */
-
-  /* Cleanup state */
-  int cleanup_done;         /* Flag: cleanup has been completed */
   int first_media_received; /* Flag: first media packet received in PLAYING */
 
   /* Non-blocking I/O state */
@@ -229,6 +216,7 @@ typedef struct {
   size_t pending_request_len;                     /* Total length of pending request */
   size_t pending_request_sent;                    /* Bytes already sent */
   size_t response_buffer_pos;                     /* Current position in response buffer */
+  size_t interleaved_skip;                        /* Bytes of an oversized interleaved frame still to discard */
   int awaiting_response;                          /* Flag: waiting for response */
 
   /* Keepalive tracking */
@@ -239,12 +227,7 @@ typedef struct {
   int use_get_parameter;           /* Use GET_PARAMETER for keepalive (1), fallback to
                                       OPTIONS (0) */
 
-  /* Teardown and cleanup state */
-  int teardown_requested;             /* Flag: TEARDOWN has been requested (cleanup
-                                         initiated) */
-  int teardown_reconnect_done;        /* Flag: Already attempted reconnect for TEARDOWN
-                                       */
-  rtsp_state_t state_before_teardown; /* State before TEARDOWN was initiated */
+  int teardown_requested; /* TEARDOWN is under way; media is no longer forwarded */
 
   /* Per-service upstream interface override (resolved at init, non-owning) */
   const char *upstream_ifname;
@@ -271,16 +254,11 @@ void rtsp_session_init(rtsp_session_t *session);
  * Parses RTSP URL components (host, port, path).
  * Seek parameter handling is done by service_resolve_upstream_url() before
  * calling this function.
- * @param session RTSP session to populate
+ * Credentials already in the session are kept when the URL has none.
  * @param rtsp_url Full RTSP URL (rtsp://host:port/path), already resolved
- * @param fallback_username Optional username to reuse when URL lacks
- * credentials
- * @param fallback_password Optional password to reuse when URL lacks
- * credentials
  * @return 0 on success, -1 on error
  */
-int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url, const char *fallback_username,
-                          const char *fallback_password);
+int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url);
 
 /**
  * Connect to RTSP server (non-blocking)
@@ -288,6 +266,15 @@ int rtsp_parse_server_url(rtsp_session_t *session, const char *rtsp_url, const c
  * @return 0 on success (connection in progress), -1 on error
  */
 int rtsp_connect(rtsp_session_t *session);
+
+/** @return non-zero if fd belongs to one of the session's host name lookups */
+int rtsp_is_resolver_fd(const rtsp_session_t *session, int fd);
+
+/**
+ * Continue what was waiting for a host name lookup
+ * @return 0 on success, -1 if the session failed and must be closed
+ */
+int rtsp_handle_resolver_event(rtsp_session_t *session, int fd);
 
 /**
  * Handle socket events (readable/writable) for async I/O state machine
@@ -302,15 +289,6 @@ int rtsp_connect(rtsp_session_t *session);
  *   -2: Duration query completed (r2h-duration request)
  */
 int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events);
-
-/**
- * Handle TCP interleaved RTP data and forward to HTTP client via connection
- * output buffer
- * @param session RTSP session
- * @param conn Connection object for output buffering
- * @return Number of bytes forwarded, -1 on error
- */
-int rtsp_handle_tcp_interleaved_data(rtsp_session_t *session, struct connection_s *conn);
 
 /**
  * Handle UDP RTP data and forward to HTTP client via connection output buffer
@@ -333,28 +311,10 @@ int rtsp_session_cleanup(rtsp_session_t *session);
 void rtsp_force_cleanup(rtsp_session_t *session);
 
 /**
- * Schedule an RTSP OPTIONS keepalive request if the session is idle.
- * @param session RTSP session
- * @return 0 on success, -1 if keepalive could not be queued
- */
-int rtsp_send_keepalive(rtsp_session_t *session);
-
-/**
- * Advance the RTSP state machine to the next state.
- * Called after receiving a response or when STUN completes.
- * @param session RTSP session
- * @return Return values:
- *    0: Success, state machine advanced
- *   -1: Error (protocol error, failed to prepare request)
- *   -2: Graceful TEARDOWN completed (not an error, cleanup should proceed)
- */
-int rtsp_state_machine_advance(rtsp_session_t *session);
-
-/**
- * Periodic tick for RTSP session (STUN timeout, keepalive, max-pause guard)
+ * Periodic tick for RTSP session (state timeouts, STUN retries, keepalive)
  * @param session RTSP session
  * @param now Current timestamp in milliseconds
- * @return 0 on success, -1 if session must be closed (e.g. paused too long)
+ * @return 0 on success, -1 if the session timed out or failed and must be closed
  */
 int rtsp_session_tick(rtsp_session_t *session, int64_t now);
 

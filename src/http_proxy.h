@@ -2,12 +2,12 @@
 #define __HTTP_PROXY_H__
 
 #include "http_chunked_decoder.h"
+#include "upstream_connect.h"
 #include <stdint.h>
 #include <sys/types.h>
 
 /* Forward declarations */
 struct connection_s;
-struct addrinfo;
 
 /* ========== HTTP PROXY BUFFER SIZE CONFIGURATION ========== */
 
@@ -63,12 +63,7 @@ typedef struct {
   int target_port;
   char target_path[HTTP_PROXY_PATH_SIZE];
 
-  /* Dual-stack async connect state (sequential candidate fallback).
-   * connect_results owns the getaddrinfo list; connect_next points to the
-   * next untried candidate. */
-  struct addrinfo *connect_results;
-  struct addrinfo *connect_next;
-  int connect_last_errno;
+  upstream_connect_t connect; /* Addresses left to try */
 
   /* Request method from client (GET, POST, PUT, DELETE, etc.) */
   char method[16];
@@ -78,8 +73,6 @@ typedef struct {
   char response_content_type[HTTP_PROXY_CONTENT_TYPE_SIZE]; /* Content-Type */
   ssize_t content_length;                                   /* Content-Length (-1 if chunked or unknown) */
   ssize_t bytes_received;                                   /* Bytes of body received so far */
-  int headers_received;                                     /* Flag: headers fully received */
-  int headers_forwarded;                                    /* Flag: headers forwarded to client */
   int transfer_encoding_seen;                               /* Upstream sent Transfer-Encoding */
   int response_is_chunked;                                  /* Final supported transfer coding is chunked */
   int unsupported_transfer_coding;                          /* Transfer-Encoding includes unsupported coding */
@@ -127,10 +120,7 @@ typedef struct {
   const char *upstream_ifname;
 
   /* Flow control state */
-  int upstream_paused; /* 1 = upstream POLLER_IN currently un-armed due to client backpressure */
-
-  /* Cleanup state */
-  int cleanup_done; /* Flag: cleanup has been completed */
+  int upstream_paused; /* 1 = upstream recv currently suspended due to client backpressure */
 } http_proxy_session_t;
 
 /* ========== FUNCTION PROTOTYPES ========== */
@@ -191,6 +181,13 @@ void http_proxy_set_request_headers(http_proxy_session_t *session, const char *h
  * @return 0 on success (connection in progress), -1 on error
  */
 int http_proxy_connect(http_proxy_session_t *session);
+
+/**
+ * Continue connecting once the upstream host has been looked up. Call for
+ * events on the descriptor of session->connect.resolver.
+ * @return 0 on success, -1 on error
+ */
+int http_proxy_handle_resolver_event(http_proxy_session_t *session);
 
 /**
  * Handle socket events (readable/writable) for async I/O state machine

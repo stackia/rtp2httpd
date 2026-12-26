@@ -12,7 +12,7 @@ import pytest
 from helpers import (
     MockRTSPServer,
     R2HProcess,
-    build_preload_library,
+    build_preload_env,
     build_single_service_config,
     find_free_port,
     http_get,
@@ -281,7 +281,7 @@ def test_status_logs_remain_incremental_and_clearable(r2h_binary):
 @pytest.fixture
 def process_faults(tmp_path, monkeypatch):
     """Preload e2e/process_faults.c into daemons started by the test and enable the given fault."""
-    environment = build_preload_library(tmp_path, "process_faults")
+    environment = build_preload_env(tmp_path, "process_faults")
 
     def enable(name: str, value: int) -> None:
         for key, path in environment.items():
