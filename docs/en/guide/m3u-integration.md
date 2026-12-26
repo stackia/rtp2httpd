@@ -98,7 +98,7 @@ http://192.168.1.1:5140/Internal-HLS-Source
 ```
 
 > [!NOTE]
-> - EPG URL has been converted to rtp2httpd proxy address
+> - EPG URL has been converted to rtp2httpd proxy address. An external M3U fetched over HTTP/HTTPS can only use an `http://` or `https://` EPG URL; inline M3U and local M3U files can also use `file://`
 > - CCTV-1 and CCTV-2 URLs have been converted to rtp2httpd proxy addresses
 > - CCTV-1's catchup-source has also been converted, preserving dynamic placeholders
 > - The HLS source's HTTP URL is also converted to an rtp2httpd proxy address, so internal HLS sources can be exposed through rtp2httpd
