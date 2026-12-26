@@ -1,11 +1,9 @@
 #include "rtp.h"
 #include "connection.h"
+#include "rtp_fec.h"
 #include "utils.h"
 #include <stdint.h>
 #include <string.h>
-
-#define FEC_PAYLOAD_TYPE_1 127
-#define FEC_PAYLOAD_TYPE_2 97
 
 int rtp_get_payload(uint8_t *buf, int recv_len, uint8_t **payload, int *size, uint16_t *seqn) {
   int payloadstart, payloadlength;
@@ -18,7 +16,7 @@ int rtp_get_payload(uint8_t *buf, int recv_len, uint8_t **payload, int *size, ui
 
     /* Extract and check payload type */
     payload_type = buf[1] & 0x7F;
-    if (unlikely(payload_type == FEC_PAYLOAD_TYPE_1 || payload_type == FEC_PAYLOAD_TYPE_2)) {
+    if (unlikely(fec_is_payload_type(payload_type))) {
       /* FEC packet detected - return special code for caller to handle */
       *payload = buf;
       *size = recv_len;

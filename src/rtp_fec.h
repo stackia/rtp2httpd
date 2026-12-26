@@ -2,7 +2,8 @@
  * RTP Forward Error Correction (FEC) Module
  *
  * Handles FEC packet reception, group management, and packet recovery
- * for RTP streams that use Reed-Solomon FEC on a separate multicast port.
+ * for RTP streams that use Reed-Solomon FEC, on a separate multicast port or
+ * mixed into the media port.
  */
 
 #ifndef RTP_FEC_H
@@ -14,6 +15,14 @@
 
 /* Maximum number of FEC groups to track per stream */
 #define FEC_MAX_GROUPS 32
+
+/* RTP payload types that carry FEC parity instead of media */
+#define FEC_PAYLOAD_TYPE_1 127
+#define FEC_PAYLOAD_TYPE_2 97
+
+static inline int fec_is_payload_type(uint8_t payload_type) {
+  return payload_type == FEC_PAYLOAD_TYPE_1 || payload_type == FEC_PAYLOAD_TYPE_2;
+}
 
 /**
  * FEC packet header structure (12 bytes after RTP header stripping)
@@ -60,11 +69,9 @@ typedef struct rtp_reorder_s rtp_reorder_t;
  */
 typedef struct fec_context_s {
   int initialized;     /* Flag: context has been initialized */
-  int sock;            /* FEC multicast socket (-1 if disabled) */
   uint16_t fec_port;   /* FEC multicast port */
   uint8_t fec_active;  /* 1 if FEC packets have been received */
   fec_group_t *groups; /* Allocated when the first non-expired FEC group arrives */
-  int group_count;     /* Number of active groups */
 
   /* min_end_seq caching for efficient expired group detection */
   uint16_t min_end_seq;      /* Minimum end_seq among active groups */
@@ -94,9 +101,30 @@ void fec_init(fec_context_t *ctx, uint16_t fec_port, rtp_reorder_t *reorder);
  * Cleanup FEC context and free all resources
  *
  * @param ctx FEC context to cleanup
- * @param epoll_fd Epoll file descriptor for socket cleanup (-1 if not needed)
  */
-void fec_cleanup(fec_context_t *ctx, int epoll_fd);
+void fec_cleanup(fec_context_t *ctx);
+
+/**
+ * Check whether a packet is well-formed FEC parity
+ *
+ * The payload type alone is not proof: dynamic types can carry anything.
+ *
+ * @param data Packet data (including RTP header)
+ * @param len Packet length
+ * @return 1 if valid, 0 otherwise
+ */
+int fec_packet_is_valid(const uint8_t *data, int len);
+
+/**
+ * Start using FEC found on the media port
+ *
+ * Widens the reorder window, because a group can only be recovered while all
+ * of its packets fit in it. Called again for every FEC packet, so a widening
+ * that failed for lack of memory is retried.
+ *
+ * @param ctx FEC context
+ */
+void fec_activate(fec_context_t *ctx);
 
 /**
  * Process a received FEC packet

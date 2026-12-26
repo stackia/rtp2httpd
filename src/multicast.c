@@ -597,6 +597,10 @@ int mcast_session_join(mcast_session_t *session, stream_context_t *ctx) {
     mcast_sources = source;
   } else {
     logger(LOG_DEBUG, "Multicast: Reusing shared source (fd=%d)", source->sock);
+    /* Without a FEC port, output is only unshared after in-band FEC was seen.
+     * Retain packets for recovery now instead of from the next FEC packet. */
+    if (!source->shared_output && service->fec_port == 0)
+      fec_activate(&ctx->fec);
   }
 
   /* A newly attached viewer starts after the current batch, not with bytes
@@ -692,31 +696,20 @@ static int mcast_source_append(void *arg, buffer_ref_t *packet) {
 }
 
 /* In-band FEC can appear even without a configured FEC port. Transfer the
- * current reorder window to each viewer before resuming its private FEC path. */
+ * current reorder window to each viewer before resuming its private FEC path;
+ * delivering the FEC packet to the viewers then widens their windows. */
 static void mcast_source_enable_private_fec(mcast_source_t *source) {
+  logger(LOG_INFO, "Multicast: FEC found on the media port, switching %u subscriber(s) to private recovery (fd=%d)",
+         source->refs, source->sock);
   mcast_source_flush(source);
   source->shared_output = 0;
   for (mcast_session_t *session = source->subscribers; session; session = session->next) {
     session->ctx->reorder.quiet = 0;
     if (!session->batched)
       continue;
-    rtp_reorder_t *r = &session->ctx->reorder;
-    rtp_reorder_cleanup(r);
-    if (rtp_reorder_init(r, 0) < 0) {
+    rtp_reorder_cleanup(&session->ctx->reorder);
+    if (rtp_reorder_clone(&session->ctx->reorder, &source->reorder) < 0)
       session->failed = 1;
-    } else {
-      r->base_seq = source->reorder.base_seq;
-      r->phase = source->reorder.phase;
-      r->count = source->reorder.count;
-      for (int i = 0; i < r->window_size; i++) {
-        r->seq[i] = source->reorder.seq[i];
-        if (source->reorder.slots[i]) {
-          r->slots[i] = buffer_ref_view(source->reorder.slots[i]);
-          if (!r->slots[i])
-            session->failed = 1;
-        }
-      }
-    }
     session->batched = 0;
     session->packet_next = source->packet_subscribers;
     source->packet_subscribers = session;
@@ -789,7 +782,7 @@ static void mcast_source_process_packet(mcast_source_t *source, buffer_ref_t *pa
     int payload_len = 0;
     uint16_t seq = 0;
     int packet_type = source->shared_output ? rtp_get_payload(data, (int)len, &payload, &payload_len, &seq) : -1;
-    if (packet_type == 2)
+    if (packet_type == 2 && fec_packet_is_valid(data, (int)len))
       mcast_source_enable_private_fec(source);
     for (mcast_session_t *subscriber = source->packet_subscribers; subscriber; subscriber = subscriber->packet_next)
       mcast_deliver_packet(subscriber, packet);

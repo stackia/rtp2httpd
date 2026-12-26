@@ -384,19 +384,6 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
     return mcast_session_handle_event(&ctx->mcast, fd, now);
   }
 
-  /* Process FEC socket events - drain all available packets for
-   * edge-triggered pollers (epoll EPOLLET / kqueue EV_CLEAR). */
-  if (ctx->fec.initialized && ctx->fec.sock >= 0 && fd == ctx->fec.sock) {
-    for (;;) {
-      uint8_t fec_buf[BUFFER_POOL_BUFFER_SIZE];
-      int fec_len = recv(ctx->fec.sock, fec_buf, sizeof(fec_buf), 0);
-      if (fec_len <= 0)
-        break;
-      fec_process_packet(&ctx->fec, fec_buf, fec_len);
-    }
-    return 0;
-  }
-
   /* Process RTSP socket events */
   if ((ctx->rtsp && ctx->rtsp->initialized) && ctx->rtsp->socket >= 0 && fd == ctx->rtsp->socket) {
     /* Handle RTSP socket events (handshake and RTP data in PLAYING state) */
@@ -751,8 +738,8 @@ int stream_context_cleanup(stream_context_t *ctx) {
   /* Clean up RTSP session - this may initiate async TEARDOWN */
   int rtsp_async = rtsp_session_cleanup(ctx->rtsp);
 
-  /* Clean up FEC context (fec_cleanup owns the socket cleanup) */
-  fec_cleanup(&ctx->fec, ctx->epoll_fd);
+  /* Clean up FEC context */
+  fec_cleanup(&ctx->fec);
 
   /* Clean up RTP reorder context */
   rtp_reorder_cleanup(&ctx->reorder);

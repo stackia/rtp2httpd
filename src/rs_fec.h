@@ -9,23 +9,14 @@
 
 #include <stdint.h>
 
-#define SWAP(a, b)                                                                                                     \
-  {                                                                                                                    \
-    int temp = (a);                                                                                                    \
-    (a) = (b);                                                                                                         \
-    (b) = temp;                                                                                                        \
-  }
+/* Largest k that GF(256) can decode */
+#define RS_FEC_MAX_DATA 255
 
 typedef struct rs_fec_s {
   int k, m;           /* parameters of the code */
   uint8_t **en_GM;    /* generator matrix */
   uint8_t *en_GM_buf; /* contiguous buffer for en_GM */
 } rs_fec_t;
-
-/**
- * Initialize RS FEC tables (called automatically by rs_fec_new)
- */
-void rs_fec_init(void);
 
 /**
  * Create a new RS FEC decoder
