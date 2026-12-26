@@ -452,7 +452,7 @@ int stream_handle_fd_event(stream_context_t *ctx, int fd, uint32_t events, int64
 
 static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, int status_index, int metadata_probe) {
   seek_parse_result_t seek_parse_result;
-  const char *resolved_seek_param_name = service->seek_param_name;
+  const char *resolved_seek_param_name = service->seek.param_name;
   char resolved_rtsp_url[2048];
 
   ctx->rtsp = calloc(1, sizeof(*ctx->rtsp));
@@ -470,14 +470,7 @@ static int stream_init_rtsp_control(stream_context_t *ctx, service_t *service, i
     return -1;
   }
 
-  if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                               service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
-                               service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
-                               service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
-                               &seek_parse_result) != 0) {
-    logger(LOG_ERROR, "RTSP: Failed to parse seek parameters");
-    return -1;
-  }
+  service_parse_seek_value(&service->seek, service->user_agent, &seek_parse_result);
 
   if (service_format_recent_seek_range(&seek_parse_result, ctx->rtsp->playseek_range_start,
                                        sizeof(ctx->rtsp->playseek_range_start)) > 0) {
@@ -554,22 +547,15 @@ int stream_context_init_for_worker(stream_context_t *ctx, connection_t *conn, se
       return -1;
     }
 
-    if (service_parse_seek_value(service->seek_param_value, service->seek_begin_offset_seconds,
-                                 service->seek_end_offset_seconds, service->user_agent, service->seek_tz_explicit,
-                                 service->seek_tz_offset_seconds, service->seek_mode, service->seek_mode_tz_explicit,
-                                 service->seek_mode_tz_offset_seconds, service->seek_mode_window_seconds,
-                                 &seek_parse_result) != 0) {
-      logger(LOG_ERROR, "HTTP Proxy: Failed to parse seek parameters");
-      return -1;
-    }
+    service_parse_seek_value(&service->seek, service->user_agent, &seek_parse_result);
 
     /* Once this request has settled the seek time zone, times an upstream puts
      * into a redirect Location are UTC; mark rewritten Locations accordingly. */
-    ctx->http_proxy->seek_tz_resolved = service->seek_tz_explicit || seek_parse_result.tz_applied;
+    ctx->http_proxy->seek_tz_resolved = service->seek.tz_explicit || seek_parse_result.tz_applied;
 
     /* Build proxy URL with template substitution or seek param append */
     char proxy_url[2048];
-    if (service_resolve_upstream_url(service->http_url, service->seek_param_name, &seek_parse_result, proxy_url,
+    if (service_resolve_upstream_url(service->http_url, service->seek.param_name, &seek_parse_result, proxy_url,
                                      sizeof(proxy_url)) < 0) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to resolve upstream URL");
       return -1;
