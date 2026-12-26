@@ -28,7 +28,13 @@ import {
   HEVCDecoderConfigurationRecord,
 } from "./h265";
 import H265Parser from "./h265-parser";
-import { MP3Data } from "./mp3";
+import {
+  findMpegAudioFrame,
+  MAX_FRAME_SEARCH_BYTES,
+  type MpegAudioFrame,
+  OBJECT_TYPE_LAYER_2,
+  parseMpegAudioFrame,
+} from "./mp3";
 import type { MPEG4AudioObjectTypes, MPEG4SamplingFrequencyIndex } from "./mpeg4-audio";
 import {
   PAT,
@@ -110,7 +116,7 @@ type AudioData =
     }
   | {
       codec: "mp3";
-      data: MP3Data;
+      data: MpegAudioFrame;
     };
 
 const VIDEO_PID_KEYS: readonly CommonPidKey[] = ["h264", "h265"];
@@ -128,84 +134,6 @@ export type OnPcrCallback = (pcrBase: number, bytePosition: number, discontinuit
  * mispaired field after packet loss or alternating pulldown flags do not flip it back and forth.
  */
 const FIELD_ORDER_CHANGE_PICTURES = 8;
-
-const MPEG_AUDIO_SAMPLE_RATES = [
-  [11025, 12000, 8000],
-  [0, 0, 0],
-  [22050, 24000, 16000],
-  [44100, 48000, 32000],
-];
-const MPEG1_AUDIO_BITRATES = [
-  [],
-  [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0],
-  [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0],
-  [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0],
-];
-const MPEG2_AUDIO_BITRATES = [
-  [],
-  [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
-  [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0],
-  [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0],
-];
-
-interface MpegAudioHeader {
-  version: number;
-  layer: number;
-  objectType: number;
-  sampleRate: number;
-  channelCount: number;
-  frameBytes: number;
-}
-
-/** Parse a complete MPEG audio frame header at `offset`, or return null when it is not one. */
-function parseMpegAudioHeader(data: Uint8Array, offset: number): MpegAudioHeader | null {
-  if (offset + 4 > data.length || data[offset] !== 0xff || (data[offset + 1] & 0xe0) !== 0xe0) {
-    return null;
-  }
-  const version = (data[offset + 1] >>> 3) & 0x03;
-  const layer = (data[offset + 1] & 0x06) >> 1;
-  const bitrateIndex = (data[offset + 2] >>> 4) & 0x0f;
-  const sampleRateIndex = (data[offset + 2] & 0x0c) >>> 2;
-  const sampleRate = MPEG_AUDIO_SAMPLE_RATES[version]?.[sampleRateIndex];
-  if (version === 1 || layer === 0 || bitrateIndex === 0 || bitrateIndex === 15 || !sampleRate) {
-    return null;
-  }
-  const bitrate = (version === 3 ? MPEG1_AUDIO_BITRATES : MPEG2_AUDIO_BITRATES)[layer][bitrateIndex] * 1000;
-  const padding = (data[offset + 2] >>> 1) & 1;
-  const frameBytes =
-    layer === 3
-      ? (Math.floor((12 * bitrate) / sampleRate) + padding) * 4
-      : Math.floor(((layer === 1 && version !== 3 ? 72 : 144) * bitrate) / sampleRate) + padding;
-  const objectType = layer === 3 ? 32 : layer === 2 ? 33 : 34;
-  return {
-    version,
-    layer,
-    objectType,
-    sampleRate,
-    channelCount: data[offset + 3] >>> 6 === 3 ? 1 : 2,
-    frameBytes,
-  };
-}
-
-/** Find the first Layer II frame whose following header lines up, even inside a mid-frame PES payload. */
-function findMp2Header(data: Uint8Array): MpegAudioHeader | null {
-  for (let offset = 0; offset + 4 <= data.length; offset++) {
-    const header = parseMpegAudioHeader(data, offset);
-    if (header?.objectType !== 33) {
-      continue;
-    }
-    const next = parseMpegAudioHeader(data, offset + header.frameBytes);
-    if (
-      next &&
-      next.version === header.version &&
-      next.layer === header.layer &&
-      next.sampleRate === header.sampleRate
-    ) {
-      return header;
-    }
-  }
-  return null;
-}
 
 class TSDemuxer {
   private readonly TAG: string = "TSDemuxer";
@@ -274,7 +202,8 @@ class TSDemuxer {
   private loas_previous_frame: LOASAACFrame | null = null;
 
   private transcoded_audio_codec_: "mp2" | null = null;
-  private audio_drop_until_sync_ = false;
+  /** End of the MPEG audio received so far in which no frame could be identified. */
+  private mpeg_audio_unidentified_: Uint8Array | null = null;
   private drop_video_until_keyframe_ = true;
   /** H.264 parameter sets by id, for reading slice headers. */
   private h264_sps_ = new Map<number, H264Sps>();
@@ -543,7 +472,7 @@ class TSDemuxer {
     this.ac3_last_incomplete_data_ = null;
     this.eac3_last_incomplete_data_ = null;
     this.loas_previous_frame = null;
-    this.audio_drop_until_sync_ = true;
+    this.mpeg_audio_unidentified_ = null;
   }
 
   private clearAudioTrack(): void {
@@ -1698,9 +1627,6 @@ class TSDemuxer {
     let last_sample_pts_ms: number | undefined;
 
     aac_frame = adts_parser.readNextAACFrame();
-    if (aac_frame != null) {
-      this.audio_drop_until_sync_ = false;
-    }
     while (aac_frame != null) {
       ref_sample_duration = (1024 / aac_frame.sampling_frequency) * 1000;
       const audio_sample = {
@@ -1799,9 +1725,6 @@ class TSDemuxer {
     let last_sample_pts_ms: number | undefined;
 
     aac_frame = loas_parser.readNextAACFrame(this.loas_previous_frame ?? undefined);
-    if (aac_frame != null) {
-      this.audio_drop_until_sync_ = false;
-    }
     while (aac_frame != null) {
       this.loas_previous_frame = aac_frame;
       ref_sample_duration = (1024 / aac_frame.sampling_frequency) * 1000;
@@ -1928,9 +1851,6 @@ class TSDemuxer {
     let last_sample_pts_ms: number | undefined;
 
     ac3_frame = adts_parser.readNextAC3Frame();
-    if (ac3_frame != null) {
-      this.audio_drop_until_sync_ = false;
-    }
     while (ac3_frame != null) {
       ref_sample_duration = (1536 / ac3_frame.sampling_frequency) * 1000;
       const audio_sample = {
@@ -2029,9 +1949,6 @@ class TSDemuxer {
     let last_sample_pts_ms: number | undefined;
 
     eac3_frame = adts_parser.readNextEAC3Frame();
-    if (eac3_frame != null) {
-      this.audio_drop_until_sync_ = false;
-    }
     while (eac3_frame != null) {
       ref_sample_duration = ((256 * eac3_frame.num_blks) / eac3_frame.sampling_frequency) * 1000;
       const audio_sample = {
@@ -2086,126 +2003,33 @@ class TSDemuxer {
       return;
     }
 
-    const _mpegAudioV10SampleRateTable = [44100, 48000, 32000, 0];
-    const _mpegAudioV20SampleRateTable = [22050, 24000, 16000, 0];
-    const _mpegAudioV25SampleRateTable = [11025, 12000, 8000, 0];
+    // A payload may start mid-frame. A confirmed frame anywhere in it is more
+    // reliable than a header at its start, which can be a chance match.
+    const confirmed = findMpegAudioFrame(data);
+    const frame = confirmed ?? parseMpegAudioFrame(data, 0);
+    const identified = frame ?? this.findMpegAudioFrameAcrossPayloads(data);
 
-    const ver = (data[1] >>> 3) & 0x03;
-    const layer = (data[1] & 0x06) >> 1;
-    const sampling_freq_index = (data[2] & 0x0c) >>> 2;
-    const channel_mode = (data[3] >>> 6) & 0x03;
-    const channel_count = channel_mode !== 3 ? 2 : 1;
-
-    let sample_rate = 0;
-    let object_type = 34; // Layer-3, listed in MPEG-4 Audio Object Types
-
-    switch (ver) {
-      case 0: // MPEG 2.5
-        sample_rate = _mpegAudioV25SampleRateTable[sampling_freq_index];
-        break;
-      case 2: // MPEG 2
-        sample_rate = _mpegAudioV20SampleRateTable[sampling_freq_index];
-        break;
-      case 3: // MPEG 1
-        sample_rate = _mpegAudioV10SampleRateTable[sampling_freq_index];
-        break;
-    }
-
-    switch (layer) {
-      case 1: // Layer 3
-        object_type = 34;
-        break;
-      case 2: // Layer 2
-        object_type = 33;
-        break;
-      case 3: // Layer 1
-        object_type = 32;
-        break;
-    }
-
-    const transcode_active = this.transcoded_audio_codec_ === "mp2";
-    // A PES payload can begin mid-frame. The WASM decoder scans to the next
-    // frame, so MP2 must not wait for a PES that happens to start on one.
-    const mp2_header = this.onRawAudioData ? findMp2Header(data) : null;
-    if (this.onRawAudioData && (transcode_active || mp2_header)) {
-      this.audio_drop_until_sync_ = false;
+    // MP2 is transcoded: divert the raw payload via callback. The WASM decoder
+    // finds the first frame itself and carries partial frames across payloads.
+    if (this.onRawAudioData && (this.transcoded_audio_codec_ || identified?.object_type === OBJECT_TYPE_LAYER_2)) {
+      // Once the format is known, a chance match must not change it.
+      const reliable = !this.transcoded_audio_codec_ || confirmed || frame?.size === data.length;
       if (!this.transcoded_audio_codec_) {
         this.transcoded_audio_codec_ = "mp2";
         Log.i(this.TAG, `MP2 audio detected, enabling transcoding`);
       }
-
-      if (mp2_header) {
-        // Announce the source format as soon as it is known
-        const mp3sample = new MP3Data();
-        mp3sample.object_type = mp2_header.objectType;
-        mp3sample.sample_rate = mp2_header.sampleRate;
-        mp3sample.channel_count = mp2_header.channelCount;
-        mp3sample.data = data;
-        const audio_sample = { codec: "mp3", data: mp3sample } as const;
-
-        if (this.audio_init_segment_dispatched_ === false) {
-          this.audio_metadata_ = {
-            codec: "mp3",
-            object_type: mp2_header.objectType,
-            sample_rate: mp2_header.sampleRate,
-            channel_count: mp2_header.channelCount,
-          };
-          this.dispatchAudioInitSegment(audio_sample);
-        } else if (this.detectAudioMetadataChange(audio_sample)) {
-          this.dispatchAudioMediaSegment();
-          this.audio_metadata_ = {
-            codec: "mp3",
-            object_type: mp2_header.objectType,
-            sample_rate: mp2_header.sampleRate,
-            channel_count: mp2_header.channelCount,
-          };
-          this.dispatchAudioInitSegment(audio_sample);
-        }
+      if (reliable && identified?.object_type === OBJECT_TYPE_LAYER_2) {
+        this.updateMpegAudioMetadata(identified);
       }
-
-      // The WASM decoder splits the payload into frames and carries partial
-      // frames across payloads.
       this.onRawAudioData({ codec: "mp2", data, pts: pts === undefined ? undefined : pts / this.timescale_ });
       return;
     }
 
-    // A payload may start mid-frame (frame straddling a PES boundary); header
-    // fields parsed from such payloads are garbage and must not drive metadata.
-    const sync_at_start = data.length >= 4 && data[0] === 0xff && (data[1] & 0xe0) === 0xe0;
-    if (this.audio_drop_until_sync_) {
-      if (!sync_at_start) {
-        return;
-      }
-      this.audio_drop_until_sync_ = false;
-    }
-    if (this.onRawAudioData && !sync_at_start) {
-      // Can't classify a non-MP2 payload that starts mid-frame; wait for an aligned one
+    // Other layers are passed through as whole payloads, which must start with a frame.
+    if (frame?.offset !== 0) {
       return;
     }
-
-    const sample = new MP3Data();
-    sample.object_type = object_type;
-    sample.sample_rate = sample_rate;
-    sample.channel_count = channel_count;
-    sample.data = data;
-    const audio_sample = {
-      codec: "mp3",
-      data: sample,
-    } as const;
-
-    if (this.audio_init_segment_dispatched_ === false) {
-      this.audio_metadata_ = {
-        codec: "mp3",
-        object_type,
-        sample_rate,
-        channel_count,
-      };
-      this.dispatchAudioInitSegment(audio_sample);
-    } else if (this.detectAudioMetadataChange(audio_sample)) {
-      // flush stashed frames before notify new config
-      this.dispatchAudioMediaSegment();
-      this.dispatchAudioInitSegment(audio_sample);
-    }
+    this.updateMpegAudioMetadata(frame);
 
     const mp3_sample = {
       unit: data,
@@ -2215,6 +2039,37 @@ class TSDemuxer {
     };
     this.audio_track_.samples.push(mp3_sample);
     this.audio_track_.length += data.byteLength;
+  }
+
+  /** Identify audio whose payloads are too short to hold a whole frame and the next header. */
+  private findMpegAudioFrameAcrossPayloads(data: Uint8Array): MpegAudioFrame | null {
+    if (this.transcoded_audio_codec_) {
+      return null;
+    }
+    const previous = this.mpeg_audio_unidentified_;
+    let joined = data;
+    if (previous) {
+      joined = new Uint8Array(previous.byteLength + data.byteLength);
+      joined.set(previous, 0);
+      joined.set(data, previous.byteLength);
+    }
+    const frame = previous && findMpegAudioFrame(joined);
+    this.mpeg_audio_unidentified_ = frame ? null : joined.slice(-MAX_FRAME_SEARCH_BYTES);
+    return frame;
+  }
+
+  private updateMpegAudioMetadata(frame: MpegAudioFrame): void {
+    const audio_sample = { codec: "mp3", data: frame } as const;
+    if (this.audio_init_segment_dispatched_) {
+      if (!this.detectAudioMetadataChange(audio_sample)) {
+        return;
+      }
+      // flush stashed frames before notify new config
+      this.dispatchAudioMediaSegment();
+    }
+    const { object_type, sample_rate, channel_count } = frame;
+    this.audio_metadata_ = { codec: "mp3", object_type, sample_rate, channel_count };
+    this.dispatchAudioInitSegment(audio_sample);
   }
 
   private detectAudioMetadataChange(sample: AudioData): boolean {
