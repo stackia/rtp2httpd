@@ -5,9 +5,8 @@
 #include "snapshot.h"
 #include "utils.h"
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 config_t config;
@@ -36,13 +35,15 @@ int connection_queue_file(connection_t *conn, int file_fd, off_t file_offset, si
   return -1;
 }
 
-int main(void) {
-  signal(SIGXFSZ, SIG_IGN);
-  struct rlimit limit;
-  assert(getrlimit(RLIMIT_FSIZE, &limit) == 0);
-  limit.rlim_cur = 4096;
-  assert(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+/* Replaces the libc function for this executable */
+int ftruncate(int fd, off_t length) {
+  (void)fd;
+  (void)length;
+  errno = EFBIG;
+  return -1;
+}
 
+int main(void) {
   snapshot_context_t snapshot;
   assert(snapshot_init(&snapshot) == -1);
   /* Take every descriptor number the failed setup may have given back. Cleanup
