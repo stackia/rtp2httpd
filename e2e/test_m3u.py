@@ -9,6 +9,7 @@ import gzip
 import os
 import tempfile
 import time
+from urllib.parse import unquote
 
 import pytest
 from helpers import (
@@ -1438,3 +1439,75 @@ class TestM3UQueryMerge:
                 r2h.stop()
         finally:
             rtsp.stop()
+
+
+# ---------------------------------------------------------------------------
+# Entries that do not fit the internal limits
+# ---------------------------------------------------------------------------
+
+
+class TestM3UOversizedEntries:
+    """Oversized names and URLs degrade without corrupting the playlist."""
+
+    @staticmethod
+    def _playlist(r2h_binary, *lines: str) -> str:
+        port = find_free_port()
+        path = write_temp_file("\n".join(["#EXTM3U", *lines, ""]).encode(), suffix=".m3u")
+        r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-m", "100", "-M", f"file://{path}"])
+        try:
+            r2h.start()
+            # Workers load the external playlist after startup
+            deadline = time.monotonic() + 5
+            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            while status != 200 and time.monotonic() < deadline:
+                time.sleep(0.05)
+                status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            assert status == 200
+            return body.decode()
+        finally:
+            r2h.stop()
+            os.unlink(path)
+
+    def test_unproxyable_long_url_is_preserved(self, r2h_binary):
+        """A proxy URL over the limit must not be written out truncated."""
+        name = "频道" * 40
+        url = "rtsp://10.0.0.1:554/live?token={" + "a" * 1500 + "}"
+        text = self._playlist(r2h_binary, f"#EXTINF:-1,{name}", url)
+        assert url in text.splitlines()
+
+    def test_group_title_truncated_on_character_boundary(self, r2h_binary):
+        """group-title + name over the limit keeps valid UTF-8 and the full name."""
+        text = self._playlist(r2h_binary, f'#EXTINF:-1 group-title="{"组" * 80}",{"名" * 40}', "rtp://239.1.1.1:5000")
+        proxy_path = unquote(text.splitlines()[-2].split("://", 1)[1].split("/", 1)[1], errors="strict")
+        group, name = proxy_path.split("/")
+        assert name == "名" * 40
+        assert group and set(group) == {"组"}
+
+    def test_name_filling_the_limit_drops_the_group(self, r2h_binary):
+        """A name leaving no room for the group is used on its own."""
+        name = "n" * 255
+        text = self._playlist(r2h_binary, f'#EXTINF:-1 group-title="Group",{name}', "rtp://239.1.1.1:5000")
+        assert text.splitlines()[-2].endswith(f"/{name}")
+
+
+@pytest.mark.parametrize("source", ["m3u", "epg"])
+def test_fetch_that_cannot_start_is_retried(r2h_binary, monkeypatch, source):
+    """Failing to launch the fetch tool counts as a failed fetch, not as success."""
+    monkeypatch.setenv("PATH", "/nonexistent")
+    port = find_free_port()
+    if source == "m3u":
+        config = f"[global]\nverbosity = 4\nexternal-m3u = http://127.0.0.1:1/list.m3u\n[bind]\n* {port}\n"
+    else:
+        config = (
+            f"[global]\nverbosity = 4\n[bind]\n* {port}\n[services]\n"
+            '#EXTM3U x-tvg-url="http://127.0.0.1:1/epg.xml"\n#EXTINF:-1,A\nrtp://239.1.1.1:5000\n'
+        )
+    r2h = R2HProcess(r2h_binary, port, config_content=config, capture_log=True)
+    try:
+        r2h.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and "(retry 1/8)" not in r2h.read_log():
+            time.sleep(0.1)
+        assert "will retry in 2 seconds (retry 1/8)" in r2h.read_log()
+    finally:
+        r2h.stop()

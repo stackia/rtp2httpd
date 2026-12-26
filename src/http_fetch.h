@@ -2,93 +2,74 @@
 #define __HTTP_FETCH_H__
 
 #include <stddef.h>
+#include <stdint.h>
+
+#define HTTP_FETCH_MAX_RETRY_COUNT 8
 
 /* Async HTTP fetch context (opaque) */
 typedef struct http_fetch_ctx_s http_fetch_ctx_t;
 
-/* Callback type for async HTTP fetch completion
- * ctx: fetch context
- * content: fetched content (caller must free), or NULL on error
- * content_size: size of fetched content in bytes (0 if content is NULL)
- * user_data: user-provided data passed to http_fetch_start_async
- */
-typedef void (*http_fetch_callback_t)(http_fetch_ctx_t *ctx, char *content, size_t content_size, void *user_data);
-
-/* Callback type for async HTTP fetch completion with file descriptor
- * (file-backed) ctx: fetch context fd: tmpfs file descriptor containing fetched
- * content (caller must close), or -1 on error content_size: size of fetched
- * content in bytes (0 if fd is -1) user_data: user-provided data passed to
- * http_fetch_start_async_fd
+/**
+ * Completion callback with the content in memory
  *
- * Note: The file is stored in tmpfs (/tmp) and remains open. The caller is
- * responsible for closing the file descriptor when done. The file will be
- * unlinked before this callback is called, so it will be automatically deleted
- * when all fds are closed.
+ * @param content NUL-terminated content (caller must free), or NULL on error
+ * @param content_size Size of content in bytes (0 on error)
+ * @param user_data User data passed to http_fetch_start_async
  */
-typedef void (*http_fetch_fd_callback_t)(http_fetch_ctx_t *ctx, int fd, size_t content_size, void *user_data);
+typedef void (*http_fetch_callback_t)(char *content, size_t content_size, void *user_data);
 
 /**
- * Start async fetch using popen and curl (supports HTTP(S) and file:// URLs)
- * This function starts a non-blocking HTTP(S) fetch using curl via popen.
- * The pipe is added to the provided epoll instance for async I/O.
- * For file:// URLs, the fetch completes synchronously and callback is invoked
- * immediately.
+ * Completion callback with the content as a file descriptor
+ *
+ * A downloaded file is unlinked once the callback returns, so its storage is
+ * released when the last descriptor is closed.
+ *
+ * @param fd Readable file descriptor (caller must close), or -1 on error
+ * @param content_size Size of the file in bytes (0 on error)
+ * @param user_data User data passed to http_fetch_start_async_fd
+ */
+typedef void (*http_fetch_fd_callback_t)(int fd, size_t content_size, void *user_data);
+
+/**
+ * Fetch a URL without blocking, using curl, uclient-fetch or wget.
+ *
+ * The callback is invoked exactly once. For file:// URLs, and for fetches that
+ * cannot be started, that happens before this function returns.
  *
  * @param url URL to fetch (http://, https://, or file://)
- * @param callback Function to call when fetch completes (required)
- * @param user_data User-provided data passed to callback (can be NULL)
- * @param epfd epoll file descriptor for async I/O (required)
- * @return Fetch context on success (HTTP(S)), NULL for file:// (immediate
- * completion) or error
+ * @param callback Completion callback
+ * @param user_data Passed to the callback
+ * @param epfd Poller the fetch is registered with
  */
-http_fetch_ctx_t *http_fetch_start_async(const char *url, http_fetch_callback_t callback, void *user_data, int epfd);
+void http_fetch_start_async(const char *url, http_fetch_callback_t callback, void *user_data, int epfd);
+
+/** Same as http_fetch_start_async(), delivering a file descriptor. */
+void http_fetch_start_async_fd(const char *url, http_fetch_fd_callback_t callback, void *user_data, int epfd);
 
 /**
- * Start async fetch using popen and curl (file descriptor callback,
- * supports file://) This function starts a non-blocking HTTP(S) fetch using
- * curl via popen. The pipe is added to the provided epoll instance for async
- * I/O. Upon completion, a tmpfs file descriptor is passed to the callback for
- * file transmission. For file:// URLs, the file is opened directly and
- * callback is invoked immediately.
+ * Schedule the next attempt after a failed fetch, backing off 2, 4, ... 256
+ * seconds. Once the attempts are used up the state is reset, leaving the next
+ * attempt to the regular update interval.
  *
- * @param url URL to fetch (http://, https://, or file://)
- * @param callback Function to call when fetch completes (required)
- * @param user_data User-provided data passed to callback (can be NULL)
- * @param epfd epoll file descriptor for async I/O (required)
- * @return Fetch context on success (HTTP(S)), NULL for file:// (immediate
- * completion) or error
+ * @param retry_count Retries scheduled so far (in/out)
+ * @param next_retry_time Monotonic time of the next attempt in ms, 0 if none
+ * @return Delay in seconds, or 0 if no retry was scheduled
  */
-http_fetch_ctx_t *http_fetch_start_async_fd(const char *url, http_fetch_fd_callback_t callback, void *user_data,
-                                            int epfd);
+int http_fetch_schedule_retry(int *retry_count, int64_t *next_retry_time);
 
 /**
- * Find HTTP fetch context by file descriptor
- * This is used by the epoll event loop to identify HTTP fetch events.
+ * Find the fetch that owns a file descriptor
  *
- * @param fd File descriptor from epoll event
- * @return Fetch context if fd belongs to an HTTP fetch, NULL otherwise
+ * @return Fetch context, or NULL if fd does not belong to a fetch
  */
 http_fetch_ctx_t *http_fetch_find_by_fd(int fd);
 
 /**
- * Handle epoll event for async HTTP fetch
- * This should be called when epoll reports an event on an HTTP fetch fd.
- * The function handles reading data, detecting completion, and invoking
- * callbacks.
+ * Handle a poller event on a fetch
  *
- * @param ctx Fetch context
- * @return 0 if more data expected, 1 if fetch completed, -1 on error
- *         Note: On completion or error, the context is automatically cleaned up
+ * @return 0 if more data is expected, 1 if the fetch completed, -1 if it
+ *         failed. The context is freed in the last two cases.
  */
 int http_fetch_handle_event(http_fetch_ctx_t *ctx);
-
-/**
- * Cancel and cleanup async HTTP fetch
- * This terminates the curl process, removes it from epoll, and frees resources.
- * The completion callback is invoked with NULL content to signal cancellation.
- *
- * @param ctx Fetch context to cancel
- */
-void http_fetch_cancel(http_fetch_ctx_t *ctx);
 
 #endif /* __HTTP_FETCH_H__ */

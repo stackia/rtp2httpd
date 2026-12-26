@@ -12,10 +12,6 @@
 /* Global EPG cache */
 static epg_cache_t epg_cache = {.data_fd = -1};
 
-/* Retry delays in seconds: 2, 4, 8, 16, 32, 64, 128, 256 */
-static const int retry_delays[] = {2, 4, 8, 16, 32, 64, 128, 256};
-#define EPG_MAX_RETRY_COUNT 8
-
 /* Detect gzip-compressed data via gzip magic number (0x1f 0x8b) */
 static int epg_fd_is_gzipped(int fd) {
   unsigned char magic[2];
@@ -30,83 +26,45 @@ static int epg_fd_is_gzipped(int fd) {
 /* Calculate MD5 hash of EPG data from file descriptor */
 static void calculate_epg_etag(int fd, size_t size) {
   MD5Context ctx;
-  uint8_t digest[16];
   uint8_t buffer[8192];
-  ssize_t bytes_read;
   size_t total_read = 0;
-  off_t original_offset;
 
-  /* Save original file offset */
-  original_offset = lseek(fd, 0, SEEK_CUR);
-  if (original_offset < 0) {
-    logger(LOG_WARN, "Failed to get current file offset for ETag calculation");
-    epg_cache.etag_valid = 0;
-    return;
-  }
-
-  /* Seek to beginning of file */
-  if (lseek(fd, 0, SEEK_SET) < 0) {
-    logger(LOG_WARN, "Failed to seek to beginning for ETag calculation");
-    epg_cache.etag_valid = 0;
-    return;
-  }
-
-  /* Calculate MD5 hash */
+  epg_cache.etag_valid = 0;
   md5Init(&ctx);
 
   while (total_read < size) {
-    size_t to_read = (size - total_read < sizeof(buffer)) ? (size - total_read) : sizeof(buffer);
-    bytes_read = read(fd, buffer, to_read);
+    size_t to_read = size - total_read < sizeof(buffer) ? size - total_read : sizeof(buffer);
+    ssize_t bytes_read = pread(fd, buffer, to_read, (off_t)total_read);
 
     if (bytes_read <= 0) {
       logger(LOG_WARN, "Failed to read EPG data for ETag calculation");
-      epg_cache.etag_valid = 0;
-      lseek(fd, original_offset, SEEK_SET);
       return;
     }
 
-    md5Update(&ctx, buffer, bytes_read);
-    total_read += bytes_read;
+    md5Update(&ctx, buffer, (size_t)bytes_read);
+    total_read += (size_t)bytes_read;
   }
 
   md5Finalize(&ctx);
-
-  /* Convert digest to hex string */
-  memcpy(digest, ctx.digest, 16);
-  md5_to_hex(digest, epg_cache.etag);
+  md5_to_hex(ctx.digest, epg_cache.etag);
   epg_cache.etag_valid = 1;
-
-  /* Restore original file offset */
-  lseek(fd, original_offset, SEEK_SET);
-
-  logger(LOG_DEBUG, "EPG ETag calculated: %s", epg_cache.etag);
 }
 
 /* Async fetch completion callback (fd-based) */
-static void epg_fetch_fd_callback(http_fetch_ctx_t *ctx, int fd, size_t content_size, void *user_data) {
-  (void)ctx;       /* Unused */
-  (void)user_data; /* Unused */
+static void epg_fetch_fd_callback(int fd, size_t content_size, void *user_data) {
+  (void)user_data;
 
   if (fd < 0) {
     epg_cache.fetch_error_count++;
 
-    /* Schedule retry if we haven't exceeded max retries */
-    if (epg_cache.retry_count < EPG_MAX_RETRY_COUNT) {
-      int64_t delay_ms = (int64_t)retry_delays[epg_cache.retry_count] * 1000;
-      epg_cache.next_retry_time = get_time_ms() + delay_ms;
-      logger(LOG_ERROR,
-             "EPG fetch failed (error count: %d), will retry in %d seconds "
-             "(retry %d/%d)",
-             epg_cache.fetch_error_count, retry_delays[epg_cache.retry_count], epg_cache.retry_count + 1,
-             EPG_MAX_RETRY_COUNT);
-      epg_cache.retry_count++;
+    int delay_sec = http_fetch_schedule_retry(&epg_cache.retry_count, &epg_cache.next_retry_time);
+    if (delay_sec > 0) {
+      logger(LOG_ERROR, "EPG fetch failed (error count: %d), will retry in %d seconds (retry %d/%d)",
+             epg_cache.fetch_error_count, delay_sec, epg_cache.retry_count, HTTP_FETCH_MAX_RETRY_COUNT);
     } else {
       logger(LOG_ERROR,
-             "EPG fetch failed (error count: %d), max retries (%d) exceeded, "
-             "will wait for next update interval",
-             epg_cache.fetch_error_count, EPG_MAX_RETRY_COUNT);
-      epg_cache.retry_count = 0;
-      epg_cache.next_retry_time = 0;
+             "EPG fetch failed (error count: %d), max retries (%d) exceeded, will wait for next update interval",
+             epg_cache.fetch_error_count, HTTP_FETCH_MAX_RETRY_COUNT);
     }
     return;
   }
@@ -243,8 +201,6 @@ int epg_set_url(const char *url) {
 }
 
 int epg_fetch_async(int epfd) {
-  http_fetch_ctx_t *fetch_ctx;
-
   /* Check if URL is set */
   if (!epg_cache.url) {
     logger(LOG_DEBUG, "No EPG URL configured, skipping async fetch");
@@ -258,21 +214,7 @@ int epg_fetch_async(int epfd) {
 
   logger(LOG_INFO, "Starting async EPG fetch from: %s", epg_cache.url);
 
-  /* Start async fetch with fd-based callback (file-backed)
-   * Note: file:// URLs complete synchronously and return NULL (callback already
-   * invoked) */
-  fetch_ctx = http_fetch_start_async_fd(epg_cache.url, epg_fetch_fd_callback, NULL, epfd);
-
-  /* NULL return value can mean:
-   * 1. file:// URL completed synchronously (callback already called) - SUCCESS
-   * 2. Error occurred (callback called with error) - also handled
-   * Non-NULL means HTTP(S) fetch started successfully and is in progress */
-  if (fetch_ctx) {
-    logger(LOG_DEBUG, "Async HTTP(S) fetch started, waiting for completion");
-  } else {
-    logger(LOG_DEBUG, "Fetch completed immediately (likely file:// URL)");
-  }
-
+  http_fetch_start_async_fd(epg_cache.url, epg_fetch_fd_callback, NULL, epfd);
   return 0;
 }
 
