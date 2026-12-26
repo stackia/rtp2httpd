@@ -308,40 +308,99 @@ describe("MPEG audio PES", () => {
     return packets;
   }
 
-  it.each([
-    ["an aligned", 0],
-    ["a mid-frame", 568],
-  ])("detects transcoded MP2 in %s PES payload", (_label, prefixBytes) => {
-    // MPEG-1 Layer II, 256 kbps, 48 kHz, stereo: 768 bytes per frame.
-    const frame = new Uint8Array(768);
-    frame.set([0xff, 0xfd, 0xc4, 0x00]);
-    const payload = new Uint8Array(prefixBytes + frame.byteLength * 3);
-    if (prefixBytes) {
-      payload.set(frame.subarray(200), 0);
-    }
-    for (let i = 0; i < 3; i++) {
-      payload.set(frame, prefixBytes + i * frame.byteLength);
-    }
+  /** Demux `payloads` as consecutive audio PES packets. */
+  function demuxAudio(payloads: Uint8Array[]) {
     const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
     const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x03, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
-    const packets = [pat, pmt, ...audioPackets(payload, 900000)];
     const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
-    demux.onError = vi.fn();
-    demux.onTrackMetadata = vi.fn();
+    const onError = vi.fn();
+    const metadata: unknown[] = [];
     const raw: { data: Uint8Array; pts: number | undefined }[] = [];
-    demux.onRawAudioData = (sample) => raw.push(sample);
-    demux.onDataAvailable = vi.fn();
+    let passedThrough = 0;
+    demux.onError = onError;
+    demux.onTrackMetadata = (_type, meta) => metadata.push(meta);
+    demux.onRawAudioData = ({ data, pts }) => raw.push({ data: data.slice(), pts });
+    demux.onDataAvailable = (track) => {
+      const audio = track as { samples: unknown[]; length: number };
+      passedThrough += audio.length;
+      audio.samples = [];
+      audio.length = 0;
+    };
+    const packets = [pat, pmt, ...payloads.flatMap((payload, i) => audioPackets(payload, 900000 + i * 9000))];
     demux.parseChunks(transport(packets, 188), 0);
     demux.flushPendingPESPackets();
     demux.flushSegmentBoundary();
+    expect(onError).not.toHaveBeenCalled();
+    return { metadata, raw, passedThrough };
+  }
 
-    expect(demux.onError).not.toHaveBeenCalled();
-    expect(demux.onTrackMetadata).toHaveBeenCalledWith(
-      "audio",
-      expect.objectContaining({ codec: "mp2", audioSampleRate: 48000, channelCount: 2 }),
-    );
-    expect(raw).toHaveLength(1);
-    expect(raw[0].data).toEqual(payload);
-    expect(raw[0].pts).toBe(10000);
+  /** `count` payloads of `size` bytes, cut from a run of frames starting at `offset`. */
+  function cutPayloads(header: number[], frameBytes: number, size: number, offset: number, count: number) {
+    const stream = new Uint8Array(offset + size * count);
+    for (let at = 0; at < stream.length; at += frameBytes) {
+      stream.set(header.slice(0, stream.length - at), at);
+    }
+    return Array.from({ length: count }, (_, i) => stream.slice(offset + i * size, offset + (i + 1) * size));
+  }
+
+  // 256 kbps, 48 kHz, stereo
+  const LAYER_2 = [0xff, 0xfd, 0xc4, 0x00];
+  const LAYER_2_BYTES = 768;
+  const MP2_METADATA = { codec: "mp2", audioSampleRate: 48000, channelCount: 2 };
+  // 128 kbps, 48 kHz, stereo
+  const LAYER_3 = [0xff, 0xfb, 0x94, 0x00];
+  const LAYER_3_BYTES = 384;
+
+  it.each([
+    ["several frames", 2304, 0],
+    ["several frames, starting mid-frame", 9552, 200],
+    ["a single frame", 768, 0],
+    ["less than two frames", 1152, 0],
+  ])("identifies MP2 in the first payload with %s", (_label, size, offset) => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, size, offset, 4);
+    const { metadata, raw, passedThrough } = demuxAudio(payloads);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw).toEqual(payloads.map((data, i) => ({ data, pts: 10000 + i * 100 })));
+    expect(passedThrough).toBe(0);
+  });
+
+  it.each([
+    [768, 200, 1],
+    // The second header is cut by the end of the payload.
+    [768, 2, 2],
+    [300, 200, 4],
+  ])("identifies MP2 across %i-byte payloads starting %i bytes into a frame", (size, offset, first) => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, size, offset, 12);
+    const { metadata, raw } = demuxAudio(payloads);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw.map(({ data }) => data)).toEqual(payloads.slice(first));
+  });
+
+  it("does not take the format from frame data that looks like a header", () => {
+    const payloads = cutPayloads(LAYER_2, LAYER_2_BYTES, 1536, 200, 3);
+    const short = cutPayloads(LAYER_2, LAYER_2_BYTES, 768, 200, 1)[0];
+    // 32 kHz mono Layer II
+    for (const payload of [...payloads, short]) payload.set([0xff, 0xfd, 0xc8, 0xc0]);
+    const { metadata, raw } = demuxAudio([...payloads, short]);
+    expect(metadata).toEqual([expect.objectContaining(MP2_METADATA)]);
+    expect(raw).toHaveLength(4);
+  });
+
+  it("announces a change of the MP2 format", () => {
+    // 192 kbps, 48 kHz, mono
+    const mono = cutPayloads([0xff, 0xfd, 0xa4, 0xc0], 576, 576, 0, 2);
+    const { metadata } = demuxAudio([...cutPayloads(LAYER_2, LAYER_2_BYTES, 768, 0, 2), ...mono]);
+    expect(metadata).toEqual([
+      expect.objectContaining(MP2_METADATA),
+      expect.objectContaining({ ...MP2_METADATA, channelCount: 1 }),
+    ]);
+  });
+
+  it.each([384, 1152])("passes MP3 through from the first %i-byte payload that starts with a frame", (size) => {
+    const aligned = cutPayloads(LAYER_3, LAYER_3_BYTES, size, 0, 3);
+    const { metadata, raw, passedThrough } = demuxAudio([aligned[0].slice(100), ...aligned]);
+    expect(metadata).toEqual([expect.objectContaining({ codec: "mp3", audioSampleRate: 48000, channelCount: 2 })]);
+    expect(raw).toHaveLength(0);
+    expect(passedThrough).toBe(3 * size);
   });
 });
