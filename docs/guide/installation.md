@@ -230,9 +230,9 @@ cp -r openwrt-support/* /path/to/your/feeds/
 sudo apt-get install build-essential cmake pkg-config curl
 
 # 安装 Node.js LTS（用于构建 Web UI）
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo -E bash -
+curl -fsSL https://deb.nodesource.com/setup_26.x | sudo -E bash -
 sudo apt-get install -y nodejs
-corepack enable
+sudo npm install -g pnpm
 ```
 
 ### 编译步骤

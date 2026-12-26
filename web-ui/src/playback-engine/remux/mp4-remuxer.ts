@@ -210,7 +210,7 @@ class MP4Remuxer {
     }
 
     const distance = firstSampleOriginalDts - track.lastOriginalEndDts;
-    const bridgedDistance = distance > 0 ? 0 : distance;
+    const bridgedDistance = Math.min(distance, 0);
     if (bridgedDistance !== distance) {
       Log.v(this.TAG, `${type}: bridging ${Math.round(distance)}ms timestamp hole after discontinuity`);
     }

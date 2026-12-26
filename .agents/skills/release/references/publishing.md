@@ -17,7 +17,7 @@ pnpm run web-ui:build
 pnpm run lint
 ```
 
-Use the project's Node/Corepack setup. Correct build/lint failures introduced by release preparation and rerun the affected check. For unrelated failures requiring a broader change, report the blocker before publishing. Keep lockfiles unchanged during release preparation.
+Use the project's Node/pnpm setup. Correct build/lint failures introduced by release preparation and rerun the affected check. For unrelated failures requiring a broader change, report the blocker before publishing. Keep lockfiles unchanged during release preparation.
 
 Review the generated diff and commit only `src/embedded_web_data.h` if changed, for example `chore(release): refresh embedded UI for <tag>`. An authorized release includes this generated-file commit. If publication authorization is still outstanding, leave this diff ready for review with the notes and validation results.
 

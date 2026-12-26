@@ -3,16 +3,16 @@ name = "rtp2httpd"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
-    "scapy>=2.7.0",
-    "pytest>=9.1.1",
-    "pytest-xdist>=3.8.0",
+    "scapy>=2.8.0",
+    "pytest>=9.2.0",
+    "pytest-xdist>=3.9.0",
 ]
 
 [dependency-groups]
 dev = [
-    "ruff>=0.16.8",
-    "basedpyright>=1.40.1",
-    "clang-format>=23.1.1",
+    "ruff>=0.17.8",
+    "basedpyright>=1.40.3",
+    "clang-format>=23.1.8",
 ]
 
 [tool.ruff]
