@@ -465,7 +465,7 @@ export function createMSEPlaybackController(
       }
     }
   }
-  const bufferHoleTimer = setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
+  let bufferHoleTimer: ReturnType<typeof setInterval> | undefined;
 
   const impl: MSEPlaybackController = {
     onError: null,
@@ -484,6 +484,7 @@ export function createMSEPlaybackController(
       }
       initMSE();
       initLiveHelpers();
+      bufferHoleTimer ??= setInterval(checkBufferHole, GAP_WATCHDOG_INTERVAL_MS);
     },
 
     setLiveSync(enabled: boolean) {
@@ -511,6 +512,8 @@ export function createMSEPlaybackController(
     },
 
     suspend() {
+      clearInterval(bufferHoleTimer);
+      bufferHoleTimer = undefined;
       mseGeneration++;
       resetFetchBackpressure();
       pendingInits = [];
@@ -536,7 +539,6 @@ export function createMSEPlaybackController(
       video.removeEventListener("play", onVideoPlay);
       video.removeEventListener("timeupdate", onVideoTimeUpdate);
       video.removeEventListener("error", onVideoError);
-      clearInterval(bufferHoleTimer);
       if (worker) {
         const cmd: WorkerCommand = { type: "destroy" };
         worker.postMessage(cmd);

@@ -27,6 +27,9 @@ export function isRenderResolutionEligible(width: number, height: number): boole
 const MAX_UPSCALE_WIDTH = 3840;
 const MAX_UPSCALE_HEIGHT = 2160;
 
+/** What a source's latest frame callback reported. */
+export type SourceFrame = Pick<VideoFrameCallbackMetadata, "width" | "height" | "mediaTime">;
+
 interface RenderTarget {
   fbo: WebGLFramebuffer;
   texture: WebGLTexture;
@@ -43,7 +46,7 @@ interface PendingField {
 }
 
 /**
- * WebGL2 render loop. It pulls decoded frames from the <video> element via
+ * WebGL2 render loop. It pulls decoded frames from its source <video> via
  * requestVideoFrameCallback, uploads them into a history ring, runs the active
  * source stage (`bwdif`, or nothing when `passthrough` — the uploaded frame
  * texture is used as-is) and temporal denoising, then presents to the canvas
@@ -56,9 +59,13 @@ interface PendingField {
  * draws each on the vsync nearest its time. Drawing on arrival instead would pass
  * the browser's uneven frame delivery on to the screen, and a frame that comes
  * early would replace the previous frame's second field before it was shown.
+ *
+ * The source can change at any time (`setSource`). Until the new source has a
+ * frame, the canvas keeps the last picture, and GL storage is kept for reuse; it is
+ * reallocated only when a size changes and released by `stop`.
  */
 export class VideoRenderer {
-  private readonly video: HTMLVideoElement;
+  private video: HTMLVideoElement | null = null;
   private readonly canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext | null = null;
   private maxTextureSize = MAX_UPSCALE_WIDTH;
@@ -71,12 +78,21 @@ export class VideoRenderer {
   private stageTarget: RenderTarget | null = null;
   /** Ring of frame textures: [0] = newest, [1..] = history (most recent first). */
   private textures: WebGLTexture[] = [];
+  /** Leading ring textures that hold frames of the current picture sequence; the rest is spare storage. */
+  private validFrames = 0;
   private rvfcHandle = 0;
   private running = false;
+  private suspended = false;
   private destroyed = false;
-  /** Decoded media pixels, before the sample aspect ratio is applied for display. */
+  /**
+   * Decoded media pixels, before the sample aspect ratio is applied for display.
+   * Zero until the current source reports a frame.
+   */
   private frameWidth = 0;
   private frameHeight = 0;
+  /** The source's display size at its latest frame. */
+  private displayWidth = 0;
+  private displayHeight = 0;
   private contextLost = false;
   private stageName: RenderStageName = "passthrough";
   private readonly onContextLost?: () => void;
@@ -99,8 +115,6 @@ export class VideoRenderer {
   private pendingFields: PendingField[] = [];
   private readonly timeline = new FrameTimeline();
   private presentClockHandle = 0;
-  /** Window whose requestAnimationFrame drives the presentation clock. */
-  private presentClockWindow: Window | null = null;
   private lastPresentClockTs = -1;
   /** Recent deltas between presentation clock ticks, for refresh estimation. */
   private refreshDeltasMs: number[] = [];
@@ -108,13 +122,6 @@ export class VideoRenderer {
 
   private resizeObserver: ResizeObserver | null = null;
   private observedSizeEl: HTMLElement | null = null;
-  /**
-   * Document the current observer was constructed in. Used to detect cross-document
-   * re-parenting (Document Picture-in-Picture moves the whole player surface into a
-   * floating window) — the observed element and the canvas move together, so they can't
-   * detect the change between themselves; the observer's own document can.
-   */
-  private observerDoc: Document | null = null;
   /**
    * Latest **device-pixel** content size of the sized container; null until first
    * measured. Stored in device pixels so the per-frame path needs no DPR read.
@@ -149,44 +156,81 @@ export class VideoRenderer {
     this.scheduleFrame();
   };
 
+  /** Forget earlier frames, and the pace they set, but keep their storage. */
   private readonly handleDiscontinuity = () => {
     this.clearPendingFields();
-    this.clearTextureRing();
+    this.timeline.reset();
+    this.validFrames = 0;
     this.denoiser?.reset();
     this.lastMediaTime = -1;
   };
 
   private readonly handleSeeked = () => this.primeCanvas();
 
-  private readonly handleVideoResize = () => {
-    this.frameWidth = this.frameHeight = 0;
+  /** The next frame may have another size. Its callback decides; until then the output stays as it is. */
+  private readonly handleEmptied = () => {
+    this.setFrameSize(0, 0);
     this.handleDiscontinuity();
-    this.onFrameSizeChange?.();
     this.scheduleFrame();
   };
 
-  constructor(
-    video: HTMLVideoElement,
-    canvas: HTMLCanvasElement,
-    onContextLost?: () => void,
-    onContextRestored?: () => void,
-  ) {
-    this.video = video;
+  private readonly handleVideoResize = () => {
+    const video = this.video;
+    // The event can arrive after the first frame of the new size.
+    if (video && video.videoWidth === this.displayWidth && video.videoHeight === this.displayHeight) return;
+    this.handleEmptied();
+  };
+
+  constructor(canvas: HTMLCanvasElement, onContextLost?: () => void, onContextRestored?: () => void) {
     this.canvas = canvas;
     this.onContextLost = onContextLost;
     this.onContextRestored = onContextRestored;
     canvas.addEventListener("webglcontextlost", this.handleContextLost);
     canvas.addEventListener("webglcontextrestored", this.handleContextRestored);
-    video.addEventListener("seeking", this.handleDiscontinuity);
-    video.addEventListener("emptied", this.handleVideoResize);
-    video.addEventListener("resize", this.handleVideoResize);
-    video.addEventListener("seeked", this.handleSeeked);
-    // Learn the raster even when processing starts disabled. A later paused
+  }
+
+  /**
+   * Render a new stream, from another element or from the same one. `frame` is the
+   * element's latest frame, when it already has one.
+   */
+  setSource(video: HTMLVideoElement, frame?: SourceFrame): void {
+    this.cancelFrameCallbacks();
+    if (video !== this.video) {
+      this.detachSource();
+      this.video = video;
+      video.addEventListener("seeking", this.handleDiscontinuity);
+      video.addEventListener("emptied", this.handleEmptied);
+      video.addEventListener("resize", this.handleVideoResize);
+      video.addEventListener("seeked", this.handleSeeked);
+    }
+    this.handleDiscontinuity();
+    this.frameDurationEstimateMs = 40;
+    this.setFrameSize(frame?.width ?? 0, frame?.height ?? 0);
+    if (frame) this.lastMediaTime = frame.mediaTime;
+    // Learn the raster even while processing is disabled. A later paused
     // toggle can then upload it without guessing from videoWidth/videoHeight,
     // which include sample-aspect-ratio scaling on anamorphic broadcasts.
     this.scheduleFrame();
   }
 
+  private detachSource(): void {
+    const video = this.video;
+    if (!video) return;
+    video.removeEventListener("seeking", this.handleDiscontinuity);
+    video.removeEventListener("emptied", this.handleEmptied);
+    video.removeEventListener("resize", this.handleVideoResize);
+    video.removeEventListener("seeked", this.handleSeeked);
+    this.video = null;
+  }
+
+  private setFrameSize(width: number, height: number): void {
+    this.frameWidth = width;
+    this.frameHeight = height;
+    this.displayWidth = width ? (this.video?.videoWidth ?? 0) : 0;
+    this.displayHeight = height ? (this.video?.videoHeight ?? 0) : 0;
+  }
+
+  /** Size of the source's latest frame; zero until it has one. */
   get frameSize(): { width: number; height: number } {
     return { width: this.frameWidth, height: this.frameHeight };
   }
@@ -220,21 +264,10 @@ export class VideoRenderer {
       this.stageName = previousStageName;
       return false;
     }
-    this.clearPendingFields();
-    this.clearTextureRing();
-    this.denoiser?.reset();
+    this.handleDiscontinuity();
     this.primeCanvas();
     Log.i(TAG, `Render stage switched to '${stageName}'`);
     return true;
-  }
-
-  /** Reset source-specific state while retaining this canvas's context and compiled programs. */
-  resetStream(): void {
-    this.stageName = "passthrough";
-    this.stageFilter = null;
-    this.frameWidth = this.frameHeight = 0;
-    this.releaseStreamResources();
-    this.scheduleFrame();
   }
 
   /** Start the frame loop with the given source stage. Safe to call repeatedly. */
@@ -256,8 +289,10 @@ export class VideoRenderer {
     }
 
     this.running = true;
-    this.primeCanvas();
+    // Request the frame callback first: when WebKit uploads a playing video that has none
+    // pending, every later upload returns that same frame.
     this.scheduleFrame();
+    this.primeCanvas();
     Log.i(TAG, `Frame loop started (stage '${stageName}')`);
     return true;
   }
@@ -274,13 +309,21 @@ export class VideoRenderer {
     Log.i(TAG, "Stopped");
   }
 
-  clearCanvas(): void {
-    const gl = this.gl;
-    if (!gl || this.contextLost || this.canvas.width === 0 || this.canvas.height === 0) return;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(0, 0, 0, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+  /** While suspended, the source gets no frame callbacks. The caller also stops the loop. */
+  setSuspended(suspended: boolean): void {
+    this.suspended = suspended;
+    if (suspended) this.cancelFrameCallbacks();
+    else this.scheduleFrame();
+  }
+
+  /** Draw the source's current frame now unless it has been drawn already. */
+  showCurrentFrame(): void {
+    if (this.validFrames === 0) this.primeCanvas();
+  }
+
+  /** Drop the canvas's picture and its buffer, unless the loop is drawing to it. */
+  releaseCanvas(): void {
+    if (!this.running) this.resizeCanvas(1, 1);
   }
 
   destroy(): void {
@@ -294,14 +337,10 @@ export class VideoRenderer {
     this.destroyContextResources();
     this.canvas.removeEventListener("webglcontextlost", this.handleContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.handleContextRestored);
-    this.video.removeEventListener("seeking", this.handleDiscontinuity);
-    this.video.removeEventListener("emptied", this.handleVideoResize);
-    this.video.removeEventListener("resize", this.handleVideoResize);
-    this.video.removeEventListener("seeked", this.handleSeeked);
+    this.detachSource();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.observedSizeEl = null;
-    this.observerDoc = null;
     this.cachedDisplaySize = null;
     this.gl = null;
   }
@@ -422,18 +461,14 @@ export class VideoRenderer {
     }
   }
 
-  /** Release all source-specific textures/FBOs while keeping context-bound programs alive. */
+  /** Release all textures/FBOs that depend on the picture size while keeping context-bound programs alive. */
   private releaseStreamResources(): void {
     this.stopPresentClock();
     this.pendingFields = [];
 
-    const gl = this.gl;
-    if (gl && !this.contextLost) {
-      this.deleteRenderTarget(this.stageTarget);
-    }
+    this.releaseStageTarget();
     this.releaseEnhancementTargets();
     this.clearTextureRing();
-    this.stageTarget = null;
     this.lastMediaTime = -1;
     this.frameDurationEstimateMs = 40;
     this.lastPresentClockTs = -1;
@@ -463,6 +498,7 @@ export class VideoRenderer {
   /** Drop all references to GL objects without deleting them (context is gone). */
   private forgetGlResources(): void {
     this.textures = [];
+    this.validFrames = 0;
     this.timeline.reset();
     this.uploadedWidth = 0;
     this.uploadedHeight = 0;
@@ -483,22 +519,29 @@ export class VideoRenderer {
     this.refreshIntervalMs = 1000 / 60;
   }
 
+  private releaseStageTarget(): void {
+    this.deleteRenderTarget(this.stageTarget);
+    this.stageTarget = null;
+  }
+
   private clearTextureRing(): void {
     // Without earlier pictures there is no pace to keep.
     this.timeline.reset();
-    if (this.gl && !this.contextLost) {
-      for (const texture of this.textures) {
-        this.gl.deleteTexture(texture);
-      }
-    }
-    this.textures = [];
+    this.trimTextureRing(0);
     this.uploadedWidth = 0;
     this.uploadedHeight = 0;
   }
 
+  private trimTextureRing(size: number): void {
+    for (const texture of this.textures.splice(size)) {
+      if (!this.contextLost) this.gl?.deleteTexture(texture);
+    }
+    this.validFrames = Math.min(this.validFrames, size);
+  }
+
   private cancelFrameCallbacks(): void {
     if (this.rvfcHandle) {
-      this.video.cancelVideoFrameCallback(this.rvfcHandle);
+      this.video?.cancelVideoFrameCallback(this.rvfcHandle);
       this.rvfcHandle = 0;
     }
     this.stopPresentClock();
@@ -514,27 +557,15 @@ export class VideoRenderer {
    * playing. In the bwdif stage each tick draws the field whose time falls
    * nearest this vsync, so field flips always land on the vsync grid instead of
    * a timer's completion point.
-   *
-   * The clock runs in the window that currently holds the canvas. Document
-   * Picture-in-Picture moves the player into another window with its own time origin,
-   * and rVFC timestamps follow the video there; ticks from the original window would
-   * make every second field look overdue and collapse 50i to 25p.
    */
   private startPresentClock(): void {
-    const clockWindow = this.canvas.ownerDocument.defaultView ?? window;
-    if (clockWindow !== this.presentClockWindow) {
-      // Timestamps and refresh intervals of the previous window do not carry over.
-      this.stopPresentClock();
-      this.refreshDeltasMs = [];
-      this.presentClockWindow = clockWindow;
-    }
     if (this.presentClockHandle) return;
-    this.presentClockHandle = clockWindow.requestAnimationFrame(this.presentClockTick);
+    this.presentClockHandle = window.requestAnimationFrame(this.presentClockTick);
   }
 
   private stopPresentClock(): void {
     if (!this.presentClockHandle) return;
-    this.presentClockWindow?.cancelAnimationFrame(this.presentClockHandle);
+    window.cancelAnimationFrame(this.presentClockHandle);
     this.presentClockHandle = 0;
     this.lastPresentClockTs = -1;
   }
@@ -560,7 +591,7 @@ export class VideoRenderer {
     // refresh interval, and that estimate is what aligns field flips to vsync. Only
     // present short bursts per frame would never accumulate enough clean samples.
     // Stop when idle so a paused/stalled video does not keep a rAF loop alive.
-    if (this.pendingFields.length > 0 || !this.video.paused) this.startPresentClock();
+    if (this.pendingFields.length > 0 || !this.video?.paused) this.startPresentClock();
     else this.lastPresentClockTs = -1;
   };
 
@@ -581,7 +612,7 @@ export class VideoRenderer {
   }
 
   private primeCanvas(): void {
-    if (!this.running) return;
+    if (!this.running || !this.video) return;
     if (this.video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
     const gl = this.gl;
     const width = this.frameWidth;
@@ -592,7 +623,7 @@ export class VideoRenderer {
     // into bwdif's ring again or recursively denoise it as fresh evidence.
     this.denoiser?.reset();
     if (
-      (this.textures.length === 0 || this.uploadedWidth !== width || this.uploadedHeight !== height) &&
+      (this.validFrames === 0 || this.uploadedWidth !== width || this.uploadedHeight !== height) &&
       !this.uploadFrame(gl, width, height)
     )
       return;
@@ -600,27 +631,35 @@ export class VideoRenderer {
   }
 
   private scheduleFrame(): void {
-    if (this.destroyed || this.rvfcHandle) return;
-    this.rvfcHandle = this.video.requestVideoFrameCallback((now, metadata) => {
-      this.rvfcHandle = 0;
-      const wasRunning = this.running;
-      const sizeChanged = this.frameWidth !== metadata.width || this.frameHeight !== metadata.height;
-      this.frameWidth = metadata.width;
-      this.frameHeight = metadata.height;
-      if (sizeChanged) this.onFrameSizeChange?.();
-      if (!this.running) return;
-      // Starting from the size notification may have primed this frame, but
-      // rVFC can arrive before HAVE_CURRENT_DATA and make primeCanvas skip it.
-      // Render that decoded frame now instead of showing an empty canvas until
-      // the next callback; do not upload/filter a successfully primed frame twice.
-      if (wasRunning || this.textures.length === 0) this.processFrame(now, metadata);
-      if (this.running) this.scheduleFrame();
-    });
+    if (this.destroyed || this.suspended || this.rvfcHandle || !this.video) return;
+    this.rvfcHandle = this.video.requestVideoFrameCallback(this.handleFrame);
   }
+
+  private readonly handleFrame = (now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata) => {
+    this.rvfcHandle = 0;
+    // A frame presented just before its media was unloaded says nothing about the next stream.
+    if (!this.video?.videoWidth) {
+      this.scheduleFrame();
+      return;
+    }
+    const sizeChanged = this.frameWidth !== metadata.width || this.frameHeight !== metadata.height;
+    this.setFrameSize(metadata.width, metadata.height);
+    if (sizeChanged) {
+      this.handleDiscontinuity();
+      this.onFrameSizeChange?.();
+    }
+    if (!this.running) return;
+    // The size notification may have primed this frame, but rVFC can arrive
+    // before HAVE_CURRENT_DATA and make primeCanvas skip it. Render that decoded
+    // frame now instead of waiting for the next callback; do not upload/filter a
+    // successfully primed frame twice.
+    if (!sizeChanged || this.validFrames === 0) this.processFrame(now, metadata);
+    this.scheduleFrame();
+  };
 
   private processFrame(now: DOMHighResTimeStamp, metadata: VideoFrameCallbackMetadata): void {
     const gl = this.gl;
-    if (!gl || this.contextLost) return;
+    if (!gl || !this.video || this.contextLost) return;
 
     const width = metadata.width;
     const height = metadata.height;
@@ -634,7 +673,7 @@ export class VideoRenderer {
     }
     const frameDurationMs = this.frameDurationMs(metadata);
 
-    const isFirstPicture = this.textures.length === 0;
+    const isFirstPicture = this.validFrames === 0;
     if (!this.uploadFrame(gl, width, height)) return;
 
     if (this.stageName !== "bwdif") {
@@ -688,7 +727,7 @@ export class VideoRenderer {
 
   /** Upload the current video frame into the texture ring. Returns false on failure. */
   private uploadFrame(gl: WebGL2RenderingContext, width: number, height: number): boolean {
-    if (!width || !height) return false;
+    if (!width || !height || !this.video) return false;
 
     if (this.uploadedWidth && (this.uploadedWidth !== width || this.uploadedHeight !== height)) {
       this.clearTextureRing();
@@ -698,6 +737,9 @@ export class VideoRenderer {
 
     // One more than the filter reads, because the previous frame's fields can still be pending.
     const ringSize = this.stageFilter ? this.stageFilter.historyFrames + 2 : 1;
+    // Release what only a previous stage needed.
+    this.trimTextureRing(ringSize);
+    if (!this.stageFilter) this.releaseStageTarget();
     const isNew = this.textures.length < ringSize;
     const target = isNew ? this.createFrameTexture(gl, width, height) : this.textures[this.textures.length - 1];
     if (!target) return false;
@@ -715,6 +757,7 @@ export class VideoRenderer {
     }
     if (!isNew) this.textures.pop();
     this.textures.unshift(target);
+    this.validFrames = Math.min(this.validFrames + 1, ringSize);
     this.frameSerial++;
     // Fields of older frames have lost their history to this upload.
     this.pendingFields = this.pendingFields.filter(({ frame }) => frame >= this.frameSerial - 1);
@@ -726,8 +769,9 @@ export class VideoRenderer {
     const gl = this.gl;
     const stageFilter = this.stageFilter;
     const passthroughPresenter = this.passthroughPresenter;
-    if (!gl || !passthroughPresenter || this.contextLost) return;
-    const textures = this.textures.slice(age, age + (stageFilter?.historyFrames ?? 0) + 1);
+    if (!gl || !this.video || !passthroughPresenter || this.contextLost) return;
+    const end = Math.min(this.validFrames, age + (stageFilter?.historyFrames ?? 0) + 1);
+    const textures = this.textures.slice(age, end);
     if (textures.length === 0) return;
 
     const width = this.uploadedWidth;
@@ -796,18 +840,9 @@ export class VideoRenderer {
   }
 
   private desiredEnhancedCanvasSize(sourceWidth: number, sourceHeight: number): { width: number; height: number } {
-    // Re-resolve when we have no cached size yet, the observed element detached, or the
-    // player surface moved to a different document (Document Picture-in-Picture re-parents
-    // it into a floating window) — detected by the observer's document diverging from the
-    // canvas's current one. All checks are layout-free, so the steady-state per-frame path
-    // never forces a layout.
-    if (
-      !this.cachedDisplaySize ||
-      !this.observedSizeEl?.isConnected ||
-      this.observerDoc !== this.canvas.ownerDocument
-    ) {
-      this.ensureSizeObserved();
-    }
+    // Re-resolve when we have no cached size yet or the observed element detached. Both
+    // checks are layout-free, so the steady-state per-frame path never forces a layout.
+    if (!this.cachedDisplaySize || !this.observedSizeEl?.isConnected) this.ensureSizeObserved();
     const size = this.cachedDisplaySize; // already in device pixels
     if (!size) return { width: sourceWidth, height: sourceHeight };
 
@@ -834,7 +869,7 @@ export class VideoRenderer {
       // `content-box` is reported in CSS pixels, so scale by DPR to match device pixels.
       const box = entry.contentBoxSize?.[0];
       if (!box) return;
-      const dpr = this.observerDoc?.defaultView?.devicePixelRatio || 1;
+      const dpr = window.devicePixelRatio || 1;
       inlineSize = box.inlineSize * dpr;
       blockSize = box.blockSize * dpr;
     }
@@ -846,16 +881,15 @@ export class VideoRenderer {
         Log.i(TAG, `Display size changed to ${inlineSize}x${blockSize} (device px)`);
       }
       this.cachedDisplaySize = { width: inlineSize, height: blockSize };
-      if (this.video.paused && (!prev || prev.width !== inlineSize || prev.height !== blockSize)) {
+      if (this.video?.paused && (!prev || prev.width !== inlineSize || prev.height !== blockSize)) {
         this.primeCanvas();
       }
     }
   };
 
   /**
-   * Nearest ancestor that generates a sized box. Starts at the canvas's parent so
-   * we skip the canvas (can be display:none on the hidden slot) and its display:contents
-   * wrapper, landing on the stable aspect-video container the canvas fills.
+   * Nearest ancestor that generates a sized box. Starts at the canvas's parent because
+   * the canvas itself is display:none while the raw video is shown.
    */
   private resolveSizedAncestor(): HTMLElement | null {
     let el: HTMLElement | null = this.canvas.parentElement;
@@ -876,22 +910,7 @@ export class VideoRenderer {
     const target = this.resolveSizedAncestor();
     if (!target) return;
 
-    const targetDoc = target.ownerDocument;
-    const targetWindow = targetDoc.defaultView;
-    if (!targetWindow) return;
-
-    // (Re)create the observer in the target's own window whenever it doesn't exist yet or
-    // the target moved to a different document. ResizeObserver delivery is driven by the
-    // rendering steps of the document its global belongs to, so an observer left behind in
-    // the original document goes stale once the surface is re-parented into a Document
-    // Picture-in-Picture window (or restored back out of one).
-    if (!this.resizeObserver || this.observerDoc !== targetDoc) {
-      this.resizeObserver?.disconnect();
-      this.resizeObserver = new targetWindow.ResizeObserver(this.handleResize);
-      this.observerDoc = targetDoc;
-      this.observedSizeEl = null;
-    }
-
+    this.resizeObserver ??= new ResizeObserver(this.handleResize);
     if (target !== this.observedSizeEl) {
       if (this.observedSizeEl) this.resizeObserver.unobserve(this.observedSizeEl);
       this.observedSizeEl = target;
@@ -911,7 +930,7 @@ export class VideoRenderer {
     // is CSS px, so scale by DPR to match the device pixels the observer will report.
     const rect = target.getBoundingClientRect();
     if (rect.width > 0 && rect.height > 0) {
-      const dpr = targetWindow.devicePixelRatio || 1;
+      const dpr = window.devicePixelRatio || 1;
       this.cachedDisplaySize = { width: rect.width * dpr, height: rect.height * dpr };
     }
   }
