@@ -287,6 +287,79 @@ class TestRTSPOversizedFrame:
             rtsp.stop()
 
 
+class TestRTSPServerRequest:
+    def test_request_end_is_not_searched_in_earlier_data(self, r2h_binary):
+        """A blank line left in the buffer by an earlier frame does not end an
+        incomplete server request; the rest of the request is waited for."""
+        head = b"OPTIONS * RTSP/1.0\r\nCSeq: 7"
+        filler = (b"$\x01\x00\x10" + b"C" * 16) * 70
+        frame = b"F" * 40 + b"\r\n\r\n" + filler
+        replies = []
+
+        class Server(MockRTSPServer):
+            def _after_play(self, conn, addr):
+                conn.sendall(b"$\x01" + struct.pack("!H", len(frame)) + frame + head)
+                time.sleep(0.3)
+                conn.sendall(b"7\r\n\r\n")
+                replies.append(conn.recv(4096))
+                super()._after_play(conn, addr)
+
+        rtsp = Server(num_packets=20)
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4", "-m", "100"], capture_log=True)
+        rtsp.start()
+        try:
+            r2h.start()
+            status, _, body = stream_get(
+                "127.0.0.1", port, f"/rtsp/127.0.0.1:{rtsp.port}/stream", read_bytes=1 << 20, timeout=6.0
+            )
+            assert replies == [b"RTSP/1.0 200 OK\r\nCSeq: 77\r\n\r\n"]
+            assert status == 200
+            assert len(body) == 20 * 188
+            assert "killed by signal" not in r2h.read_log()
+        finally:
+            r2h.stop()
+            rtsp.stop()
+
+
+class TestRTSPControlCharacters:
+    """Percent-encoded line breaks must not add lines to upstream requests."""
+
+    @staticmethod
+    def _play(shared_r2h, rtsp, userinfo="", query=""):
+        rtsp.start()
+        try:
+            return stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/{userinfo}127.0.0.1:{rtsp.port}/stream{query}",
+                read_bytes=1316,
+                timeout=6.0,
+            )
+        finally:
+            rtsp.stop()
+
+    def test_start_time_is_ignored(self, shared_r2h):
+        rtsp = MockRTSPServer(num_packets=50)
+        status, _, _ = self._play(shared_r2h, rtsp, query="?r2h-start=0-%0D%0AX-Added:%20yes")
+        assert status == 200
+        play = next(request for request in rtsp.requests_detailed if request["method"] == "PLAY")
+        assert "Range" not in play["headers"]
+        assert "X-Added" not in play["headers"]
+
+    @pytest.mark.parametrize("value", ["%0D%0AX-Added:%20yes", "%0AX-Added:%20yes", "20240101%7F"])
+    def test_seek_time_is_rejected(self, shared_r2h, value):
+        rtsp = MockRTSPServer(num_packets=50)
+        status, _, _ = self._play(shared_r2h, rtsp, query=f"?playseek={value}")
+        assert status == 404
+        assert rtsp.requests_received == []
+
+    def test_credentials_are_not_sent(self, shared_r2h):
+        rtsp = MockRTSPServer(num_packets=50, challenge_once="DESCRIBE", challenge='Digest realm="mock", nonce="n1"')
+        self._play(shared_r2h, rtsp, userinfo="user%0D%0AX-Added%3A%20yes:pass@")
+        assert all("X-Added" not in request["headers"] for request in rtsp.requests_detailed)
+
+
 # ===================================================================
 # RTSP timeout handling
 # ===================================================================
