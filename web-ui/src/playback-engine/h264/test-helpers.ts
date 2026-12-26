@@ -10,6 +10,8 @@ export interface SpsOptions {
   log2MaxFrameNum?: number;
   pocType?: number;
   log2MaxPocLsb?: number;
+  /** offset_for_top_to_bottom_field (POC type 1). */
+  offsetTopToBottom?: number;
   maxNumRefFrames?: number;
   gapsAllowed?: boolean;
   frameMbsOnly?: boolean;
@@ -40,6 +42,8 @@ export interface SliceOptions {
   field?: "top" | "bottom";
   idrPicId?: number;
   pocLsb?: number;
+  /** delta_pic_order_cnt[0] (POC type 1). */
+  deltaPoc?: number;
   deltaPocBottom?: number;
   redundantPicCnt?: number;
   override?: [number, number?];
@@ -60,6 +64,7 @@ export const DEFAULT_SPS: Required<SpsOptions> = {
   log2MaxFrameNum: 9,
   pocType: 0,
   log2MaxPocLsb: 9,
+  offsetTopToBottom: 0,
   maxNumRefFrames: 3,
   gapsAllowed: false,
   frameMbsOnly: false,
@@ -98,7 +103,7 @@ export function buildSps(options: SpsOptions = {}): { nal: Uint8Array; sps: Requ
   } else if (sps.pocType === 1) {
     w.u1(0);
     w.se(0);
-    w.se(0);
+    w.se(sps.offsetTopToBottom);
     w.ue(1);
     w.se(2);
   }
@@ -190,6 +195,12 @@ export function buildSlice(o: SliceOptions): Uint8Array {
   }
   if (sps.pocType === 0) {
     w.u(sps.log2MaxPocLsb, o.pocLsb ?? 0);
+    if (pps.bottomFieldPicOrder && !o.field) {
+      w.se(o.deltaPocBottom ?? 0);
+    }
+  }
+  if (sps.pocType === 1) {
+    w.se(o.deltaPoc ?? 0);
     if (pps.bottomFieldPicOrder && !o.field) {
       w.se(o.deltaPocBottom ?? 0);
     }

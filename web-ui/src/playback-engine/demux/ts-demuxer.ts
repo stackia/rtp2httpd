@@ -1,7 +1,14 @@
 import type { DemuxErrorDetail } from "../errors";
 import { type H264Pps, type H264Sps, parsePps, parseSps } from "../h264/params";
 import { findRecoveryPoint } from "../h264/sei";
-import { type H264PictureId, isComplementaryField, parseSlicePictureId } from "../h264/slice-header";
+import {
+  fieldPairOrder,
+  frameFieldOrder,
+  type H264PictureId,
+  isComplementaryField,
+  parseSlicePictureId,
+} from "../h264/slice-header";
+import type { PlayerVideoFieldOrder } from "../types";
 import { IllegalStateException } from "../utils/exception";
 import Log from "../utils/logger";
 import { AACADTSParser, type AACFrame, AACLOASParser, AudioSpecificConfig, type LOASAACFrame } from "./aac";
@@ -116,6 +123,12 @@ export type OnTrackDiscontinuityCallback = (track: "audio" | "video") => void;
 /** Reports the 90 kHz PCR base and byte position from the PMT-declared PCR PID. */
 export type OnPcrCallback = (pcrBase: number, bytePosition: number, discontinuity: boolean) => void;
 
+/**
+ * Pictures in a row that must contradict the known field order before it changes, so that a
+ * mispaired field after packet loss or alternating pulldown flags do not flip it back and forth.
+ */
+const FIELD_ORDER_CHANGE_PICTURES = 8;
+
 class TSDemuxer {
   private readonly TAG: string = "TSDemuxer";
 
@@ -124,6 +137,8 @@ class TSDemuxer {
   public onDataAvailable: OnDataAvailableCallback | null = null;
   public onTrackDiscontinuity: OnTrackDiscontinuityCallback | null = null;
   public onPcr: OnPcrCallback | null = null;
+  /** Receives the field order of interlaced H.264 once it is known and whenever it changes. */
+  public onFieldOrder: ((fieldOrder: PlayerVideoFieldOrder) => void) | null = null;
   /** Receives audio that browsers cannot decode (MP2) for transcoding */
   public onRawAudioData: ((frame: { codec: "mp2"; data: Uint8Array; pts: number | undefined }) => void) | null = null;
 
@@ -195,6 +210,9 @@ class TSDemuxer {
     sample: Record<string, unknown> & { units: unknown[]; length: number };
     field: H264PictureId;
   } | null = null;
+  private field_order_: PlayerVideoFieldOrder | null = null;
+  /** Consecutive pictures that contradict `field_order_`. */
+  private field_order_mismatches_ = 0;
 
   private video_track_ = {
     type: "video",
@@ -243,6 +261,7 @@ class TSDemuxer {
     this.onDataAvailable = null;
     this.onTrackDiscontinuity = null;
     this.onPcr = null;
+    this.onFieldOrder = null;
     this.onRawAudioData = null;
     this.transcoded_audio_codec_ = null;
   }
@@ -1169,8 +1188,15 @@ class TSDemuxer {
         const picture = parseSlicePictureId(nalu_payload.data, this.h264_params_);
         if (picture && picture.firstMb === 0) {
           first_picture ??= picture;
-          unpaired_field =
-            picture.field && !(unpaired_field && isComplementaryField(unpaired_field, picture)) ? picture : null;
+          if (!picture.field) {
+            unpaired_field = null;
+            this.updateFieldOrder(frameFieldOrder(picture));
+          } else if (unpaired_field && isComplementaryField(unpaired_field, picture)) {
+            this.updateFieldOrder(fieldPairOrder(unpaired_field, picture));
+            unpaired_field = null;
+          } else {
+            unpaired_field = picture;
+          }
         }
       }
 
@@ -1195,6 +1221,7 @@ class TSDemuxer {
     if (pending) {
       this.pending_video_field_ = null;
       if (first_picture && units.length && isComplementaryField(pending.field, first_picture)) {
+        this.updateFieldOrder(fieldPairOrder(pending.field, first_picture));
         for (const unit of units) {
           if (unit.type !== H264NaluType.kSliceAUD) {
             pending.sample.units.push(unit);
@@ -1237,6 +1264,22 @@ class TSDemuxer {
       }
       this.pushVideoSample(avc_sample);
     }
+  }
+
+  private updateFieldOrder(order: PlayerVideoFieldOrder | null): void {
+    if (order === null) {
+      return;
+    }
+    if (order === this.field_order_) {
+      this.field_order_mismatches_ = 0;
+      return;
+    }
+    if (this.field_order_ !== null && ++this.field_order_mismatches_ < FIELD_ORDER_CHANGE_PICTURES) {
+      return;
+    }
+    this.field_order_ = order;
+    this.field_order_mismatches_ = 0;
+    this.onFieldOrder?.(order);
   }
 
   private pushVideoSample(sample: Record<string, unknown> & { length: number }): void {
@@ -1454,7 +1497,7 @@ class TSDemuxer {
 
     // Interlace from codec metadata: H.264 frame_mbs_only_flag == 0 or
     // H.265 field_seq/interlaced_source. The render pipeline enables bwdif
-    // when this is true (TFF).
+    // when this is true.
     meta.mayBeInterlaced =
       (details.frame_mbs_only_flag as unknown) === 0 || (details.interlaced_source as unknown) === true;
 

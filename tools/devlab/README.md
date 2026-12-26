@@ -46,6 +46,9 @@ Channels for the web player's automatic deinterlacing (`MCAST_SCAN_CHANNELS`):
   of one 25 fps frame, so the moving pattern combs on every motion. Codec
   metadata declares interlaced scan, so auto deinterlacing must enable bwdif
   and the combing must disappear.
+- **mcast 1080i-bff (h264-mp2)** — the same with the bottom field first. The
+  player must read the field order from the stream; with the wrong order, motion
+  jumps back and forth and leaves ghosts.
 - **mcast 1080p (h264-mp2)** — progressive control at the resolution gate; bwdif
   must stay off.
 - **mcast 2160p (hevc-aac)** — above-1080 control; deinterlacing is gated off
