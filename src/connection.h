@@ -9,14 +9,7 @@
 #include <sys/types.h>
 
 /* Per-connection HTTP state (unified event-driven within each worker) */
-typedef enum {
-  CONN_READ_REQ_LINE = 0,
-  CONN_READ_HEADERS,
-  CONN_ROUTE,
-  CONN_SSE,
-  CONN_STREAMING,
-  CONN_CLOSING
-} conn_state_t;
+typedef enum { CONN_READ_REQUEST = 0, CONN_ROUTE, CONN_SSE, CONN_STREAMING, CONN_CLOSING } conn_state_t;
 
 #define INBUF_SIZE 8192
 
@@ -60,14 +53,8 @@ typedef struct connection_s {
   /* Backpressure and monitoring */
   size_t queue_limit_bytes;
   size_t queue_bytes_highwater;
-  size_t queue_buffers_highwater;
   uint64_t dropped_packets;
   uint64_t dropped_bytes;
-  /* Number of times an upstream TCP session attached to this connection paused
-   * its reads due to client-side backpressure (HWM crossed).  Pure pause
-   * counter — has no relation to dropped_packets.  UDP paths never increment
-   * this since they don't pause; their congestion shows up in dropped_packets. */
-  uint32_t backpressure_events;
   int stream_registered;
   double queue_avg_bytes;
   int slow_active;
@@ -122,13 +109,6 @@ void connection_handle_read(connection_t *c);
  * @param c Connection
  */
 connection_write_status_t connection_handle_write(connection_t *c);
-
-/**
- * Route HTTP request and start appropriate handler
- * @param c Connection
- * @return 0 on success, -1 on error
- */
-int connection_route_and_start(connection_t *c);
 
 /**
  * Set socket to non-blocking mode
@@ -194,13 +174,6 @@ int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_
 /* Backing capacity currently queued, including shared multicast batches.
  * Partial sends retain the entire backing buffer until the entry is removed. */
 static inline size_t connection_queue_bytes(const connection_t *c) { return c->send_queue.memory_bytes; }
-
-/* Record one upstream-pause edge.  Called by per-transport pause helpers
- * (http_proxy_pause_upstream, rtsp_pause_upstream) on the 0->1 transition. */
-static inline void connection_record_pause(connection_t *c) {
-  if (c)
-    c->backpressure_events++;
-}
 
 /**
  * Returns true when the client send queue has reached the HWM and upstream

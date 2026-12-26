@@ -484,7 +484,7 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
           if (events[e].events & POLLER_IN) {
             /* After routing, only monitor for disconnects and drain stray input.
              * The request parser and input mapping may already be released. */
-            if (c->state != CONN_READ_REQ_LINE && c->state != CONN_READ_HEADERS) {
+            if (c->state != CONN_READ_REQUEST) {
               /* Client sent data or disconnected during streaming.
                * Drain all available data for edge-triggered pollers. */
               char discard_buffer[1024];
