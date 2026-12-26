@@ -37,9 +37,6 @@ typedef struct {
 /* RTSP response buffer - for server responses and SDP descriptions */
 #define RTSP_RESPONSE_BUFFER_SIZE 4096
 
-/* RTSP request buffer - for building outgoing requests */
-#define RTSP_REQUEST_BUFFER_SIZE 4096
-
 /* RTSP headers buffer - for extra headers in requests */
 #define RTSP_HEADERS_BUFFER_SIZE 1024
 
@@ -59,6 +56,12 @@ typedef struct {
 #define RTSP_SERVER_PATH_SIZE 2048
 
 #define RTSP_CREDENTIAL_SIZE 128
+
+/* Authorization header - the Digest form repeats the full request URL */
+#define RTSP_AUTH_HEADER_SIZE (RTSP_SERVER_URL_SIZE + RTSP_HEADERS_BUFFER_SIZE)
+
+/* RTSP request buffer - request line, Authorization and the other headers */
+#define RTSP_REQUEST_BUFFER_SIZE (RTSP_SERVER_URL_SIZE + RTSP_AUTH_HEADER_SIZE + 2 * RTSP_HEADERS_BUFFER_SIZE)
 
 /* URL copy buffer - for URL parsing operations. Same sizing rationale as
  * RTSP_SERVER_URL_SIZE. */
@@ -229,6 +232,7 @@ typedef struct {
   size_t pending_request_len;                     /* Total length of pending request */
   size_t pending_request_sent;                    /* Bytes already sent */
   size_t response_buffer_pos;                     /* Current position in response buffer */
+  size_t interleaved_skip;                        /* Bytes of an oversized interleaved frame still to discard */
   int awaiting_response;                          /* Flag: waiting for response */
 
   /* Keepalive tracking */

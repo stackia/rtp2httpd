@@ -44,6 +44,14 @@ static const char rtsp_default_user_agent[] = "rtp2httpd/" VERSION;
 #define RTSP_RESPONSE_DURATION 3
 #define RTSP_RESPONSE_METADATA_READY 4
 #define RTSP_RESPONSE_ERROR -1
+
+/* rtsp_parse_response_header() results */
+#define RTSP_PARSE_COMPLETE 0
+#define RTSP_PARSE_INCOMPLETE 1
+#define RTSP_PARSE_REDIRECTED 2 /* Reconnecting to the server named by Location */
+#define RTSP_PARSE_RETRY 3      /* State rewound; the request must be sent again */
+#define RTSP_PARSE_ERROR -1
+
 /* Helper function prototypes */
 static int rtsp_prepare_request(rtsp_session_t *session, const char *method, const char *url,
                                 const char *extra_headers);
@@ -66,8 +74,6 @@ static int rtsp_initiate_teardown(rtsp_session_t *session);
 static int rtsp_reconnect_for_teardown(rtsp_session_t *session);
 static int rtsp_base64_encode(const uint8_t *input, size_t input_len, char *output, size_t output_size);
 static int rtsp_parse_www_authenticate(rtsp_session_t *session, const char *www_auth_header);
-static void rtsp_build_digest_response(rtsp_session_t *session, const char *method, const char *uri, char *response_out,
-                                       size_t response_size);
 static int rtsp_build_basic_auth_header(rtsp_session_t *session, char *output, size_t output_size);
 static int rtsp_handle_terminal_socket_event(rtsp_session_t *session, uint32_t events);
 
@@ -203,57 +209,35 @@ static int rtsp_parse_www_authenticate(rtsp_session_t *session, const char *www_
   return -1;
 }
 
+#define RTSP_MD5_HEX_SIZE 33
+
+static void rtsp_md5_hex(char *input, char output[RTSP_MD5_HEX_SIZE]) {
+  uint8_t digest[16];
+
+  md5String(input, digest);
+  for (size_t i = 0; i < sizeof(digest); i++)
+    snprintf(output + i * 2, 3, "%02x", digest[i]);
+}
+
 /*
  * Build Digest authentication response string
  * Implements RFC 2617 Digest Access Authentication
  */
-static void rtsp_build_digest_response(rtsp_session_t *session, const char *method, const char *uri, char *response_out,
-                                       size_t response_size) {
-  uint8_t ha1_digest[16], ha2_digest[16], response_digest[16];
-  char ha1_hex[33], ha2_hex[33], response_hex[33];
-  char ha1_input[512], ha2_input[512], response_input[512];
+static void rtsp_build_digest_response(const rtsp_session_t *session, const char *method, const char *uri,
+                                       char response_out[RTSP_MD5_HEX_SIZE]) {
+  char ha1[RTSP_MD5_HEX_SIZE];
+  char ha2[RTSP_MD5_HEX_SIZE];
+  /* Largest input is METHOD:uri, where uri can fill a whole URL buffer */
+  char input[RTSP_SERVER_URL_SIZE + 32];
 
-  if (!session || !method || !uri || !response_out || response_size < 33)
-    return;
+  snprintf(input, sizeof(input), "%s:%s:%s", session->username, session->auth_realm, session->password);
+  rtsp_md5_hex(input, ha1);
 
-  /* Calculate HA1 = MD5(username:realm:password) */
-  snprintf(ha1_input, sizeof(ha1_input), "%s:%s:%s", session->username, session->auth_realm, session->password);
-  md5String(ha1_input, ha1_digest);
+  snprintf(input, sizeof(input), "%s:%s", method, uri);
+  rtsp_md5_hex(input, ha2);
 
-  /* Convert HA1 to hex */
-  for (int i = 0; i < 16; i++)
-    sprintf(&ha1_hex[i * 2], "%02x", ha1_digest[i]);
-  ha1_hex[32] = '\0';
-
-  /* Calculate HA2 = MD5(method:uri) */
-  int ha2_len = snprintf(ha2_input, sizeof(ha2_input), "%s:%s", method, uri);
-  if (ha2_len >= (int)sizeof(ha2_input)) {
-    logger(LOG_ERROR, "RTSP: Method and URI too long for HA2 calculation");
-    return;
-  }
-  md5String(ha2_input, ha2_digest);
-
-  /* Convert HA2 to hex */
-  for (int i = 0; i < 16; i++)
-    sprintf(&ha2_hex[i * 2], "%02x", ha2_digest[i]);
-  ha2_hex[32] = '\0';
-
-  /* Calculate response = MD5(HA1:nonce:HA2) */
-  snprintf(response_input, sizeof(response_input), "%s:%s:%s", ha1_hex, session->auth_nonce, ha2_hex);
-  md5String(response_input, response_digest);
-
-  /* Convert response to hex */
-  for (int i = 0; i < 16; i++)
-    sprintf(&response_hex[i * 2], "%02x", response_digest[i]);
-  response_hex[32] = '\0';
-
-  /* Copy response (response_hex is always 32 chars + null) */
-  if (response_size > 32) {
-    memcpy(response_out, response_hex, 33); /* Include null terminator */
-  } else {
-    memcpy(response_out, response_hex, response_size - 1);
-    response_out[response_size - 1] = '\0';
-  }
+  snprintf(input, sizeof(input), "%s:%s:%s", ha1, session->auth_nonce, ha2);
+  rtsp_md5_hex(input, response_out);
 }
 
 /*
@@ -929,6 +913,7 @@ int rtsp_connect(rtsp_session_t *session) {
   /* A fresh control connection: any close seen on the previous one (redirect,
    * TEARDOWN reconnect) no longer applies. */
   session->peer_closed = 0;
+  session->interleaved_skip = 0;
   session->connect_generation++;
 
   /* Resolve hostname first (dual-stack: IPv6 and IPv4 candidates), so the
@@ -1240,7 +1225,7 @@ int rtsp_handle_socket_event(rtsp_session_t *session, uint32_t events) {
  */
 static int rtsp_prepare_request(rtsp_session_t *session, const char *method, const char *url,
                                 const char *extra_headers) {
-  char auth_header_buf[RTSP_HEADERS_BUFFER_SIZE] = "";
+  char auth_header_buf[RTSP_AUTH_HEADER_SIZE] = "";
   const char *auth_header = "";
   const char *extra = extra_headers ? extra_headers : "";
   const char *request_url = url ? url : session->server_url;
@@ -1249,8 +1234,8 @@ static int rtsp_prepare_request(rtsp_session_t *session, const char *method, con
   if (session->username[0] != '\0' && session->password[0] != '\0') {
     if (session->auth_type == RTSP_AUTH_DIGEST && session->auth_nonce[0] != '\0') {
       /* Build Digest authentication header */
-      char digest_response[33];
-      rtsp_build_digest_response(session, method, request_url, digest_response, sizeof(digest_response));
+      char digest_response[RTSP_MD5_HEX_SIZE];
+      rtsp_build_digest_response(session, method, request_url, digest_response);
 
       int auth_len;
       if (session->auth_opaque[0] != '\0') {
@@ -1267,7 +1252,8 @@ static int rtsp_prepare_request(rtsp_session_t *session, const char *method, con
       }
 
       if (auth_len >= (int)sizeof(auth_header_buf)) {
-        logger(LOG_ERROR, "RTSP: Digest authorization header too long, truncated");
+        logger(LOG_ERROR, "RTSP: Digest authorization header too long");
+        return -1;
       }
       auth_header = auth_header_buf;
     } else if (session->auth_type == RTSP_AUTH_BASIC || session->auth_type == RTSP_AUTH_NONE) {
@@ -1490,7 +1476,7 @@ static int rtsp_try_receive_response(rtsp_session_t *session) {
   int parse_result = rtsp_parse_response_header(session, (const char *)session->response_buffer, nul_pos,
                                                 &response_offset, &response_len, resp_hdrs, &resp_num_headers);
 
-  if (parse_result == 1) {
+  if (parse_result == RTSP_PARSE_INCOMPLETE) {
     if (session->peer_closed) {
       logger(LOG_ERROR, "RTSP: Connection closed with an incomplete response");
       session->awaiting_keepalive_response = 0;
@@ -1500,7 +1486,7 @@ static int rtsp_try_receive_response(rtsp_session_t *session) {
      * to free buffer space and forward media data while waiting for RTSP
      * response */
     if (session->transport_mode == RTSP_TRANSPORT_TCP && session->conn && session->response_buffer_pos > 0 &&
-        session->response_buffer[0] == '$') {
+        (session->response_buffer[0] == '$' || session->interleaved_skip > 0)) {
       int drain_result = rtsp_process_interleaved_buffer(session, session->conn);
       if (drain_result == -2) {
         /* ANNOUNCE received during drain - propagate stream end signal */
@@ -1548,11 +1534,15 @@ static int rtsp_try_receive_response(rtsp_session_t *session) {
     return RTSP_RESPONSE_ERROR;
   }
 
-  /* Handle redirect case */
-  if (parse_result == 2) {
-    /* Redirect in progress - state machine will handle it */
+  if (parse_result == RTSP_PARSE_REDIRECTED) {
+    /* The new connection drives the state machine once it completes */
     session->response_buffer_pos = 0;
     return RTSP_RESPONSE_OK;
+  }
+
+  if (parse_result == RTSP_PARSE_RETRY) {
+    session->response_buffer_pos = 0;
+    return RTSP_RESPONSE_ADVANCE;
   }
 
   /* Calculate data remaining after the RTSP response */
@@ -1937,8 +1927,12 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
       else
         timeout_sec = RTSP_HANDSHAKE_TIMEOUT_SEC;
       break;
+    case RTSP_STATE_SENDING_OPTIONS:
+    case RTSP_STATE_SENDING_DESCRIBE:
     case RTSP_STATE_AWAITING_DESCRIBE:
+    case RTSP_STATE_SENDING_SETUP:
     case RTSP_STATE_AWAITING_SETUP:
+    case RTSP_STATE_SENDING_PLAY:
     case RTSP_STATE_AWAITING_PLAY:
     case RTSP_STATE_RECONNECTING:
       timeout_sec = RTSP_HANDSHAKE_TIMEOUT_SEC;
@@ -2005,6 +1999,11 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
   return 0;
 }
 
+static void rtsp_consume_buffer(rtsp_session_t *session, size_t len) {
+  memmove(session->response_buffer, session->response_buffer + len, session->response_buffer_pos - len);
+  session->response_buffer_pos -= len;
+}
+
 /**
  * Process '$'-prefixed interleaved frames already in response_buffer.
  * Does NOT recv() from socket — only consumes complete frames from buffer.
@@ -2013,7 +2012,17 @@ int rtsp_session_tick(rtsp_session_t *session, int64_t now) {
  */
 static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t *conn) {
   int bytes_forwarded = 0;
-  while (session->response_buffer_pos >= 4) {
+  while (session->response_buffer_pos > 0) {
+    if (session->interleaved_skip > 0) {
+      size_t skip = session->interleaved_skip;
+      if (skip > session->response_buffer_pos)
+        skip = session->response_buffer_pos;
+      rtsp_consume_buffer(session, skip);
+      session->interleaved_skip -= skip;
+      continue;
+    }
+    if (session->response_buffer_pos < 4)
+      break;
     if (session->response_buffer[0] != '$') {
       /* Not interleaved data, check if it's an RTSP request from server */
       if (session->response_buffer_pos >= 8 && (strncmp((char *)session->response_buffer, "ANNOUNCE", 8) == 0 ||
@@ -2051,8 +2060,7 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
           }
 
           /* Remove processed message from buffer */
-          memmove(session->response_buffer, session->response_buffer + msg_len, session->response_buffer_pos - msg_len);
-          session->response_buffer_pos -= msg_len;
+          rtsp_consume_buffer(session, msg_len);
 
           if (is_announce) {
             logger(LOG_INFO, "RTSP: Server sent ANNOUNCE, stream may be ending");
@@ -2073,28 +2081,18 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
     uint8_t channel = session->response_buffer[1];
     uint16_t packet_length = (session->response_buffer[2] << 8) | session->response_buffer[3];
 
+    /* Bound against the destination pool buffer before waiting for the whole
+     * frame: one larger than response_buffer would never become complete. */
+    if (packet_length > BUFFER_POOL_BUFFER_SIZE) {
+      logger(LOG_ERROR, "RTSP: Dropping oversized interleaved frame (%d bytes, max %d)", packet_length,
+             BUFFER_POOL_BUFFER_SIZE);
+      session->interleaved_skip = 4 + (size_t)packet_length;
+      continue;
+    }
+
     /* Check if we have the complete packet */
     if (session->response_buffer_pos < 4 + (size_t)packet_length) {
       break; /* Wait for more data */
-    }
-
-    /* Sanity check: bound against the destination pool buffer. */
-    if (packet_length > BUFFER_POOL_BUFFER_SIZE) {
-      logger(LOG_ERROR,
-             "RTSP: Received packet too large (%d bytes, max %d), attempting "
-             "resync",
-             packet_length, BUFFER_POOL_BUFFER_SIZE);
-      uint8_t *next_marker = memchr(session->response_buffer + 1, '$', session->response_buffer_pos - 1);
-      if (next_marker) {
-        size_t skip = next_marker - session->response_buffer;
-        memmove(session->response_buffer, next_marker, session->response_buffer_pos - skip);
-        session->response_buffer_pos -= skip;
-        logger(LOG_DEBUG, "RTSP: Resynced stream, skipped %zu bytes", skip);
-      } else {
-        session->response_buffer_pos = 0;
-        logger(LOG_DEBUG, "RTSP: No sync marker found, buffer reset");
-      }
-      break;
     }
 
     /* Process RTP/RTCP packet based on channel.
@@ -2124,10 +2122,7 @@ static int rtsp_process_interleaved_buffer(rtsp_session_t *session, connection_t
     }
 
     /* Remove processed packet from buffer */
-    int total_packet_size = 4 + packet_length;
-    memmove(session->response_buffer, &session->response_buffer[total_packet_size],
-            session->response_buffer_pos - total_packet_size);
-    session->response_buffer_pos -= total_packet_size;
+    rtsp_consume_buffer(session, 4 + (size_t)packet_length);
   }
 
   return bytes_forwarded;
@@ -2372,6 +2367,7 @@ static int rtsp_initiate_teardown(rtsp_session_t *session) {
       session->awaiting_keepalive_response = 0;
       session->awaiting_response = 0;
       session->response_buffer_pos = 0;
+      session->interleaved_skip = 0;
 
       if (rtsp_prepare_request(session, RTSP_METHOD_TEARDOWN, NULL, NULL) < 0) {
         logger(LOG_ERROR, "RTSP: Failed to prepare TEARDOWN request");
@@ -2551,10 +2547,10 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
   size_t consumed = 0;
   int status_code = 0;
   int parse_result;
-  int result = 0;
+  int result = RTSP_PARSE_COMPLETE;
 
   if (!headers || !num_headers)
-    return -1;
+    return RTSP_PARSE_ERROR;
 
   *num_headers = 0;
 
@@ -2565,7 +2561,7 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
   if (!rtsp_start) {
     *response_offset = 0;
     *response_len = 0;
-    return 1; /* Need more data */
+    return RTSP_PARSE_INCOMPLETE;
   }
 
   *response_offset = (size_t)(rtsp_start - response);
@@ -2575,12 +2571,12 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
   if (parse_result == 0) {
     *num_headers = 0;
     *response_len = 0;
-    return 1; /* Need more data */
+    return RTSP_PARSE_INCOMPLETE;
   }
   if (parse_result < 0) {
     *num_headers = 0;
     logger(LOG_ERROR, "RTSP: Invalid response format");
-    return -1;
+    return RTSP_PARSE_ERROR;
   }
 
   *response_len = consumed;
@@ -2594,7 +2590,7 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
       size_t total_needed = *response_offset + *response_len + (size_t)cl;
       if (response_buflen < total_needed) {
         *response_len = 0;
-        return 1; /* Need more data */
+        return RTSP_PARSE_INCOMPLETE;
       }
     }
   }
@@ -2646,39 +2642,42 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
 
     session->auth_retry_count++;
 
-    if (session->state == RTSP_STATE_AWAITING_DESCRIBE) {
-      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_DESCRIBE);
-    } else if (session->state == RTSP_STATE_AWAITING_SETUP) {
-      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_SETUP);
-    } else if (session->state == RTSP_STATE_AWAITING_PLAY) {
-      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_PLAY);
-    }
-
-    if (session->state == RTSP_STATE_AWAITING_OPTIONS) {
+    /* Rewind to the state whose advancement sends the challenged request.
+     * Keepalive and TEARDOWN are not repeated: the next keepalive carries the
+     * new credentials, and a refused TEARDOWN ends the session regardless. */
+    switch (session->state) {
+    case RTSP_STATE_AWAITING_OPTIONS:
       rtsp_session_set_state(session, RTSP_STATE_CONNECTED);
-    } else if (session->state == RTSP_STATE_AWAITING_DESCRIBE) {
+      break;
+    case RTSP_STATE_AWAITING_DESCRIBE:
+      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_DESCRIBE);
       rtsp_session_set_state(session, RTSP_STATE_AWAITING_OPTIONS);
-    } else if (session->state == RTSP_STATE_AWAITING_SETUP) {
+      break;
+    case RTSP_STATE_AWAITING_SETUP:
+      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_SETUP);
       rtsp_session_set_state(session, RTSP_STATE_DESCRIBED);
-    } else if (session->state == RTSP_STATE_AWAITING_PLAY) {
+      break;
+    case RTSP_STATE_AWAITING_PLAY:
+      stream_metadata_forget(rtsp_metadata(session), STREAM_METADATA_STAGE_PLAY);
       rtsp_session_set_state(session, RTSP_STATE_SETUP);
+      break;
+    default:
+      goto cleanup;
     }
 
     logger(LOG_DEBUG, "RTSP: Retrying request with %s authentication",
            session->auth_type == RTSP_AUTH_DIGEST ? "Digest" : "Basic");
 
-    result = 0;
+    result = RTSP_PARSE_RETRY;
     goto cleanup;
   } else if (status_code != 200) {
-    if ((status_code == 454 || status_code == 501) && session->awaiting_keepalive_response &&
-        session->use_get_parameter) {
+    if (session->awaiting_keepalive_response && session->use_get_parameter) {
       logger(LOG_DEBUG,
              "RTSP: GET_PARAMETER not supported (code %d), falling back to "
              "OPTIONS for keepalive",
              status_code);
       session->use_get_parameter = 0;
       session->awaiting_keepalive_response = 0;
-      result = 0;
       goto cleanup;
     }
 
@@ -2704,6 +2703,7 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
       }
       logger(LOG_DEBUG, "RTSP: Server advertised methods: %.*s", (int)public_header->value_len, public_header->value);
     } else {
+      session->use_get_parameter = 1;
       logger(LOG_DEBUG, "RTSP: No Public header in OPTIONS response, will try "
                         "GET_PARAMETER with fallback");
     }
@@ -2719,8 +2719,6 @@ static int rtsp_parse_response_header(rtsp_session_t *session, const char *respo
   if (transport_header) {
     rtsp_parse_transport_header(session, transport_header);
   }
-
-  result = 0;
 
 cleanup:
   if (transport_header)
@@ -2987,33 +2985,31 @@ static void rtsp_parse_play_metadata(rtsp_session_t *session, const struct phr_h
 }
 
 /**
- * Resolve a relative URI reference against a base URL per RFC 3986.
- * If base ends with '/', appends directly; otherwise replaces the last
- * path segment.
+ * Resolve a relative control URL against a base URL.
+ * A base ending with '/' is used verbatim, even when the slash follows a query
+ * string: servers commonly build Content-Base as "<request URL>/" and expect it
+ * back unmodified. Otherwise the last path segment is replaced, ignoring any
+ * query string, since that may itself contain slashes.
  */
 static void rtsp_resolve_relative_url(const char *base_url, const char *relative, char *out, size_t out_size) {
-  size_t base_len = strlen(base_url);
-  if (base_len > 0 && base_url[base_len - 1] == '/') {
-    size_t n = snprintf(out, out_size, "%s", base_url);
-    if (n < out_size)
-      snprintf(out + n, out_size - n, "%s", relative);
-  } else {
+  size_t prefix_len = strlen(base_url);
+  const char *separator = "";
+
+  if (prefix_len == 0 || base_url[prefix_len - 1] != '/') {
     const char *authority = strstr(base_url, "://");
-    const char *last_slash = NULL;
-    if (authority) {
-      last_slash = strrchr(authority + 3, '/');
-    }
-    if (last_slash) {
-      size_t prefix_len = (size_t)(last_slash - base_url) + 1;
-      size_t n = snprintf(out, out_size, "%.*s", (int)prefix_len, base_url);
-      if (n < out_size)
-        snprintf(out + n, out_size - n, "%s", relative);
-    } else {
-      size_t n = snprintf(out, out_size, "%s/", base_url);
-      if (n < out_size)
-        snprintf(out + n, out_size - n, "%s", relative);
-    }
+    size_t path_start = authority ? (size_t)(authority - base_url) + 3 : 0;
+
+    prefix_len = strcspn(base_url, "?#");
+    size_t segment_start = prefix_len;
+    while (segment_start > path_start && base_url[segment_start - 1] != '/')
+      segment_start--;
+    if (segment_start > path_start)
+      prefix_len = segment_start;
+    else
+      separator = "/";
   }
+
+  snprintf(out, out_size, "%.*s%s%s", (int)prefix_len, base_url, separator, relative);
 }
 
 static int rtsp_sdp_describes_mp2t_rtp(const char *sdp_body) {
@@ -3393,7 +3389,6 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
     session->last_keepalive_ms = 0;
     session->keepalive_pending = 0;
     session->awaiting_keepalive_response = 0;
-    session->use_get_parameter = 1;
     logger(LOG_INFO, "RTSP: Using TCP interleaved transport (keepalive %dms)", session->keepalive_interval_ms);
 
     /* Parse interleaved channels */
@@ -3416,7 +3411,6 @@ static void rtsp_parse_transport_header(rtsp_session_t *session, const char *tra
     session->last_keepalive_ms = 0;
     session->keepalive_pending = 0;
     session->awaiting_keepalive_response = 0;
-    session->use_get_parameter = 1; /* Try GET_PARAMETER first, fallback to OPTIONS */
     logger(LOG_INFO, "RTSP: Using UDP transport");
 
     /* Parse source parameter if provided */

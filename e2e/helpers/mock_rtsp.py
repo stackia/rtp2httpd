@@ -33,7 +33,9 @@ class _RTSPServerBase:
         close_after_describe: bool = False,
         reset_after_describe: bool = False,
         redirect_describe_to: str | None = None,
-        challenge_describe_once: bool = False,
+        challenge_once: str | None = None,
+        challenge: str = 'Basic realm="mock"',
+        options_public: str | None = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN",
         host: str = "127.0.0.1",
     ):
         """
@@ -56,8 +58,11 @@ class _RTSPServerBase:
                 sending the DESCRIBE response.
             redirect_describe_to: If set, DESCRIBE answers ``302`` with this
                 ``Location`` instead of an SDP body.
-            challenge_describe_once: If set, the first DESCRIBE answers ``401``
-                with a Basic challenge and the retry is served normally.
+            challenge_once: If set, the first request with this method answers
+                ``401`` and the retry is served normally.
+            challenge: ``WWW-Authenticate`` value sent with that ``401``.
+            options_public: ``Public`` header of the OPTIONS response;
+                ``None`` omits it.
             host: Address to listen on (use "::1" for IPv6 loopback).
         """
         self.host = host
@@ -70,8 +75,9 @@ class _RTSPServerBase:
         self._close_after_describe = close_after_describe
         self._reset_after_describe = reset_after_describe
         self._redirect_describe_to = redirect_describe_to
-        self._challenge_describe_once = challenge_describe_once
-        self._describe_challenged = False
+        self._challenge_once = challenge_once
+        self._challenge = challenge
+        self._options_public = options_public
         self._server_sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -179,17 +185,21 @@ class _RTSPServerBase:
                 ):
                     return
 
+                if method == self._challenge_once:
+                    self._challenge_once = None
+                    conn.sendall(
+                        (
+                            f"RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\nWWW-Authenticate: {self._challenge}\r\n\r\n"
+                        ).encode()
+                    )
+                    continue
+
                 if method == "OPTIONS":
                     session_line = ""
                     if self._options_session_id:
                         session_line = f"Session: {self._options_session_id}\r\n"
-                    conn.sendall(
-                        (
-                            f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n"
-                            f"{session_line}"
-                            "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n"
-                        ).encode()
-                    )
+                    public_line = f"Public: {self._options_public}\r\n" if self._options_public else ""
+                    conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n{session_line}{public_line}\r\n".encode())
                 elif method == "DESCRIBE":
                     if self._redirect_describe_to:
                         conn.sendall(
@@ -199,15 +209,6 @@ class _RTSPServerBase:
                             ).encode()
                         )
                         return
-                    if self._challenge_describe_once and not self._describe_challenged:
-                        self._describe_challenged = True
-                        conn.sendall(
-                            (
-                                f"RTSP/1.0 401 Unauthorized\r\nCSeq: {cseq}\r\n"
-                                'WWW-Authenticate: Basic realm="mock"\r\n\r\n'
-                            ).encode()
-                        )
-                        continue
                     if self._custom_sdp is not None:
                         sdp = self._custom_sdp
                     else:
@@ -294,7 +295,9 @@ class MockRTSPServer(_RTSPServerBase):
         close_after_describe: bool = False,
         reset_after_describe: bool = False,
         redirect_describe_to: str | None = None,
-        challenge_describe_once: bool = False,
+        challenge_once: str | None = None,
+        challenge: str = 'Basic realm="mock"',
+        options_public: str | None = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN",
         encapsulate_rtp: bool = True,
         setup_transport: str = "RTP/AVP/TCP;unicast;interleaved=0-1",
         host: str = "127.0.0.1",
@@ -309,7 +312,9 @@ class MockRTSPServer(_RTSPServerBase):
             close_after_describe=close_after_describe,
             reset_after_describe=reset_after_describe,
             redirect_describe_to=redirect_describe_to,
-            challenge_describe_once=challenge_describe_once,
+            challenge_once=challenge_once,
+            challenge=challenge,
+            options_public=options_public,
             host=host,
         )
         self._num_packets = num_packets

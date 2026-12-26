@@ -315,6 +315,33 @@ class TestRTSPContentBase:
         finally:
             rtsp.stop()
 
+    @pytest.mark.parametrize(
+        "content_base, expected_path",
+        [
+            pytest.param(None, "/live/trackID=2", id="request-url"),
+            pytest.param("/live/stream.sdp?sig=a/b/", "/live/stream.sdp?sig=a/b/trackID=2", id="base-with-slash"),
+        ],
+    )
+    def test_slash_in_query_does_not_split_path(self, shared_r2h, content_base, expected_path):
+        """Slashes inside a query string are not path separators, but a
+        Content-Base that ends with a slash is still used verbatim."""
+        rtsp = MockRTSPServer(num_packets=50, sdp_control="trackID=2")
+        origin = f"rtsp://127.0.0.1:{rtsp.port}"
+        rtsp._content_base = content_base and origin + content_base
+        rtsp.start()
+        try:
+            stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}/live/stream.sdp?sig=a/b",
+                read_bytes=1316,
+                timeout=_STREAM_TIMEOUT,
+            )
+            setup_uris = [r["uri"] for r in rtsp.requests_detailed if r["method"] == "SETUP"]
+            assert setup_uris == [origin + expected_path]
+        finally:
+            rtsp.stop()
+
     # -- Deep path + relative control ---------------------------------------
 
     def test_deep_path_relative_control(self, shared_r2h):
