@@ -411,12 +411,8 @@ void connection_report_queue(connection_t *c) {
   if (c->status_index < 0)
     return;
 
-  size_t queue_buffers = c->send_queue.num_queued;
-  size_t queue_bytes = connection_queue_bytes(c);
-
-  status_update_client_queue(c->status_index, queue_bytes, queue_buffers, c->queue_limit_bytes,
-                             c->queue_bytes_highwater, c->queue_buffers_highwater, c->dropped_packets, c->dropped_bytes,
-                             c->backpressure_events, c->slow_active);
+  status_update_client_queue(c->status_index, connection_queue_bytes(c), c->queue_limit_bytes, c->queue_bytes_highwater,
+                             c->dropped_bytes, c->slow_active);
 }
 
 /* Backpressure watermarks for TCP-to-TCP relay flow control.  Upstream modules
@@ -1061,7 +1057,8 @@ int connection_route_and_start(connection_t *c) {
   size_t status_sse_len = strlen(status_sse_route);
   if (status_sse_len == path_len && strncmp(service_path, status_sse_route, path_len) == 0) {
     /* Delegate SSE initialization to status module */
-    return status_handle_sse_init(c);
+    status_handle_sse_init(c);
+    return 0;
   }
   size_t status_api_prefix_len = strlen(status_api_prefix);
   if (path_len >= status_api_prefix_len && strncmp(service_path, status_api_prefix, status_api_prefix_len) == 0) {
