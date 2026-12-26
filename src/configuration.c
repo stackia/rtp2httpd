@@ -1,5 +1,4 @@
 #include "configuration.h"
-#include "embedded_web.h"
 #include "epg.h"
 #include "http.h"
 #include "m3u.h"
@@ -9,7 +8,9 @@
 #include <errno.h>
 #include <getopt.h>
 #include <libgen.h>
+#include <limits.h>
 #include <net/if.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,40 +25,6 @@ bindaddr_t *bind_addresses = NULL;
 /* Config file path for reload */
 static char *config_file_path = NULL;
 
-int cmd_verbosity_set = 0;
-int cmd_udpxy_set = 0;
-int cmd_maxclients_set = 0;
-int cmd_bind_set = 0;
-int cmd_hostname_set = 0;
-int cmd_xff_set = 0;
-int cmd_r2h_token_set = 0;
-int cmd_buffer_pool_max_size_set = 0;
-int cmd_udp_rcvbuf_size_set = 0;
-int cmd_mcast_rejoin_interval_set = 0;
-int cmd_ffmpeg_path_set = 0;
-int cmd_ffmpeg_args_set = 0;
-int cmd_video_snapshot_set = 0;
-int cmd_upstream_interface_set = 0;
-int cmd_upstream_interface_fcc_set = 0;
-int cmd_upstream_interface_rtsp_set = 0;
-int cmd_upstream_interface_multicast_set = 0;
-int cmd_upstream_interface_http_set = 0;
-int cmd_fcc_listen_port_range_set = 0;
-int cmd_status_page_path_set = 0;
-int cmd_player_page_path_set = 0;
-int cmd_app_path_prefix_set = 0;
-int cmd_use_relative_path_in_m3u_set = 0;
-int cmd_workers_set = 0;
-int cmd_external_m3u_url_set = 0;
-int cmd_external_m3u_update_interval_set = 0;
-int cmd_rtsp_stun_server_set = 0;
-int cmd_http_proxy_user_agent_set = 0;
-int cmd_rtsp_user_agent_set = 0;
-int cmd_cors_allow_origin_set = 0;
-int cmd_access_log_set = 0;
-int cmd_log_format_set = 0;
-int cmd_pid_file_set = 0;
-
 enum section_e { SEC_NONE = 0, SEC_BIND, SEC_SERVICES, SEC_GLOBAL };
 
 enum long_option_e {
@@ -68,22 +35,92 @@ enum long_option_e {
   OPT_PID_FILE
 };
 
-/* M3U parsing state variables */
+typedef enum {
+  OPTION_INT,            /* int within [min, max] */
+  OPTION_BOOL,           /* int, 0 or 1 */
+  OPTION_STRING,         /* char *, an empty value is stored as "" */
+  OPTION_STRING_OR_NULL, /* char *, an empty value is stored as NULL */
+  OPTION_IFNAME,         /* char[IFNAMSIZ] */
+  OPTION_PORT_RANGE,     /* int pair: first and last port */
+  OPTION_PAGE_PATH,      /* char * pair: "/path" and route "path"; must not be empty */
+  OPTION_PATH_PREFIX     /* char * pair: "/path" and route "path"; empty means no prefix */
+} option_type_t;
+
+typedef struct option_def_s {
+  const char *name; /* Key in the [global] section */
+  int cli_opt;      /* getopt_long() return value */
+  option_type_t type;
+  size_t offset;             /* Field in config_t */
+  size_t offset2;            /* Second field of the pair types */
+  const char *default_value; /* Parsed like a configured value; NULL leaves the field zeroed */
+  int min;
+  int max;
+} option_def_t;
+
+#define FIELD(name) offsetof(config_t, name)
+
+/* Every scalar and string option. Defaults, the config file, the command line,
+ * reload and snapshots all walk this table, so an option added here gets the
+ * same precedence and ownership rules as the others. */
+static const option_def_t options[] = {
+    {"verbosity", 'v', OPTION_INT, FIELD(verbosity), 0, "1", INT_MIN, INT_MAX},
+    {"maxclients", 'm', OPTION_INT, FIELD(maxclients), 0, "5", 1, CONFIG_MAX_CLIENTS},
+    {"workers", 'w', OPTION_INT, FIELD(workers), 0, "1", 1, CONFIG_MAX_WORKERS},
+    {"buffer-pool-max-size", 'b', OPTION_INT, FIELD(buffer_pool_max_size), 0, "16384", 1, INT_MAX},
+    {"udp-rcvbuf-size", 'B', OPTION_INT, FIELD(udp_rcvbuf_size), 0, "524288", 65536, INT_MAX},
+    {"mcast-rejoin-interval", 'R', OPTION_INT, FIELD(mcast_rejoin_interval), 0, "0", 0, INT_MAX},
+    {"external-m3u-update-interval", 'I', OPTION_INT, FIELD(external_m3u_update_interval), 0, "7200", 0, INT_MAX},
+    {"udpxy", 'U', OPTION_BOOL, FIELD(udpxy), 0, "yes", 0, 0},
+    {"xff", 'X', OPTION_BOOL, FIELD(xff), 0, "no", 0, 0},
+    {"video-snapshot", 'S', OPTION_BOOL, FIELD(video_snapshot), 0, "no", 0, 0},
+    {"use-relative-path-in-m3u", OPT_USE_RELATIVE_PATH_IN_M3U, OPTION_BOOL, FIELD(use_relative_path_in_m3u), 0, "no", 0,
+     0},
+    {"hostname", 'H', OPTION_STRING, FIELD(hostname), 0, NULL, 0, 0},
+    {"r2h-token", 'T', OPTION_STRING, FIELD(r2h_token), 0, NULL, 0, 0},
+    {"ffmpeg-path", 'F', OPTION_STRING, FIELD(ffmpeg_path), 0, NULL, 0, 0},
+    {"ffmpeg-args", 'A', OPTION_STRING, FIELD(ffmpeg_args), 0, "-hwaccel none", 0, 0},
+    {"external-m3u", 'M', OPTION_STRING, FIELD(external_m3u_url), 0, NULL, 0, 0},
+    {"cors-allow-origin", 'O', OPTION_STRING, FIELD(cors_allow_origin), 0, NULL, 0, 0},
+    {"rtsp-stun-server", 'N', OPTION_STRING_OR_NULL, FIELD(rtsp_stun_server), 0, NULL, 0, 0},
+    {"http-proxy-user-agent", 'g', OPTION_STRING_OR_NULL, FIELD(http_proxy_user_agent), 0, NULL, 0, 0},
+    {"rtsp-user-agent", 'u', OPTION_STRING_OR_NULL, FIELD(rtsp_user_agent), 0, NULL, 0, 0},
+    {"access-log", OPT_ACCESS_LOG, OPTION_STRING_OR_NULL, FIELD(access_log), 0, NULL, 0, 0},
+    {"log-format", OPT_LOG_FORMAT, OPTION_STRING_OR_NULL, FIELD(log_format), 0, DEFAULT_ACCESS_LOG_FORMAT, 0, 0},
+    {"pid-file", OPT_PID_FILE, OPTION_STRING_OR_NULL, FIELD(pid_file), 0, NULL, 0, 0},
+    {"upstream-interface", 'i', OPTION_IFNAME, FIELD(upstream_interface), 0, NULL, 0, 0},
+    {"upstream-interface-fcc", 'f', OPTION_IFNAME, FIELD(upstream_interface_fcc), 0, NULL, 0, 0},
+    {"upstream-interface-rtsp", 't', OPTION_IFNAME, FIELD(upstream_interface_rtsp), 0, NULL, 0, 0},
+    {"upstream-interface-multicast", 'r', OPTION_IFNAME, FIELD(upstream_interface_multicast), 0, NULL, 0, 0},
+    {"upstream-interface-http", 'y', OPTION_IFNAME, FIELD(upstream_interface_http), 0, NULL, 0, 0},
+    {"fcc-listen-port-range", 'P', OPTION_PORT_RANGE, FIELD(fcc_listen_port_min), FIELD(fcc_listen_port_max), NULL, 0,
+     0},
+    {"status-page-path", 's', OPTION_PAGE_PATH, FIELD(status_page_path), FIELD(status_page_route), "/status", 0, 0},
+    {"player-page-path", 'p', OPTION_PAGE_PATH, FIELD(player_page_path), FIELD(player_page_route), "/player", 0, 0},
+    {"app-path-prefix", OPT_APP_PATH_PREFIX, OPTION_PATH_PREFIX, FIELD(app_path_prefix), FIELD(app_path_route), "", 0,
+     0},
+};
+
+#undef FIELD
+
+/* Options given on the command line. They outrank the config file and survive a
+ * reload. */
+static bool option_from_cli[ARRAY_SIZE(options)];
+static bool bind_from_cli = false;
+
+/* Inline M3U collected from the [services] section(s) */
 static char *inline_m3u_buffer = NULL;
 static size_t inline_m3u_buffer_size = 0;
 static size_t inline_m3u_buffer_used = 0;
 
-/* Helper functions for parsing */
-
 /* Skip whitespace and extract next token */
 static char *extract_token(char *line, int *pos) {
   int i = *pos;
-  int j = i;
+  int j;
 
-  while (isspace(line[i]))
+  while (isspace((unsigned char)line[i]))
     i++;
   j = i;
-  while (line[j] != '\0' && !isspace(line[j]))
+  while (line[j] != '\0' && !isspace((unsigned char)line[j]))
     j++;
 
   *pos = j;
@@ -96,75 +133,39 @@ static int parse_bool(const char *value) {
          (strcasecmp("1", value) == 0);
 }
 
-/* Set config value if not already set by command line */
-static int set_if_not_cmd_override(int cmd_flag, const char *param_name) {
-  if (cmd_flag) {
-    logger(LOG_WARN, "Config file value \"%s\" ignored (already set on command line)", param_name);
-    return 0;
+static void *option_field(config_t *target, size_t offset) { return (char *)target + offset; }
+
+/* The strings an option owns: slot 0 and, for path pairs, slot 1. NULL when the
+ * option has no such slot. */
+static char **option_string(config_t *target, const option_def_t *opt, int slot) {
+  switch (opt->type) {
+  case OPTION_STRING:
+  case OPTION_STRING_OR_NULL:
+    return slot == 0 ? option_field(target, opt->offset) : NULL;
+  case OPTION_PAGE_PATH:
+  case OPTION_PATH_PREFIX:
+    return option_field(target, slot == 0 ? opt->offset : opt->offset2);
+  default:
+    return NULL;
   }
-  return 1;
 }
 
-/* Free a string pointer if not NULL */
-static void safe_free_string(char **str) {
-  if (*str != NULL) {
-    free(*str);
-    *str = NULL;
-  }
+static void set_string(char **dst, const char *value) {
+  free(*dst);
+  *dst = value ? strdup(value) : NULL;
 }
 
-static void free_config_strings(config_t *target, bool force_free) {
-  if (!cmd_hostname_set || force_free)
-    safe_free_string(&target->hostname);
-  if (!cmd_r2h_token_set || force_free)
-    safe_free_string(&target->r2h_token);
-  if (!cmd_ffmpeg_path_set || force_free)
-    safe_free_string(&target->ffmpeg_path);
-  if (!cmd_ffmpeg_args_set || force_free)
-    safe_free_string(&target->ffmpeg_args);
-  if (!cmd_status_page_path_set || force_free) {
-    safe_free_string(&target->status_page_path);
-    safe_free_string(&target->status_page_route);
+/* Free the strings of a config; keep_cli spares those given on the command line. */
+static void free_config_strings(config_t *target, bool keep_cli) {
+  for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+    if (keep_cli && option_from_cli[i])
+      continue;
+    for (int slot = 0; slot < 2; slot++) {
+      char **str = option_string(target, &options[i], slot);
+      if (str)
+        set_string(str, NULL);
+    }
   }
-  if (!cmd_player_page_path_set || force_free) {
-    safe_free_string(&target->player_page_path);
-    safe_free_string(&target->player_page_route);
-  }
-  if (!cmd_app_path_prefix_set || force_free) {
-    safe_free_string(&target->app_path_prefix);
-    safe_free_string(&target->app_path_route);
-  }
-  if (!cmd_external_m3u_url_set || force_free)
-    safe_free_string(&target->external_m3u_url);
-  if (!cmd_rtsp_stun_server_set || force_free)
-    safe_free_string(&target->rtsp_stun_server);
-  if (!cmd_http_proxy_user_agent_set || force_free)
-    safe_free_string(&target->http_proxy_user_agent);
-  if (!cmd_rtsp_user_agent_set || force_free)
-    safe_free_string(&target->rtsp_user_agent);
-  if (!cmd_cors_allow_origin_set || force_free)
-    safe_free_string(&target->cors_allow_origin);
-  if (!cmd_access_log_set || force_free)
-    safe_free_string(&target->access_log);
-  if (!cmd_log_format_set || force_free)
-    safe_free_string(&target->log_format);
-  if (!cmd_pid_file_set || force_free)
-    safe_free_string(&target->pid_file);
-}
-
-static int snapshot_string(char **dst, char *src, int keep_shallow) {
-  if (keep_shallow) {
-    *dst = src;
-    return 0;
-  }
-
-  if (!src) {
-    *dst = NULL;
-    return 0;
-  }
-
-  *dst = strdup(src);
-  return *dst ? 0 : -1;
 }
 
 static int bind_path_is_valid(const char *path) {
@@ -173,31 +174,19 @@ static int bind_path_is_valid(const char *path) {
   return strpbrk(path, " \t\r\n") == NULL;
 }
 
-static void add_bindaddr_tcp(char *node, char *service) {
-  bindaddr_t *ba = malloc(sizeof(bindaddr_t));
+/* Prepend a bind address, taking ownership of the strings. */
+static void add_bindaddr(bindaddr_type_t type, char *node, char *service, char *path) {
+  bindaddr_t *ba = calloc(1, sizeof(*ba));
   if (!ba) {
     logger(LOG_ERROR, "Failed to allocate bind address");
     free(node);
     free(service);
-    return;
-  }
-  memset(ba, 0, sizeof(*ba));
-  ba->type = BIND_ADDR_TCP;
-  ba->node = node;
-  ba->service = service;
-  ba->next = bind_addresses;
-  bind_addresses = ba;
-}
-
-static void add_bindaddr_unix(char *path) {
-  bindaddr_t *ba = malloc(sizeof(bindaddr_t));
-  if (!ba) {
-    logger(LOG_ERROR, "Failed to allocate Unix socket bind address");
     free(path);
     return;
   }
-  memset(ba, 0, sizeof(*ba));
-  ba->type = BIND_ADDR_UNIX;
+  ba->type = type;
+  ba->node = node;
+  ba->service = service;
   ba->path = path;
   ba->next = bind_addresses;
   bind_addresses = ba;
@@ -247,118 +236,138 @@ static int parse_port_range_value(const char *value, int *min_port, int *max_por
   return 0;
 }
 
-/* Generic function to set page path and route */
-static void set_page_path_value(const char *value, const char *page_name, char **path_ptr, char **route_ptr) {
+/* Normalize a path to one leading and no trailing slash, and store it together
+ * with its slash-less route. Without any path component the result is the root
+ * page "/" for a page path, and "" for a mount prefix. */
+static int set_path_pair(const option_def_t *opt, const char *value) {
   char normalized[HTTP_URL_BUFFER_SIZE];
-  size_t len = 0;
-  const char *src;
+  char **path_ptr = option_string(&config, opt, 0);
+  char **route_ptr = option_string(&config, opt, 1);
+  char *path, *route;
+  size_t len;
 
-  if (!value || value[0] == '\0') {
-    logger(LOG_ERROR, "%s-page-path cannot be empty, keeping previous value", page_name);
-    return;
+  if (opt->type == OPTION_PAGE_PATH && value[0] == '\0') {
+    logger(LOG_ERROR, "%s cannot be empty, keeping previous value", opt->name);
+    return -1;
   }
 
-  src = value;
-  while (*src == '/')
-    src++;
-
-  normalized[len++] = '/';
-
-  while (*src && len < sizeof(normalized) - 1)
-    normalized[len++] = *src++;
-
-  if (*src != '\0') {
-    logger(LOG_ERROR, "%s-page-path is too long, keeping previous value", page_name);
-    return;
+  value += strspn(value, "/");
+  len = strlen(value);
+  if (len + 1 >= sizeof(normalized)) {
+    logger(LOG_ERROR, "%s is too long, keeping previous value", opt->name);
+    return -1;
   }
-
-  while (len > 1 && normalized[len - 1] == '/')
+  while (len > 0 && value[len - 1] == '/')
     len--;
 
-  normalized[len] = '\0';
+  snprintf(normalized, sizeof(normalized), "/%.*s", (int)len, value);
 
-  safe_free_string(path_ptr);
-  safe_free_string(route_ptr);
-
-  *path_ptr = strdup(normalized);
-  if (!*path_ptr) {
-    logger(LOG_ERROR, "Failed to allocate %s-page-path", page_name);
-    *route_ptr = NULL;
-    return;
+  path = strdup(len == 0 && opt->type == OPTION_PATH_PREFIX ? "" : normalized);
+  route = strdup(normalized + 1);
+  if (!path || !route) {
+    logger(LOG_ERROR, "Failed to allocate %s", opt->name);
+    free(path);
+    free(route);
+    return -1;
   }
 
-  if (normalized[1] != '\0')
-    *route_ptr = strdup(normalized + 1);
-  else
-    *route_ptr = strdup("");
-
-  if (!*route_ptr) {
-    logger(LOG_ERROR, "Failed to allocate %s-page-path route", page_name);
-    safe_free_string(path_ptr);
-  }
+  free(*path_ptr);
+  free(*route_ptr);
+  *path_ptr = path;
+  *route_ptr = route;
+  return 0;
 }
 
-static void set_status_page_path_value(const char *value) {
-  set_page_path_value(value, "status", &config.status_page_path, &config.status_page_route);
-}
+/* Parse a value into the global config. An invalid value is logged and leaves
+ * the current one in place. */
+static int option_apply(const option_def_t *opt, const char *value) {
+  void *field = option_field(&config, opt->offset);
 
-static void set_player_page_path_value(const char *value) {
-  set_page_path_value(value, "player", &config.player_page_path, &config.player_page_route);
-}
-
-static void set_app_path_prefix_value(const char *value) {
-  char normalized[HTTP_URL_BUFFER_SIZE];
-  size_t len = 0;
-  const char *src;
-
-  normalized[0] = '\0';
-
-  if (!value)
-    value = "";
-
-  src = value;
-  while (*src == '/')
-    src++;
-
-  if (*src != '\0') {
-    normalized[len++] = '/';
-
-    while (*src && len < sizeof(normalized) - 1)
-      normalized[len++] = *src++;
-
-    if (*src != '\0') {
-      logger(LOG_ERROR, "app-path-prefix is too long, keeping previous value");
-      return;
+  switch (opt->type) {
+  case OPTION_INT: {
+    int number = atoi(value);
+    if (number < opt->min || number > opt->max) {
+      if (opt->max == INT_MAX)
+        logger(LOG_ERROR, "Invalid %s value: %s (must be >= %d), ignoring", opt->name, value, opt->min);
+      else
+        logger(LOG_ERROR, "Invalid %s value: %s (must be between %d and %d), ignoring", opt->name, value, opt->min,
+               opt->max);
+      return -1;
     }
-
-    while (len > 0 && normalized[len - 1] == '/')
-      len--;
+    *(int *)field = number;
+    return 0;
   }
-
-  normalized[len] = '\0';
-
-  safe_free_string(&config.app_path_prefix);
-  safe_free_string(&config.app_path_route);
-
-  config.app_path_prefix = strdup(normalized);
-  if (!config.app_path_prefix) {
-    logger(LOG_ERROR, "Failed to allocate app-path-prefix");
-    config.app_path_route = NULL;
-    return;
+  case OPTION_BOOL:
+    *(int *)field = parse_bool(value);
+    return 0;
+  case OPTION_STRING:
+    set_string(field, value);
+    return 0;
+  case OPTION_STRING_OR_NULL:
+    set_string(field, value[0] != '\0' ? value : NULL);
+    return 0;
+  case OPTION_IFNAME:
+    snprintf(field, IFNAMSIZ, "%s", value);
+    return 0;
+  case OPTION_PORT_RANGE:
+    if (parse_port_range_value(value, field, option_field(&config, opt->offset2)) != 0) {
+      logger(LOG_ERROR, "Invalid %s value: %s, ignoring", opt->name, value);
+      return -1;
+    }
+    return 0;
+  case OPTION_PAGE_PATH:
+  case OPTION_PATH_PREFIX:
+    return set_path_pair(opt, value);
   }
+  return -1;
+}
 
-  if (normalized[0] != '\0')
-    config.app_path_route = strdup(normalized + 1);
-  else
-    config.app_path_route = strdup("");
-
-  if (!config.app_path_route) {
-    logger(LOG_ERROR, "Failed to allocate app-path-prefix route");
-    safe_free_string(&config.app_path_prefix);
+/* Reset an option without a default value to zero. */
+static void option_clear(const option_def_t *opt) {
+  switch (opt->type) {
+  case OPTION_STRING:
+  case OPTION_STRING_OR_NULL:
+    set_string(option_field(&config, opt->offset), NULL);
+    break;
+  case OPTION_IFNAME:
+    memset(option_field(&config, opt->offset), 0, IFNAMSIZ);
+    break;
+  case OPTION_PORT_RANGE:
+    *(int *)option_field(&config, opt->offset) = 0;
+    *(int *)option_field(&config, opt->offset2) = 0;
+    break;
+  default:
+    break;
   }
 }
 
-void parse_bind_sec(char *line) {
+static const option_def_t *find_option_by_name(const char *name) {
+  /* Legacy snake_case names kept working for existing files */
+  if (strcasecmp(name, "access_log") == 0)
+    name = "access-log";
+  else if (strcasecmp(name, "log_format") == 0)
+    name = "log-format";
+
+  for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+    if (strcasecmp(options[i].name, name) == 0)
+      return &options[i];
+  }
+  return NULL;
+}
+
+/* Apply a command line option. Returns -1 if cli_opt is not in the table. */
+static int option_apply_cli(int cli_opt, const char *value) {
+  for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+    if (options[i].cli_opt != cli_opt)
+      continue;
+    if (option_apply(&options[i], value ? value : "yes") == 0)
+      option_from_cli[i] = true;
+    return 0;
+  }
+  return -1;
+}
+
+static void parse_bind_sec(char *line) {
   int pos = 0;
   char *node, *service;
 
@@ -386,7 +395,7 @@ void parse_bind_sec(char *line) {
       return;
     }
     logger(LOG_DEBUG, "unix socket path: %s", node);
-    add_bindaddr_unix(node);
+    add_bindaddr(BIND_ADDR_UNIX, NULL, NULL, node);
     free(service);
     return;
   }
@@ -401,7 +410,7 @@ void parse_bind_sec(char *line) {
   if (strcmp("*", node) == 0) {
     free(node);
     node = NULL;
-  } else if (node && node[0] == '[') {
+  } else if (node[0] == '[') {
     /* Strip brackets from "[IPv6]" notation for getaddrinfo */
     char *closing = strchr(node, ']');
     if (closing) {
@@ -411,92 +420,64 @@ void parse_bind_sec(char *line) {
   }
   logger(LOG_DEBUG, "node: %s, port: %s", node, service);
 
-  add_bindaddr_tcp(node, service);
+  add_bindaddr(BIND_ADDR_TCP, node, service, NULL);
 }
 
-void parse_services_sec(char *line) {
-  int i;
+/* Append a line to the inline M3U buffer */
+static void inline_m3u_append(const char *line) {
+  size_t line_len = strlen(line);
+  size_t needed = inline_m3u_buffer_used + line_len + 2;
 
-  /* Check if this line is the start of M3U content (#EXTM3U header) */
-  if (m3u_is_header(line)) {
-    /* Allocate initial buffer for inline M3U */
-    if (!inline_m3u_buffer) {
-      inline_m3u_buffer_size = 8192;
-      inline_m3u_buffer = malloc(inline_m3u_buffer_size);
-      if (!inline_m3u_buffer) {
-        logger(LOG_ERROR, "Failed to allocate M3U buffer");
-        return;
-      }
-      inline_m3u_buffer_used = 0;
-    }
+  if (needed > inline_m3u_buffer_size) {
+    size_t new_size = inline_m3u_buffer_size ? inline_m3u_buffer_size : 8192;
+    char *new_buf;
 
-    /* Add this line to buffer */
-    size_t line_len = strlen(line);
-    while (inline_m3u_buffer_used + line_len + 2 > inline_m3u_buffer_size) {
-      /* Grow buffer */
-      size_t new_size = inline_m3u_buffer_size * 2;
-      char *new_buf = realloc(inline_m3u_buffer, new_size);
-      if (!new_buf) {
-        logger(LOG_ERROR, "Failed to grow M3U buffer");
-        return;
-      }
-      inline_m3u_buffer = new_buf;
-      inline_m3u_buffer_size = new_size;
+    while (new_size < needed)
+      new_size *= 2;
+    new_buf = realloc(inline_m3u_buffer, new_size);
+    if (!new_buf) {
+      logger(LOG_ERROR, "Failed to grow M3U buffer");
+      return;
     }
-    memcpy(inline_m3u_buffer + inline_m3u_buffer_used, line, line_len);
-    inline_m3u_buffer_used += line_len;
-    inline_m3u_buffer[inline_m3u_buffer_used++] = '\n';
-    inline_m3u_buffer[inline_m3u_buffer_used] = '\0';
+    inline_m3u_buffer = new_buf;
+    inline_m3u_buffer_size = new_size;
+  }
+
+  memcpy(inline_m3u_buffer + inline_m3u_buffer_used, line, line_len);
+  inline_m3u_buffer_used += line_len;
+  inline_m3u_buffer[inline_m3u_buffer_used++] = '\n';
+  inline_m3u_buffer[inline_m3u_buffer_used] = '\0';
+}
+
+/* Create services from the collected inline M3U and release the buffer. EPG is
+ * fetched later by the workers. */
+static void inline_m3u_flush(void) {
+  if (inline_m3u_buffer)
+    m3u_parse_and_create_services(inline_m3u_buffer, "inline");
+  free(inline_m3u_buffer);
+  inline_m3u_buffer = NULL;
+  inline_m3u_buffer_size = 0;
+  inline_m3u_buffer_used = 0;
+}
+
+static void parse_services_sec(const char *line) {
+  /* M3U content starts at the #EXTM3U header; from there on, keep tags and URLs */
+  if (m3u_is_header(line) ||
+      (inline_m3u_buffer &&
+       (line[0] == '#' || strncmp(line, "rtp://", 6) == 0 || strncmp(line, "rtsp://", 7) == 0 ||
+        strncmp(line, "udp://", 6) == 0 || strncmp(line, "http://", 7) == 0 || strncmp(line, "https://", 8) == 0))) {
+    inline_m3u_append(line);
     return;
   }
 
-  /* If we're currently buffering M3U content, continue buffering */
-  if (inline_m3u_buffer && inline_m3u_buffer_used > 0) {
-    /* Check if this is a comment line (M3U metadata) or URL line */
-    if (line[0] == '#' || strncmp(line, "rtp://", 6) == 0 || strncmp(line, "rtsp://", 7) == 0 ||
-        strncmp(line, "udp://", 6) == 0 || strncmp(line, "http://", 7) == 0 || strncmp(line, "https://", 8) == 0) {
-      /* Continue buffering */
-      size_t line_len = strlen(line);
-      while (inline_m3u_buffer_used + line_len + 2 > inline_m3u_buffer_size) {
-        /* Grow buffer */
-        size_t new_size = inline_m3u_buffer_size * 2;
-        char *new_buf = realloc(inline_m3u_buffer, new_size);
-        if (!new_buf) {
-          logger(LOG_ERROR, "Failed to grow M3U buffer");
-          return;
-        }
-        inline_m3u_buffer = new_buf;
-        inline_m3u_buffer_size = new_size;
-      }
-      memcpy(inline_m3u_buffer + inline_m3u_buffer_used, line, line_len);
-      inline_m3u_buffer_used += line_len;
-      inline_m3u_buffer[inline_m3u_buffer_used++] = '\n';
-      inline_m3u_buffer[inline_m3u_buffer_used] = '\0';
-      return;
-    } else {
-      /* This line doesn't look like M3U content, stop buffering and process
-       * what we have */
-      /* This will fall through to parameter parsing below */
-    }
-  }
-
-  /* If we reach here with non-empty line, log it for debugging */
-  /* Note: external-m3u and external-m3u-update-interval are now in [global]
-   * section */
-  /* Trim whitespace to check if line is empty */
-  i = 0;
-  while (isspace(line[i]))
-    i++;
-
-  if (line[i] != '\0' && line[i] != '\n' && line[i] != '\r') {
-    logger(LOG_DEBUG, "Ignoring unparsable line in [services]: '%s'", line);
-  }
+  logger(LOG_DEBUG, "Ignoring unparsable line in [services]: '%s'", line);
 }
 
-void parse_global_sec(char *line) {
-  int i, j;
+static void parse_global_sec(char *line) {
+  const option_def_t *opt;
   char *param, *value;
   char *ind;
+  int i, j;
 
   /* Find the '=' sign first */
   ind = index(line, '=');
@@ -507,374 +488,74 @@ void parse_global_sec(char *line) {
 
   /* Extract parameter name (from start to '=', trimming trailing whitespace) */
   j = ind - line;
-  while (j > 0 && isspace(line[j - 1]))
+  while (j > 0 && isspace((unsigned char)line[j - 1]))
     j--;
   param = strndupa(line, j);
 
-  /* Extract value (from '=' to end, trimming leading and trailing whitespace)
-   */
+  /* Extract value (from '=' to end of line, trimming surrounding whitespace) */
   i = ind - line + 1;
-  while (isspace(line[i]))
+  while (isspace((unsigned char)line[i]))
     i++;
-  j = i;
-  /* Find end of line (excluding trailing whitespace and newline) */
-  while (line[j] != '\0' && line[j] != '\n' && line[j] != '\r')
-    j++;
-  /* Trim trailing whitespace */
-  while (j > i && isspace(line[j - 1]))
+  j = i + (int)strcspn(line + i, "\r\n");
+  while (j > i && isspace((unsigned char)line[j - 1]))
     j--;
   value = strndupa(line + i, j - i);
 
-  /* Integer parameters with command line override */
-  if (strcasecmp("verbosity", param) == 0) {
-    if (set_if_not_cmd_override(cmd_verbosity_set, "verbosity"))
-      config.verbosity = atoi(value);
+  opt = find_option_by_name(param);
+  if (!opt) {
+    logger(LOG_ERROR, "Unknown config parameter: %s", param);
     return;
   }
 
-  if (strcasecmp("maxclients", param) == 0) {
-    if (set_if_not_cmd_override(cmd_maxclients_set, "maxclients")) {
-      int max_clients = atoi(value);
-      if (max_clients < 1 || max_clients > CONFIG_MAX_CLIENTS) {
-        logger(LOG_ERROR, "Invalid maxclients! Must be between 1 and %d. Ignoring.", CONFIG_MAX_CLIENTS);
-        return;
-      }
-      config.maxclients = max_clients;
-    }
+  if (option_from_cli[opt - options]) {
+    logger(LOG_WARN, "Config file value \"%s\" ignored (already set on command line)", opt->name);
     return;
   }
 
-  if (strcasecmp("workers", param) == 0) {
-    int n = atoi(value);
-    if (n < 1 || n > CONFIG_MAX_WORKERS) {
-      logger(LOG_ERROR, "Invalid workers value! Must be between 1 and %d. Ignoring.", CONFIG_MAX_WORKERS);
-      return;
-    }
-    config.workers = n;
-    return;
-  }
-
-  if (strcasecmp("fcc-listen-port-range", param) == 0) {
-    if (set_if_not_cmd_override(cmd_fcc_listen_port_range_set, "fcc-listen-port-range")) {
-      int min_port = 0, max_port = 0;
-      if (parse_port_range_value(value, &min_port, &max_port) == 0) {
-        config.fcc_listen_port_min = min_port;
-        config.fcc_listen_port_max = max_port;
-        logger(LOG_INFO, "FCC listen port range set to %d-%d", min_port, max_port);
-      } else {
-        logger(LOG_ERROR, "Invalid fcc-listen-port-range value: %s", value);
-      }
-    }
-    return;
-  }
-
-  if (strcasecmp("buffer-pool-max-size", param) == 0) {
-    if (set_if_not_cmd_override(cmd_buffer_pool_max_size_set, "buffer-pool-max-size")) {
-      int val = atoi(value);
-      if (val < 1) {
-        logger(LOG_ERROR, "Invalid buffer-pool-max-size! Must be >= 1. Ignoring.");
-      } else {
-        config.buffer_pool_max_size = val;
-      }
-    }
-    return;
-  }
-
-  if (strcasecmp("udp-rcvbuf-size", param) == 0) {
-    if (set_if_not_cmd_override(cmd_udp_rcvbuf_size_set, "udp-rcvbuf-size")) {
-      int val = atoi(value);
-      if (val < 65536) {
-        logger(LOG_ERROR, "Invalid udp-rcvbuf-size! Must be >= 65536 (64KB). Ignoring.");
-      } else {
-        config.udp_rcvbuf_size = val;
-      }
-    }
-    return;
-  }
-
-  /* Boolean parameters with command line override */
-  if (strcasecmp("udpxy", param) == 0) {
-    if (set_if_not_cmd_override(cmd_udpxy_set, "udpxy"))
-      config.udpxy = parse_bool(value);
-    return;
-  }
-
-  if (strcasecmp("video-snapshot", param) == 0) {
-    if (set_if_not_cmd_override(cmd_video_snapshot_set, "video-snapshot"))
-      config.video_snapshot = parse_bool(value);
-    return;
-  }
-
-  if (strcasecmp("use-relative-path-in-m3u", param) == 0) {
-    if (set_if_not_cmd_override(cmd_use_relative_path_in_m3u_set, "use-relative-path-in-m3u"))
-      config.use_relative_path_in_m3u = parse_bool(value);
-    return;
-  }
-
-  /* String parameters with command line override */
-  if (strcasecmp("hostname", param) == 0) {
-    if (set_if_not_cmd_override(cmd_hostname_set, "hostname")) {
-      safe_free_string(&config.hostname);
-      config.hostname = strdup(value);
-    }
-    return;
-  }
-
-  if (strcasecmp("xff", param) == 0) {
-    if (set_if_not_cmd_override(cmd_xff_set, "xff"))
-      config.xff = parse_bool(value);
-    return;
-  }
-
-  if (strcasecmp("status-page-path", param) == 0) {
-    if (set_if_not_cmd_override(cmd_status_page_path_set, "status-page-path"))
-      set_status_page_path_value(value);
-    return;
-  }
-
-  if (strcasecmp("player-page-path", param) == 0) {
-    if (set_if_not_cmd_override(cmd_player_page_path_set, "player-page-path"))
-      set_player_page_path_value(value);
-    return;
-  }
-
-  if (strcasecmp("app-path-prefix", param) == 0) {
-    if (set_if_not_cmd_override(cmd_app_path_prefix_set, "app-path-prefix"))
-      set_app_path_prefix_value(value);
-    return;
-  }
-
-  if (strcasecmp("r2h-token", param) == 0) {
-    if (set_if_not_cmd_override(cmd_r2h_token_set, "r2h-token")) {
-      safe_free_string(&config.r2h_token);
-      config.r2h_token = strdup(value);
-    }
-    return;
-  }
-
-  if (strcasecmp("ffmpeg-path", param) == 0) {
-    if (set_if_not_cmd_override(cmd_ffmpeg_path_set, "ffmpeg-path")) {
-      safe_free_string(&config.ffmpeg_path);
-      config.ffmpeg_path = strdup(value);
-    }
-    return;
-  }
-
-  if (strcasecmp("ffmpeg-args", param) == 0) {
-    if (set_if_not_cmd_override(cmd_ffmpeg_args_set, "ffmpeg-args")) {
-      safe_free_string(&config.ffmpeg_args);
-      config.ffmpeg_args = strdup(value);
-    }
-    return;
-  }
-
-  /* Interface parameters with command line override */
-  if (strcasecmp("upstream-interface", param) == 0) {
-    if (set_if_not_cmd_override(cmd_upstream_interface_set, "upstream-interface")) {
-      strncpy(config.upstream_interface, value, IFNAMSIZ - 1);
-    }
-    return;
-  }
-
-  if (strcasecmp("upstream-interface-fcc", param) == 0) {
-    if (set_if_not_cmd_override(cmd_upstream_interface_fcc_set, "upstream-interface-fcc")) {
-      strncpy(config.upstream_interface_fcc, value, IFNAMSIZ - 1);
-    }
-    return;
-  }
-
-  if (strcasecmp("upstream-interface-rtsp", param) == 0) {
-    if (set_if_not_cmd_override(cmd_upstream_interface_rtsp_set, "upstream-interface-rtsp")) {
-      strncpy(config.upstream_interface_rtsp, value, IFNAMSIZ - 1);
-    }
-    return;
-  }
-
-  if (strcasecmp("upstream-interface-multicast", param) == 0) {
-    if (set_if_not_cmd_override(cmd_upstream_interface_multicast_set, "upstream-interface-multicast")) {
-      strncpy(config.upstream_interface_multicast, value, IFNAMSIZ - 1);
-    }
-    return;
-  }
-
-  if (strcasecmp("upstream-interface-http", param) == 0) {
-    if (set_if_not_cmd_override(cmd_upstream_interface_http_set, "upstream-interface-http")) {
-      strncpy(config.upstream_interface_http, value, IFNAMSIZ - 1);
-    }
-    return;
-  }
-
-  if (strcasecmp("mcast-rejoin-interval", param) == 0) {
-    if (set_if_not_cmd_override(cmd_mcast_rejoin_interval_set, "mcast-rejoin-interval")) {
-      int interval = atoi(value);
-      if (interval < 0) {
-        logger(LOG_ERROR, "Invalid mcast-rejoin-interval value: %s (must be >= 0)", value);
-      } else {
-        config.mcast_rejoin_interval = interval;
-        if (interval > 0) {
-          logger(LOG_INFO, "Multicast rejoin interval set to %d seconds", interval);
-        }
-      }
-    }
-    return;
-  }
-
-  /* External M3U configuration */
-  if (strcasecmp("external-m3u", param) == 0) {
-    if (config.external_m3u_url)
-      free(config.external_m3u_url);
-    config.external_m3u_url = strdup(value);
-    logger(LOG_INFO, "External M3U URL configured: %s", config.external_m3u_url);
-    return;
-  }
-
-  if (strcasecmp("external-m3u-update-interval", param) == 0) {
-    config.external_m3u_update_interval = atoi(value);
-    logger(LOG_INFO, "External M3U update interval: %d seconds", config.external_m3u_update_interval);
-    return;
-  }
-
-  /* STUN NAT traversal configuration */
-  if (strcasecmp("rtsp-stun-server", param) == 0) {
-    if (!cmd_rtsp_stun_server_set) {
-      safe_free_string(&config.rtsp_stun_server);
-      if (value[0] != '\0') {
-        config.rtsp_stun_server = strdup(value);
-        logger(LOG_INFO, "RTSP STUN server: %s", config.rtsp_stun_server);
-      }
-    }
-    return;
-  }
-
-  if (strcasecmp("http-proxy-user-agent", param) == 0) {
-    if (set_if_not_cmd_override(cmd_http_proxy_user_agent_set, "http-proxy-user-agent")) {
-      safe_free_string(&config.http_proxy_user_agent);
-      if (value[0] != '\0') {
-        config.http_proxy_user_agent = strdup(value);
-      }
-    }
-    return;
-  }
-
-  if (strcasecmp("rtsp-user-agent", param) == 0) {
-    if (set_if_not_cmd_override(cmd_rtsp_user_agent_set, "rtsp-user-agent")) {
-      safe_free_string(&config.rtsp_user_agent);
-      if (value[0] != '\0') {
-        config.rtsp_user_agent = strdup(value);
-      }
-    }
-    return;
-  }
-
-  /* CORS configuration */
-  if (strcasecmp("cors-allow-origin", param) == 0) {
-    if (set_if_not_cmd_override(cmd_cors_allow_origin_set, "cors-allow-origin")) {
-      safe_free_string(&config.cors_allow_origin);
-      config.cors_allow_origin = strdup(value);
-    }
-    return;
-  }
-
-  /* Keep legacy snake_case config names working for existing files. */
-  if (strcasecmp("access-log", param) == 0 || strcasecmp("access_log", param) == 0) {
-    if (set_if_not_cmd_override(cmd_access_log_set, "access-log")) {
-      safe_free_string(&config.access_log);
-      if (value[0] != '\0')
-        config.access_log = strdup(value);
-    }
-    return;
-  }
-
-  if (strcasecmp("log-format", param) == 0 || strcasecmp("log_format", param) == 0) {
-    if (set_if_not_cmd_override(cmd_log_format_set, "log-format")) {
-      safe_free_string(&config.log_format);
-      if (value[0] != '\0')
-        config.log_format = strdup(value);
-    }
-    return;
-  }
-
-  if (strcasecmp("pid-file", param) == 0) {
-    if (set_if_not_cmd_override(cmd_pid_file_set, "pid-file")) {
-      safe_free_string(&config.pid_file);
-      if (value[0] != '\0')
-        config.pid_file = strdup(value);
-    }
-    return;
-  }
-
-  logger(LOG_ERROR, "Unknown config parameter: %s", param);
+  option_apply(opt, value);
 }
 
-int parse_config_file(const char *path) {
-  FILE *cfile;
+static void parse_config_stream(FILE *cfile) {
   char line[MAX_LINE];
-  int i, bind_msg_done = 0;
+  int bind_msg_done = 0;
   enum section_e section = SEC_NONE;
-  enum section_e prev_section = SEC_NONE;
-
-  logger(LOG_DEBUG, "Opening %s", path);
-  cfile = fopen(path, "r");
-  if (cfile == NULL)
-    return -1;
 
   /* Reset transformed M3U playlist buffer at start of config parsing */
   m3u_reset_transformed_playlist();
 
   while (fgets(line, MAX_LINE, cfile)) {
-    i = 0;
+    char *text = line;
 
-    while (isspace(line[i]))
-      i++;
+    while (isspace((unsigned char)*text))
+      text++;
 
     /* Allow # comments in [services] section for M3U content, skip in other
      * sections */
-    if ((line[i] == '#' || line[i] == ';') && section != SEC_SERVICES)
+    if ((*text == '#' || *text == ';') && section != SEC_SERVICES)
       continue;
 
-    if (line[i] == '\0')
+    if (*text == '\0')
       continue;
 
-    if (line[i] == '[') { /* section change */
-      /* Process any buffered M3U content before changing sections */
-      if (prev_section == SEC_SERVICES) {
-        if (inline_m3u_buffer && inline_m3u_buffer_used > 0) {
-          /* Parse inline M3U (EPG will be fetched async by workers) */
-          m3u_parse_and_create_services(inline_m3u_buffer, "inline");
-          free(inline_m3u_buffer);
-          inline_m3u_buffer = NULL;
-          inline_m3u_buffer_size = 0;
-          inline_m3u_buffer_used = 0;
-        }
-      }
-
-      char *end = index(line + i, ']');
-      if (end) {
-        char *section_name = strndupa(line + i + 1, end - line - i - 1);
-        if (strcasecmp("bind", section_name) == 0) {
-          prev_section = section;
-          section = SEC_BIND;
-          continue;
-        }
-        if (strcasecmp("services", section_name) == 0) {
-          prev_section = section;
-          section = SEC_SERVICES;
-          continue;
-        }
-        if (strcasecmp("global", section_name) == 0) {
-          prev_section = section;
-          section = SEC_GLOBAL;
-          continue;
-        }
-        logger(LOG_ERROR, "Invalid section name: %s", section_name);
-        continue;
-      } else {
-        logger(LOG_ERROR, "Unterminated section: %s", line + i);
+    if (*text == '[') { /* section change */
+      char *end = index(text, ']');
+      if (!end) {
+        logger(LOG_ERROR, "Unterminated section: %s", text);
         continue;
       }
+      *end = '\0';
+      if (strcasecmp("bind", text + 1) == 0)
+        section = SEC_BIND;
+      else if (strcasecmp("services", text + 1) == 0)
+        section = SEC_SERVICES;
+      else if (strcasecmp("global", text + 1) == 0)
+        section = SEC_GLOBAL;
+      else
+        logger(LOG_ERROR, "Invalid section name: %s", text + 1);
+      continue;
     }
 
-    if (cmd_bind_set && section == SEC_BIND) {
+    if (bind_from_cli && section == SEC_BIND) {
       if (!bind_msg_done) {
         logger(LOG_WARN, "Config file section \"[bind]\" ignored (already set "
                          "on command line)");
@@ -885,56 +566,55 @@ int parse_config_file(const char *path) {
 
     switch (section) {
     case SEC_BIND:
-      parse_bind_sec(line + i);
+      parse_bind_sec(text);
       break;
     case SEC_SERVICES:
-      parse_services_sec(line + i);
+      parse_services_sec(text);
       break;
     case SEC_GLOBAL:
-      parse_global_sec(line + i);
+      parse_global_sec(text);
       break;
     default:
       logger(LOG_ERROR, "Unrecognised config line: %s", line);
     }
   }
 
-  /* Process any remaining buffered inline M3U content at end of file */
-  if (section == SEC_SERVICES) {
-    if (inline_m3u_buffer && inline_m3u_buffer_used > 0) {
-      /* Parse inline M3U (EPG will be fetched async by workers) */
-      m3u_parse_and_create_services(inline_m3u_buffer, "inline");
-      free(inline_m3u_buffer);
-      inline_m3u_buffer = NULL;
-      inline_m3u_buffer_size = 0;
-      inline_m3u_buffer_used = 0;
-    }
-  }
+  /* Services are created last so that they see every option and bind address,
+   * whatever the order of the sections. */
+  inline_m3u_flush();
+}
 
+/* Returns 0 on success, -1 if the file cannot be opened */
+static int parse_config_file(const char *path) {
+  FILE *cfile;
+
+  logger(LOG_DEBUG, "Opening %s", path);
+  cfile = fopen(path, "r");
+  if (cfile == NULL)
+    return -1;
+
+  parse_config_stream(cfile);
   fclose(cfile);
   return 0;
 }
 
 bindaddr_t *new_empty_bindaddr(void) {
-  bindaddr_t *ba;
-  ba = malloc(sizeof(bindaddr_t));
-  memset(ba, 0, sizeof(*ba));
+  bindaddr_t *ba = calloc(1, sizeof(*ba));
+  if (!ba)
+    return NULL;
   ba->type = BIND_ADDR_TCP;
   ba->service = strdup("5140");
   return ba;
 }
 
 void free_bindaddr(bindaddr_t *ba) {
-  bindaddr_t *bat;
   while (ba) {
-    bat = ba;
-    ba = ba->next;
-    if (bat->node)
-      free(bat->node);
-    if (bat->service)
-      free(bat->service);
-    if (bat->path)
-      free(bat->path);
-    free(bat);
+    bindaddr_t *next = ba->next;
+    free(ba->node);
+    free(ba->service);
+    free(ba->path);
+    free(ba);
+    ba = next;
   }
 }
 
@@ -945,164 +625,72 @@ bindaddr_t *bindaddr_copy(bindaddr_t *src) {
   bindaddr_t *head = NULL;
   bindaddr_t **tail = &head;
 
-  while (src) {
-    bindaddr_t *copy = malloc(sizeof(bindaddr_t));
+  for (; src; src = src->next) {
+    bindaddr_t *copy = calloc(1, sizeof(*copy));
     if (!copy) {
       free_bindaddr(head);
       return NULL;
     }
-    memset(copy, 0, sizeof(*copy));
     copy->type = src->type;
     copy->node = src->node ? strdup(src->node) : NULL;
     copy->service = src->service ? strdup(src->service) : NULL;
     copy->path = src->path ? strdup(src->path) : NULL;
-    copy->next = NULL;
     *tail = copy;
     tail = &copy->next;
-    src = src->next;
   }
 
   return head;
 }
 
-/**
- * Compare two bind address lists for equality
- * Returns 1 if equal, 0 if different
- */
-int bind_addresses_equal(bindaddr_t *a, bindaddr_t *b) {
+/* Equal strings, or both NULL */
+static int nullable_equal(const char *a, const char *b) { return a && b ? strcmp(a, b) == 0 : a == b; }
+
+static int bind_addresses_equal(const bindaddr_t *a, const bindaddr_t *b) {
   while (a && b) {
-    if (a->type != b->type)
+    if (a->type != b->type || !nullable_equal(a->node, b->node) || !nullable_equal(a->service, b->service) ||
+        !nullable_equal(a->path, b->path))
       return 0;
-
-    /* Compare node (both NULL or both equal) */
-    if (a->node == NULL && b->node != NULL)
-      return 0;
-    if (a->node != NULL && b->node == NULL)
-      return 0;
-    if (a->node && b->node && strcmp(a->node, b->node) != 0)
-      return 0;
-
-    /* Compare service (both NULL or both equal) */
-    if (a->service == NULL && b->service != NULL)
-      return 0;
-    if (a->service != NULL && b->service == NULL)
-      return 0;
-    if (a->service && b->service && strcmp(a->service, b->service) != 0)
-      return 0;
-
-    /* Compare path (both NULL or both equal) */
-    if (a->path == NULL && b->path != NULL)
-      return 0;
-    if (a->path != NULL && b->path == NULL)
-      return 0;
-    if (a->path && b->path && strcmp(a->path, b->path) != 0)
-      return 0;
-
     a = a->next;
     b = b->next;
   }
 
-  /* Both should be NULL at the end for equality */
-  return (a == NULL && b == NULL);
+  return a == NULL && b == NULL;
 }
 
-/**
- * Get the config file path
- */
-const char *get_config_file_path(void) { return config_file_path; }
-
-/**
- * Set the config file path (stores a copy)
- */
-void set_config_file_path(const char *path) {
-  if (config_file_path) {
-    free(config_file_path);
-    config_file_path = NULL;
-  }
-  if (path) {
-    config_file_path = strdup(path);
-  }
-}
-
-/**
- * Free all configuration resources
- * Frees services, EPG cache, M3U cache, bind addresses, and config strings.
- * Respects cmd_*_set flags - resources set by command line are NOT freed.
- * Does NOT reset cmd_*_set flags (they track command line args).
- */
 void config_cleanup(bool force_free) {
-  /* Free all services */
   service_free_all();
-
-  /* Free EPG cache */
   epg_cleanup();
+  free_config_strings(&config, !force_free);
 
-  /* Free string config values */
-  free_config_strings(&config, force_free);
-
-  /* Free bind addresses */
-  if (!cmd_bind_set || force_free) {
+  if (!bind_from_cli || force_free) {
     free_bindaddr(bind_addresses);
     bind_addresses = NULL;
   }
 }
 
 int config_snapshot(config_t *snapshot) {
+  int failed = 0;
+
   if (!snapshot)
     return -1;
 
   *snapshot = config;
-  snapshot->hostname = NULL;
-  snapshot->r2h_token = NULL;
-  snapshot->ffmpeg_path = NULL;
-  snapshot->ffmpeg_args = NULL;
-  snapshot->status_page_path = NULL;
-  snapshot->status_page_route = NULL;
-  snapshot->player_page_path = NULL;
-  snapshot->player_page_route = NULL;
-  snapshot->app_path_prefix = NULL;
-  snapshot->app_path_route = NULL;
-  snapshot->external_m3u_url = NULL;
-  snapshot->rtsp_stun_server = NULL;
-  snapshot->http_proxy_user_agent = NULL;
-  snapshot->rtsp_user_agent = NULL;
-  snapshot->cors_allow_origin = NULL;
-  snapshot->access_log = NULL;
-  snapshot->log_format = NULL;
-  snapshot->pid_file = NULL;
+  for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+    for (int slot = 0; slot < 2; slot++) {
+      char **str = option_string(snapshot, &options[i], slot);
+      if (!str || !*str)
+        continue;
+      *str = strdup(*str);
+      if (!*str)
+        failed = 1;
+    }
+  }
 
-#define SNAPSHOT_STRING(field, cmd_flag)                                                                               \
-  do {                                                                                                                 \
-    if (snapshot_string(&snapshot->field, config.field, cmd_flag) < 0)                                                 \
-      goto error;                                                                                                      \
-  } while (0)
-
-  SNAPSHOT_STRING(hostname, cmd_hostname_set);
-  SNAPSHOT_STRING(r2h_token, cmd_r2h_token_set);
-  SNAPSHOT_STRING(ffmpeg_path, cmd_ffmpeg_path_set);
-  SNAPSHOT_STRING(ffmpeg_args, cmd_ffmpeg_args_set);
-  SNAPSHOT_STRING(status_page_path, cmd_status_page_path_set);
-  SNAPSHOT_STRING(status_page_route, cmd_status_page_path_set);
-  SNAPSHOT_STRING(player_page_path, cmd_player_page_path_set);
-  SNAPSHOT_STRING(player_page_route, cmd_player_page_path_set);
-  SNAPSHOT_STRING(app_path_prefix, cmd_app_path_prefix_set);
-  SNAPSHOT_STRING(app_path_route, cmd_app_path_prefix_set);
-  SNAPSHOT_STRING(external_m3u_url, cmd_external_m3u_url_set);
-  SNAPSHOT_STRING(rtsp_stun_server, cmd_rtsp_stun_server_set);
-  SNAPSHOT_STRING(http_proxy_user_agent, cmd_http_proxy_user_agent_set);
-  SNAPSHOT_STRING(rtsp_user_agent, cmd_rtsp_user_agent_set);
-  SNAPSHOT_STRING(cors_allow_origin, cmd_cors_allow_origin_set);
-  SNAPSHOT_STRING(access_log, cmd_access_log_set);
-  SNAPSHOT_STRING(log_format, cmd_log_format_set);
-  SNAPSHOT_STRING(pid_file, cmd_pid_file_set);
-
-#undef SNAPSHOT_STRING
-
+  if (failed) {
+    config_snapshot_free(snapshot);
+    return -1;
+  }
   return 0;
-
-error:
-  config_snapshot_free(snapshot);
-  return -1;
 }
 
 void config_snapshot_free(config_t *snapshot) {
@@ -1122,83 +710,25 @@ void config_restore_snapshot(config_t *snapshot) {
   memset(snapshot, 0, sizeof(*snapshot));
 }
 
-/**
- * Initialize configuration with default values
- * Sets all config values to defaults. Respects cmd_*_set flags -
- * values set by command line are NOT reset.
- * Does NOT reset cmd_*_set flags (they track command line args).
- */
-void config_init(void) {
-  /* Set numeric config values to defaults (only if not set by command line) */
-  if (!cmd_verbosity_set)
-    config.verbosity = LOG_ERROR;
-  if (!cmd_maxclients_set)
-    config.maxclients = 5;
-  if (!cmd_udpxy_set)
-    config.udpxy = 1;
-  if (!cmd_buffer_pool_max_size_set)
-    config.buffer_pool_max_size = 16384;
-  if (!cmd_udp_rcvbuf_size_set)
-    config.udp_rcvbuf_size = 512 * 1024; /* 512KB default */
-  if (!cmd_xff_set)
-    config.xff = 0;
-  if (!cmd_video_snapshot_set)
-    config.video_snapshot = 0;
-  if (!cmd_mcast_rejoin_interval_set)
-    config.mcast_rejoin_interval = 0;
-  if (!cmd_use_relative_path_in_m3u_set)
-    config.use_relative_path_in_m3u = 0;
-  if (!cmd_fcc_listen_port_range_set) {
-    config.fcc_listen_port_min = 0;
-    config.fcc_listen_port_max = 0;
+/* Set every option not given on the command line to its default. */
+static void config_init(void) {
+  for (size_t i = 0; i < ARRAY_SIZE(options); i++) {
+    if (option_from_cli[i])
+      continue;
+    if (options[i].default_value)
+      option_apply(&options[i], options[i].default_value);
+    else
+      option_clear(&options[i]);
   }
 
-  /* Workers setting (only if not set by command line) */
-  if (!cmd_workers_set)
-    config.workers = 1;
-
-  /* Set string config values to defaults (only if not set by command line) */
-  if (!cmd_ffmpeg_args_set)
-    config.ffmpeg_args = strdup("-hwaccel none");
-  if (!cmd_status_page_path_set)
-    set_status_page_path_value("/status");
-  if (!cmd_player_page_path_set)
-    set_player_page_path_value("/player");
-  if (!cmd_app_path_prefix_set)
-    set_app_path_prefix_value("");
-  if (!cmd_log_format_set)
-    config.log_format = strdup(DEFAULT_ACCESS_LOG_FORMAT);
-
-  /* Reset interface settings (only if not set by command line) */
-  if (!cmd_upstream_interface_set)
-    memset(config.upstream_interface, 0, IFNAMSIZ);
-  if (!cmd_upstream_interface_fcc_set)
-    memset(config.upstream_interface_fcc, 0, IFNAMSIZ);
-  if (!cmd_upstream_interface_rtsp_set)
-    memset(config.upstream_interface_rtsp, 0, IFNAMSIZ);
-  if (!cmd_upstream_interface_multicast_set)
-    memset(config.upstream_interface_multicast, 0, IFNAMSIZ);
-  if (!cmd_upstream_interface_http_set)
-    memset(config.upstream_interface_http, 0, IFNAMSIZ);
-
-  /* External M3U settings (only if not set by command line) */
-  if (!cmd_external_m3u_update_interval_set)
-    config.external_m3u_update_interval = 7200;
   config.last_external_m3u_update_time = 0;
 
-  /* Initialize service hashmap */
   service_hashmap_init();
 }
 
-/**
- * Reload configuration from file
- * Sequence: config_cleanup() -> config_init() -> parse_config_file()
- *
- * @param out_bind_changed If non-NULL, set to 1 if bind addresses changed
- * @return 0 on success, -1 on error (keeps old config)
- */
 int config_reload(int *out_bind_changed) {
-  bindaddr_t *old_bind_addresses;
+  bindaddr_t *old_bind_addresses = NULL;
+  FILE *cfile;
 
   if (!config_file_path) {
     logger(LOG_INFO, "Only reload M3U/EPG, skipping configuration reload "
@@ -1207,47 +737,34 @@ int config_reload(int *out_bind_changed) {
     return 0;
   }
 
-  /* Save current bind addresses for comparison and potential rollback */
-  old_bind_addresses = bindaddr_copy(bind_addresses);
+  /* Opening the file is the only step that can fail, so do it before anything
+   * of the running configuration is released. */
+  cfile = fopen(config_file_path, "r");
+  if (!cfile) {
+    logger(LOG_ERROR, "Failed to open config file during reload: %s: %s", config_file_path, strerror(errno));
+    return -1;
+  }
 
-  /* Step 1: Cleanup all configuration resources */
+  /* Addresses given on the command line stay in place and cannot change */
+  if (!bind_from_cli) {
+    old_bind_addresses = bind_addresses;
+    bind_addresses = NULL;
+  }
+
   config_cleanup(false);
-
-  /* Step 2: Initialize configuration with defaults */
   config_init();
+  parse_config_stream(cfile);
+  fclose(cfile);
 
-  /* Step 3: Parse config file */
-  if (parse_config_file(config_file_path) != 0) {
-    logger(LOG_ERROR, "Failed to parse config file during reload: %s", config_file_path);
-    goto reload_failed;
-  }
-
-  /* Check if bind addresses changed */
-  if (out_bind_changed) {
-    *out_bind_changed = !bind_addresses_equal(bind_addresses, old_bind_addresses);
-  }
-
-  /* Clean up saved bind addresses */
-  if (old_bind_addresses)
-    free_bindaddr(old_bind_addresses);
+  if (out_bind_changed)
+    *out_bind_changed = !bind_from_cli && !bind_addresses_equal(bind_addresses, old_bind_addresses);
+  free_bindaddr(old_bind_addresses);
 
   logger(LOG_INFO, "Configuration reloaded successfully from %s", config_file_path);
-
   return 0;
-
-reload_failed:
-  /* Restore the bind addresses captured before the failed reload */
-  if (!cmd_bind_set) {
-    free_bindaddr(bind_addresses);
-    bind_addresses = old_bind_addresses;
-    old_bind_addresses = NULL; /* Now owned by the global */
-  }
-  if (old_bind_addresses)
-    free_bindaddr(old_bind_addresses);
-  return -1;
 }
 
-void usage(FILE *f, char *progname) {
+static void usage(FILE *f, char *progname) {
   char *prog = basename(progname);
   fprintf(f, PACKAGE " - Multicast RTP to Unicast HTTP stream convertor\n"
                      "\n"
@@ -1266,7 +783,7 @@ void usage(FILE *f, char *progname) {
           "\n"
           "Options:\n"
           "\t-h --help            Show this help\n"
-          "\t-v --verbose         Increase verbosity (0=FATAL, 1=ERROR, 2=WARN, "
+          "\t-v --verbose <level> Log verbosity (0=FATAL, 1=ERROR, 2=WARN, "
           "3=INFO, 4=DEBUG)\n"
           "\t-q --quiet           Report only fatal errors\n"
           "\t-U --noudpxy         Disable UDPxy compatibility\n"
@@ -1279,8 +796,7 @@ void usage(FILE *f, char *progname) {
           "multicast/FCC/RTSP (default 524288 = 512KB)\n"
           "\t-l --listen [addr:]port|/path.sock  TCP address/port or Unix "
           "socket path to bind (default ANY:5140)\n"
-          "\t-c --config <file>   Read this file for configuration, instead of the "
-          "default one\n"
+          "\t-c --config <file>   Read this file for configuration (default " CONFIGFILE ")\n"
           "\t-C --noconfig        Do not read the default config\n"
           "\t   --pid-file <path> Write and lock the supervisor PID file\n"
           "\t-P --fcc-listen-port-range <start[-end]>  Restrict FCC UDP listen "
@@ -1328,12 +844,11 @@ void usage(FILE *f, char *progname) {
           "\t-O --cors-allow-origin <origin>  Set Access-Control-Allow-Origin header "
           "(default: disabled)\n"
           "\t   --access-log <path>  Write access logs to this file (default: disabled)\n"
-          "\t   --log-format <format>  Access log format (nginx-style $variables)\n"
-          "\t                     default " CONFIGFILE "\n",
+          "\t   --log-format <format>  Access log format (nginx-style $variables)\n",
           prog);
 }
 
-void parse_bind_cmd(char *arg) {
+static void parse_bind_cmd(char *arg) {
   char *p, *node, *service;
 
   if (arg && arg[0] == '/') {
@@ -1348,7 +863,7 @@ void parse_bind_cmd(char *arg) {
       return;
     }
     logger(LOG_DEBUG, "unix socket path: %s", path);
-    add_bindaddr_unix(path);
+    add_bindaddr(BIND_ADDR_UNIX, NULL, NULL, path);
     return;
   }
 
@@ -1371,7 +886,7 @@ void parse_bind_cmd(char *arg) {
   }
 
   logger(LOG_DEBUG, "node: %s, port: %s", node, service);
-  add_bindaddr_tcp(node, service);
+  add_bindaddr(BIND_ADDR_TCP, node, service, NULL);
 }
 
 void parse_cmd_line(int argc, char *argv[]) {
@@ -1424,254 +939,55 @@ void parse_cmd_line(int argc, char *argv[]) {
 
   while ((opt = getopt_long(argc, argv, short_opts, longopts, &option_index)) != -1) {
     switch (opt) {
-    case 0:
-      break;
-    case 'v':
-      config.verbosity = atoi(optarg);
-      cmd_verbosity_set = 1;
-      break;
     case 'q':
-      config.verbosity = 0;
-      cmd_verbosity_set = 1;
+      option_apply_cli('v', "0");
       break;
     case 'h':
       usage(stdout, argv[0]);
       exit(EXIT_SUCCESS);
       break;
     case 'U':
-      config.udpxy = 0;
-      cmd_udpxy_set = 1;
-      break;
-    case 'm': {
-      int max_clients = atoi(optarg);
-      if (max_clients < 1 || max_clients > CONFIG_MAX_CLIENTS) {
-        logger(LOG_ERROR, "Invalid maxclients! Must be between 1 and %d. Ignoring.", CONFIG_MAX_CLIENTS);
-      } else {
-        config.maxclients = max_clients;
-        cmd_maxclients_set = 1;
-      }
-      break;
-    }
-    case 'w': {
-      int worker_count = atoi(optarg);
-      if (worker_count < 1 || worker_count > CONFIG_MAX_WORKERS) {
-        logger(LOG_ERROR, "Invalid workers! Must be between 1 and %d. Ignoring.", CONFIG_MAX_WORKERS);
-      } else {
-        config.workers = worker_count;
-        cmd_workers_set = 1;
-      }
-      break;
-    }
-    case 'b':
-      if (atoi(optarg) < 1) {
-        logger(LOG_ERROR, "Invalid buffer-pool-max-size! Ignoring.");
-      } else {
-        config.buffer_pool_max_size = atoi(optarg);
-        cmd_buffer_pool_max_size_set = 1;
-      }
-      break;
-    case 'B':
-      if (atoi(optarg) < 65536) {
-        logger(LOG_ERROR, "Invalid udp-rcvbuf-size! Must be >= 65536 (64KB). Ignoring.");
-      } else {
-        config.udp_rcvbuf_size = atoi(optarg);
-        cmd_udp_rcvbuf_size_set = 1;
-      }
+      option_apply_cli('U', "no");
       break;
     case 'c':
       configfile_failed = parse_config_file(optarg);
-      if (configfile_failed == 0) {
-        set_config_file_path(optarg);
-      }
+      if (configfile_failed == 0)
+        set_string(&config_file_path, optarg);
       break;
     case 'C':
       configfile_failed = 0;
-      set_config_file_path(NULL); /* No config file */
+      set_string(&config_file_path, NULL);
       break;
     case 'l':
-      if (!cmd_bind_set && bind_addresses) {
+      if (!bind_from_cli) {
         free_bindaddr(bind_addresses);
         bind_addresses = NULL;
       }
       parse_bind_cmd(optarg);
-      cmd_bind_set = 1;
-      break;
-    case 'P': {
-      int min_port = 0;
-      int max_port = 0;
-      if (parse_port_range_value(optarg, &min_port, &max_port) == 0) {
-        config.fcc_listen_port_min = min_port;
-        config.fcc_listen_port_max = max_port;
-        cmd_fcc_listen_port_range_set = 1;
-        logger(LOG_INFO, "FCC listen port range set to %d-%d", min_port, max_port);
-      } else {
-        logger(LOG_ERROR, "Invalid fcc-listen-port-range value: %s", optarg);
-      }
-      break;
-    }
-    case 'H':
-      safe_free_string(&config.hostname);
-      config.hostname = strdup(optarg);
-      cmd_hostname_set = 1;
-      break;
-    case 'X':
-      config.xff = 1;
-      cmd_xff_set = 1;
-      logger(LOG_INFO, "X-Forwarded-For header recognize enabled");
-      break;
-    case 'T':
-      safe_free_string(&config.r2h_token);
-      config.r2h_token = strdup(optarg);
-      cmd_r2h_token_set = 1;
-      break;
-    case 's':
-      set_status_page_path_value(optarg);
-      cmd_status_page_path_set = 1;
-      break;
-    case 'p':
-      set_player_page_path_value(optarg);
-      cmd_player_page_path_set = 1;
-      break;
-    case OPT_APP_PATH_PREFIX:
-      set_app_path_prefix_value(optarg);
-      cmd_app_path_prefix_set = 1;
-      break;
-    case OPT_USE_RELATIVE_PATH_IN_M3U:
-      config.use_relative_path_in_m3u = 1;
-      cmd_use_relative_path_in_m3u_set = 1;
-      logger(LOG_INFO, "Using root-relative URLs in M3U playlists");
-      break;
-    case 'i':
-      strncpy(config.upstream_interface, optarg, IFNAMSIZ - 1);
-      cmd_upstream_interface_set = 1;
-      break;
-    case 'f':
-      strncpy(config.upstream_interface_fcc, optarg, IFNAMSIZ - 1);
-      cmd_upstream_interface_fcc_set = 1;
-      break;
-    case 't':
-      strncpy(config.upstream_interface_rtsp, optarg, IFNAMSIZ - 1);
-      cmd_upstream_interface_rtsp_set = 1;
-      break;
-    case 'r':
-      strncpy(config.upstream_interface_multicast, optarg, IFNAMSIZ - 1);
-      cmd_upstream_interface_multicast_set = 1;
-      break;
-    case 'y':
-      strncpy(config.upstream_interface_http, optarg, IFNAMSIZ - 1);
-      cmd_upstream_interface_http_set = 1;
-      break;
-    case 'R':
-      if (atoi(optarg) < 0) {
-        logger(LOG_ERROR, "Invalid mcast-rejoin-interval! Ignoring.");
-      } else {
-        config.mcast_rejoin_interval = atoi(optarg);
-        cmd_mcast_rejoin_interval_set = 1;
-        if (config.mcast_rejoin_interval > 0) {
-          logger(LOG_INFO, "Multicast rejoin interval set to %d seconds", config.mcast_rejoin_interval);
-        }
-      }
-      break;
-    case 'F':
-      safe_free_string(&config.ffmpeg_path);
-      config.ffmpeg_path = strdup(optarg);
-      cmd_ffmpeg_path_set = 1;
-      break;
-    case 'A':
-      safe_free_string(&config.ffmpeg_args);
-      config.ffmpeg_args = strdup(optarg);
-      cmd_ffmpeg_args_set = 1;
-      break;
-    case 'S':
-      config.video_snapshot = 1;
-      cmd_video_snapshot_set = 1;
-      break;
-    case 'M':
-      if (config.external_m3u_url)
-        free(config.external_m3u_url);
-      config.external_m3u_url = strdup(optarg);
-      cmd_external_m3u_url_set = 1;
-      logger(LOG_INFO, "External M3U URL set to: %s", config.external_m3u_url);
-      break;
-    case 'I':
-      if (atoi(optarg) < 0) {
-        logger(LOG_ERROR, "Invalid external-m3u-update-interval! Ignoring.");
-      } else {
-        config.external_m3u_update_interval = atoi(optarg);
-        cmd_external_m3u_update_interval_set = 1;
-        logger(LOG_INFO, "External M3U update interval set to %d seconds", config.external_m3u_update_interval);
-      }
-      break;
-    case 'g':
-      safe_free_string(&config.http_proxy_user_agent);
-      if (optarg[0] != '\0') {
-        config.http_proxy_user_agent = strdup(optarg);
-      }
-      cmd_http_proxy_user_agent_set = 1;
-      break;
-    case 'N':
-      safe_free_string(&config.rtsp_stun_server);
-      config.rtsp_stun_server = strdup(optarg);
-      cmd_rtsp_stun_server_set = 1;
-      logger(LOG_INFO, "RTSP STUN server: %s", config.rtsp_stun_server);
-      break;
-    case 'u':
-      safe_free_string(&config.rtsp_user_agent);
-      if (optarg[0] != '\0') {
-        config.rtsp_user_agent = strdup(optarg);
-      }
-      cmd_rtsp_user_agent_set = 1;
-      break;
-    case 'O':
-      safe_free_string(&config.cors_allow_origin);
-      config.cors_allow_origin = strdup(optarg);
-      cmd_cors_allow_origin_set = 1;
-      break;
-    case OPT_ACCESS_LOG:
-      safe_free_string(&config.access_log);
-      if (optarg[0] != '\0') {
-        config.access_log = strdup(optarg);
-      }
-      cmd_access_log_set = 1;
-      break;
-    case OPT_LOG_FORMAT:
-      safe_free_string(&config.log_format);
-      if (optarg[0] != '\0') {
-        config.log_format = strdup(optarg);
-      }
-      cmd_log_format_set = 1;
-      break;
-    case OPT_PID_FILE:
-      safe_free_string(&config.pid_file);
-      if (optarg[0] != '\0') {
-        config.pid_file = strdup(optarg);
-      }
-      cmd_pid_file_set = 1;
+      bind_from_cli = true;
       break;
     default:
-      logger(LOG_FATAL, "Unknown option! %d ", opt);
-      usage(stderr, argv[0]);
-      exit(EXIT_FAILURE);
+      if (option_apply_cli(opt, optarg) != 0) {
+        logger(LOG_FATAL, "Unknown option! %d ", opt);
+        usage(stderr, argv[0]);
+        exit(EXIT_FAILURE);
+      }
     }
   }
   if (configfile_failed) {
     configfile_failed = parse_config_file(CONFIGFILE);
-    if (configfile_failed == 0) {
-      set_config_file_path(CONFIGFILE);
-    }
+    if (configfile_failed == 0)
+      set_string(&config_file_path, CONFIGFILE);
   }
   if (configfile_failed) {
     logger(LOG_WARN, "No config file found");
-    set_config_file_path(NULL);
+    set_string(&config_file_path, NULL);
   }
 
-  /* External M3U will be loaded asynchronously by workers after startup
-   * This avoids blocking the startup process waiting for network resources */
-  if (config.external_m3u_url) {
+  /* External M3U is fetched asynchronously by the workers so that startup does
+   * not wait for the network */
+  if (config.external_m3u_url)
     logger(LOG_INFO, "External M3U configured: %s (will load asynchronously)", config.external_m3u_url);
-    /* Initialize to 0 to trigger immediate first fetch in worker event loop */
-    config.last_external_m3u_update_time = 0;
-  }
 
   logger(LOG_DEBUG, "Verbosity: %d, Maxclients: %d, Workers: %d", config.verbosity, config.maxclients, config.workers);
 }
