@@ -1,3 +1,4 @@
+import { setOutputBoost } from "../audio/output-gain";
 import type { PlayerConfig } from "../config";
 import { PlayerErrors } from "../errors";
 import { inferSourceMode, type SourceMode } from "../source-mode";
@@ -453,6 +454,10 @@ export function createMSEPlaybackController(video: HTMLVideoElement, config: Pla
 
     seek: seekTo,
     goLive: goLiveTo,
+
+    setVolumeBoost(level: number) {
+      setOutputBoost(video, level);
+    },
 
     setLiveSessionAnchor(anchor: LiveSessionAnchor) {
       liveSessionAnchor = anchor;

@@ -1,4 +1,5 @@
 import { getRuntimeLogLevel } from "../../lib/runtime-config";
+import { setOutputBoost } from "../audio/output-gain";
 import { defaultConfig, type PlayerConfig } from "../config";
 import { createMSEPlaybackController } from "../mse/playback-controller";
 import type { LiveSessionAnchor, MSEPlaybackController, PlaybackBackend } from "../types";
@@ -72,6 +73,11 @@ export function createMSEPlaybackBackend(video: HTMLVideoElement, config?: Parti
     },
     setMuted: (muted) => {
       video.muted = muted;
+    },
+    setVolumeBoost: (level) => {
+      // Applied straight to the element's audio output: the controller is created
+      // lazily on first load, so it cannot be the holder of this level.
+      setOutputBoost(video, level);
     },
 
     getState: () => ({
