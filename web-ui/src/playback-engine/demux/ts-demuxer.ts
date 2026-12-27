@@ -669,6 +669,7 @@ class TSDemuxer {
     let keyframe = false;
     let has_non_idr_slice = false;
     let recovery_point = false;
+    let has_sps = false;
     let first_picture: H264PictureId | null = null;
     let first_picture_intra = false;
     let in_first_picture = false;
@@ -680,6 +681,7 @@ class TSDemuxer {
         continue;
       }
       if (type === H264NaluType.kSliceSPS) {
+        has_sps = true;
         const h264 = parseSps(nal);
         if (h264) {
           this.h264_sps_.set(h264.id, h264);
@@ -731,8 +733,10 @@ class TSDemuxer {
     }
 
     // Open-GOP streams use non-IDR intra pictures instead of IDR pictures, and
-    // some omit both the TS random_access_indicator and recovery point SEI.
-    if (has_non_idr_slice && (random_access || recovery_point || first_picture_intra)) {
+    // some omit both the TS random_access_indicator and recovery point SEI. Those
+    // still repeat the SPS at each GOP start; an intra picture without one may be a
+    // mid-GOP scene cut, and pictures after it can reference pictures before it.
+    if (has_non_idr_slice && (random_access || recovery_point || (has_sps && first_picture_intra))) {
       keyframe = true;
     }
 

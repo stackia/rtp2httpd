@@ -195,7 +195,7 @@ describe("H.264 field-coded video", () => {
     }
   });
 
-  it("treats non-IDR reference intra pictures as keyframes without RAI or recovery SEI", async () => {
+  it("treats non-IDR reference intra pictures with an SPS as keyframes without RAI or recovery SEI", async () => {
     const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
     const sps = buildSps({ log2MaxFrameNum: 4, log2MaxPocLsb: 6, maxNumRefFrames: 2 });
     const pps = buildPps({ cabac: false, bottomFieldPicOrder: true, l0: 2, l1: 2 });
@@ -225,6 +225,8 @@ describe("H.264 field-coded video", () => {
         t0 + 3600,
         t0 + 3600,
       ),
+      // Neither must a reference intra picture without an SPS (mid-GOP scene cut).
+      ...pesPackets(annexB(aud, slice({ sliceType: 7, frameNum: 7, pocLsb: 14 })), t0 + 5400, t0 + 5400),
       // Open-GOP entry: single-PES BFF field pair (I bottom + P top), no RAI, no recovery SEI.
       ...pesPackets(
         annexB(
