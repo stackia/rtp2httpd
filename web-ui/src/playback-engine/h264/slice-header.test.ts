@@ -116,7 +116,11 @@ describe("parseSliceHeader", () => {
     const bottom = id({ sliceType: 0, frameNum: 9, field: "bottom" });
     const nextTop = id({ sliceType: 0, frameNum: 10, field: "top" });
     const nonRefBottom = id({ sliceType: 1, frameNum: 9, field: "bottom", refIdc: 0 });
-    expect(top).toMatchObject({ firstMb: 0, frameNum: 9, field: true, bottom: false, reference: true });
+    expect(top).toMatchObject({ firstMb: 0, frameNum: 9, field: true, bottom: false, reference: true, intra: true });
+    expect(bottom.intra).toBe(false);
+    expect(nonRefBottom.intra).toBe(false);
+    expect(id({ sliceType: 7, frameNum: 9 }).intra).toBe(true);
+    expect(id({ sliceType: 9, frameNum: 9 }).intra).toBe(true);
     expect(isComplementaryField(top, bottom)).toBe(true);
     expect(isComplementaryField(top, nextTop)).toBe(false);
     expect(isComplementaryField(top, nonRefBottom)).toBe(false);
