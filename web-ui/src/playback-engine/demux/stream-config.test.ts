@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { BitReader, BitWriter, escapeRbsp } from "../h264/bitstream";
 import { parseSps } from "../h264/params";
 import { buildPps, buildSps } from "../h264/test-helpers";
+import { type ProgramMap, parseProgramMap } from "./psi";
 import type { AudioTrackMetadata, TrackMetadata, VideoTrackMetadata } from "./types";
 
 // Browser detection reads the worker global scope at import time.
@@ -133,46 +134,29 @@ describe("program map", () => {
     expect(configs).toMatchObject([{ originalCodec: "ac-3" }]);
   });
 
+  /** The audio stream found in a PMT with a private stream (PID 257) followed by AAC (PID 258). */
+  function findAudio(descriptors: number[]) {
+    const streams = [0x06, 0xe1, 1, 0xf0, descriptors.length, ...descriptors, StreamType.aac, 0xe1, 2, 0xf0, 0];
+    const header = [2, 0xb0, 13 + streams.length, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0];
+    const map: ProgramMap = { pcrPid: -1 };
+    parseProgramMap(new Uint8Array([...header, ...streams, 0, 0, 0, 0]), map);
+    return map.audio;
+  }
+  const registration = (id: string) => [0x05, id.length, ...new TextEncoder().encode(id)];
+
   it.each([
-    ["DVB AC-3 descriptor (0x6a)", [0x6a, 0x01, 0x00]],
-    ["ATSC AC-3 descriptor (0x81)", [0x81, 0x00]],
-    ["registration descriptor AC-3", [0x05, 0x04, 0x41, 0x43, 0x2d, 0x33]],
-  ])("detects AC-3 in private PES via %s", (_label, descriptor) => {
-    const demux = new TSDemuxer(PROBE);
-    const configs: TrackMetadata[] = [];
-    demux.onTrackMetadata = (_type, meta) => configs.push(meta);
-    const sectionLength = 18 + descriptor.length;
-    const pmt = section(256, [
-      2,
-      0xb0 | (sectionLength >> 8),
-      sectionLength & 0xff,
-      0,
-      1,
-      0xc1,
-      0,
-      0,
-      0xe1,
-      1,
-      0xf0,
-      0,
-      0x06,
-      0xe1,
-      1,
-      0xf0 | (descriptor.length >> 8),
-      descriptor.length & 0xff,
-      ...descriptor,
-      0,
-      0,
-      0,
-      0,
-    ]);
-    const packets = [
-      section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]),
-      pmt,
-      ...pesPackets(0xbd, ac3Frame(), 900000),
-    ];
-    demux.parseChunks(new Uint8Array(packets.flatMap((packet) => [...packet])), 0);
-    expect(configs).toMatchObject([{ originalCodec: "ac-3", audioSampleRate: 48000, channelCount: 2 }]);
+    ["AC-3 descriptor", [0x6a, 1, 0], "ac3"],
+    ["enhanced AC-3 descriptor", [0x7a, 1, 0], "eac3"],
+    ["registration AC-3", registration("AC-3"), "ac3"],
+    ["registration EC-3", registration("EC-3"), "eac3"],
+    ["registration EAC3", registration("EAC3"), "eac3"],
+    ["descriptor after a private one", [0x81, 1, 0, 0x6a, 1, 0], "ac3"],
+  ])("detects Dolby audio in a private stream by its %s", (_label, descriptors, kind) => {
+    expect(findAudio(descriptors)).toEqual({ pid: 257, kind });
+  });
+
+  it.each([0x81, 0x82])("does not take a private stream with user-defined descriptor %i for audio", (tag) => {
+    expect(findAudio([tag, 1, 0])).toEqual({ pid: 258, kind: "adts" });
   });
 });
 

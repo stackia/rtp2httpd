@@ -33,7 +33,10 @@ export interface ProgramMap {
   audio?: { pid: number; kind: AudioStreamKind };
 }
 
-/** Detect AC-3 and E-AC-3 in a private stream by its descriptors, as used in DVB. */
+/**
+ * Detect AC-3 and E-AC-3 in a private stream by its descriptors, as used in DVB.
+ * DVB leaves tags from 0x80 to private use, so the ATSC AC-3 descriptor (0x81) means nothing here.
+ */
 function privateAudioKind(descriptors: Uint8Array): AudioStreamKind | undefined {
   for (let offset = 0; offset + 2 <= descriptors.byteLength; ) {
     const tag = descriptors[offset];
@@ -41,8 +44,8 @@ function privateAudioKind(descriptors: Uint8Array): AudioStreamKind | undefined 
     if (tag === 0x05) {
       const registration = String.fromCharCode(...descriptors.subarray(offset + 2, end));
       if (registration === "AC-3") return "ac3";
-      if (registration === "EC-3") return "eac3";
-    } else if (tag === 0x6a || tag === 0x81 || tag === 0x82) {
+      if (registration === "EC-3" || registration === "EAC3") return "eac3";
+    } else if (tag === 0x6a) {
       return "ac3";
     } else if (tag === 0x7a) {
       return "eac3";
