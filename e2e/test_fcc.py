@@ -317,17 +317,15 @@ class TestFCCMulticastSwitch:
             sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
             _read_stream(sock, lambda _: fcc.terminations_received > 0)
             assert fcc.terminations_received > 0, "FCC transition never sent a termination"
-            term_seen = time.monotonic()
-            _read_stream(sock, lambda _: "Switching to multicast stream" in r2h.read_log(), timeout=3.0)
-            switch_delay = time.monotonic() - term_seen
+            _read_stream(sock, lambda _: "-> MCAST_ACTIVE (" in r2h.read_log())
 
+            # A stalled switch ends in the "Unicast interrupted" fallback instead.
             log = r2h.read_log()
             assert f"MCAST_REQUESTED -> MCAST_ACTIVE ({reason})" in log
             assert "Unicast stream interrupted" not in log
             if reason == "Reached termination sequence":
                 # The drained hole is reported once, tagged with the reorder owner.
                 assert "RTP reorder (client): Lost 1 packet (seq " in log
-            assert switch_delay < 0.8, f"Switch took {switch_delay:.2f}s after termination"
         finally:
             if sock is not None:
                 sock.close()
@@ -339,7 +337,7 @@ class TestFCCMulticastSwitch:
         """FEC packets number themselves separately, so they must neither name the
         first multicast sequence nor make unicast look complete."""
         mcast_port = find_free_udp_port()
-        first_mcast_seq = 400
+        first_mcast_seq = 250
         fec_packet = make_rtp_packet(20000, 0, payload_type=127)
         fcc = MockFCCServer(mcast_addr=MCAST_ADDR, unicast_pps=300, sync_after=30)
         r2h = _start_r2h(r2h_binary, "-r", LOOPBACK_IF)
@@ -350,23 +348,27 @@ class TestFCCMulticastSwitch:
             assert r2h.port is not None
             fcc.start()
             sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
-            _read_stream(sock, lambda _: fcc.unicast_packets_sent > 10)
+            data = _read_stream(sock, lambda _: fcc.unicast_packets_sent > 10)
             upstream.sendto(fec_packet, fcc.request_client_addrs[0])
-            _read_stream(sock, lambda _: "Multicast: Subscriber attached" in r2h.read_log())
+            data += _read_stream(sock, lambda _: "Multicast: Subscriber attached" in r2h.read_log())
             upstream.sendto(fec_packet, (MCAST_ADDR, mcast_port))
 
-            unicast_at_switch = None
-            for seq in range(first_mcast_seq, first_mcast_seq + 600):
+            seq = first_mcast_seq
+            remaining_after_switch = 20
+            while remaining_after_switch and seq < first_mcast_seq + 600:
                 upstream.sendto(make_rtp_packet(seq, seq * 3600), (MCAST_ADDR, mcast_port))
-                _read_stream(sock, lambda _: False, timeout=0.004)
+                seq += 1
+                data += _read_stream(sock, lambda _: False, timeout=0.004)
                 if "Switching to multicast stream" in r2h.read_log():
-                    unicast_at_switch = fcc.unicast_packets_sent
-                    break
+                    remaining_after_switch -= 1
 
-            log = r2h.read_log()
-            assert f"term_seqn={first_mcast_seq} (+2)" in log
-            assert unicast_at_switch is not None, "Never switched to multicast"
-            assert unicast_at_switch >= first_mcast_seq, "Switched before unicast reached the multicast sequence"
+            assert f"term_seqn={first_mcast_seq} (+2)" in r2h.read_log()
+            assert not remaining_after_switch, "Never switched to multicast"
+            # Switching before unicast reached the multicast sequence would skip packets.
+            header_size = data.index(b"\r\n\r\n") + 4
+            expected = header_size + seq * len(make_rtp_packet(0, 0)[12:])
+            data += _read_stream(sock, lambda more: len(data) + len(more) >= expected, timeout=3.0)
+            assert len(data) == expected
         finally:
             if sock is not None:
                 sock.close()

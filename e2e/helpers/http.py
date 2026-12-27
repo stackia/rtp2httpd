@@ -71,6 +71,17 @@ def http_get(
         conn.close()
 
 
+def wait_for_http_body(port: int, path: str, needle: bytes, timeout: float = 10.0) -> tuple[int, dict, bytes]:
+    """Poll *path* until it returns 200 with *needle* in the body, for content that loads after startup."""
+    deadline = time.monotonic() + timeout
+    while True:
+        status, headers, body = http_get("127.0.0.1", port, path)
+        if status == 200 and needle in body:
+            return status, headers, body
+        assert time.monotonic() < deadline, f"{path} did not return {needle!r}: {status} {body[:200]!r}"
+        time.sleep(0.05)
+
+
 def http_request(
     host: str,
     port: int,

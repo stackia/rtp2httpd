@@ -169,7 +169,9 @@ class MockFCCServer:
     protocol : str
         "telecom" or "huawei".
     unicast_pps : int
-        Packets per second for unicast RTP stream.
+        Packets per second for unicast RTP stream until the termination. The
+        rest of the burst is sent without pacing: on a slow host the client
+        would take a gap in it for the end.
     sync_after : int
         Send sync notification after this many unicast packets.
         Set to 0 to never send sync (unicast only test).
@@ -348,6 +350,9 @@ class MockFCCServer:
         if self.redirect_to is not None or not self.send_unicast:
             return
 
+        # Clients repeat each request; a repeated one must not start a second burst.
+        if self._unicast_stop_seq.get(client_addr, -1) is None:
+            return
         self._unicast_stop_seq[client_addr] = None
 
         # Start unicast sender in a separate thread so the receive loop
@@ -396,11 +401,14 @@ class MockFCCServer:
                         self._sock.sendto(sync_pk, client_addr)
                     except OSError:
                         pass
-                while self.tail_drop_offsets and self._unicast_stop_seq.get(client_addr) is None:
-                    if self._stop.wait(0.001):
-                        return
+                if self.tail_drop_offsets:
+                    while self._unicast_stop_seq.get(client_addr) is None:
+                        if self._stop.wait(0.001):
+                            return
+                    continue
 
-            self._stop.wait(interval)
+            if stop_seq is None:
+                self._stop.wait(interval)
 
     def stop(self) -> None:
         self._stop.set()

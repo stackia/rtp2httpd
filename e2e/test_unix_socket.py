@@ -323,13 +323,12 @@ rtp://239.0.0.2:1234
                     f.write(bad_config)
                 assert r2h.process is not None
                 os.kill(r2h.process.pid, signal.SIGHUP)
-                time.sleep(0.5)
+                _wait_log_contains(r2h, "keeping existing workers and listeners")
 
                 status, _, _ = unix_http_get(old_sock_path, "/oldstatus")
                 assert status == 200
                 log = r2h.read_log()
                 assert "Unix socket path exists and is not a socket" in log
-                assert "keeping existing workers and listeners" in log
 
                 os.kill(r2h.process.pid, signal.SIGUSR1)
                 _wait_log_contains(r2h, "Restarting worker 0")
@@ -366,7 +365,7 @@ rtp://239.0.0.1:1234
                 r2h = R2HProcess(r2h_binary, None, config_content=config, wait_socket_path=sock_path)
                 try:
                     r2h.start()
-                    time.sleep(0.5)
+                    _wait_unix_http_status(sock_path, "/epg.xml")
                     status, hdrs, body = unix_http_get(sock_path, "/epg.xml")
                     assert status == 200
                     assert "xml" in hdrs.get("Content-Type", "").lower()

@@ -24,6 +24,7 @@ from helpers import (
     http_request,
     make_m3u_rtsp_config,
     stream_get,
+    wait_for_http_body,
     write_temp_file,
 )
 
@@ -116,9 +117,7 @@ class TestExternalM3UFile:
         )
         try:
             r2h.start()
-            # External M3U may load asynchronously, give it a moment
-            time.sleep(0.2)
-            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            status, _, body = wait_for_http_body(port, "/playlist.m3u", b"File Channel")
             text = body.decode()
             assert status == 200
             assert "File Channel" in text
@@ -139,8 +138,7 @@ class TestExternalM3UFile:
         )
         try:
             r2h.start()
-            time.sleep(0.2)
-            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            status, _, body = wait_for_http_body(port, "/playlist.m3u", b"FEC Stream")
             text = body.decode()
             assert status == 200
             assert "FEC Stream" in text
@@ -1043,8 +1041,7 @@ class TestM3UHTTPExternal:
         )
         try:
             r2h.start()
-            time.sleep(0.5)  # allow async M3U fetch via curl
-            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            status, _, body = wait_for_http_body(port, "/playlist.m3u", b"HTTP Loaded Channel")
             text = body.decode()
             assert status == 200
             assert "HTTP Loaded Channel" in text
@@ -1089,8 +1086,7 @@ class TestM3UHTTPExternal:
         )
         try:
             r2h.start()
-            time.sleep(0.5)
-            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            status, _, body = wait_for_http_body(port, "/playlist.m3u", b"Ext RTP Channel")
             text = body.decode()
             assert status == 200
             # URLs should be rewritten to go through rtp2httpd
