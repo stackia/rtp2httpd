@@ -200,7 +200,8 @@ class MockFCCServer:
         After a normal termination reporting sequence S, skip the unicast
         packets S - k for each k, simulating loss at the end of the burst.
         The burst pauses after the sync notification until the termination
-        arrives, so that those packets cannot have been sent already.
+        arrives, so that those packets cannot have been sent already, and then
+        ends without pacing: on a slow host a gap would look like its end.
     """
 
     def __init__(
@@ -400,7 +401,8 @@ class MockFCCServer:
                     if self._stop.wait(0.001):
                         return
 
-            self._stop.wait(interval)
+            if stop_seq is None or not self.tail_drop_offsets:
+                self._stop.wait(interval)
 
     def stop(self) -> None:
         self._stop.set()

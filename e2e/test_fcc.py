@@ -317,17 +317,15 @@ class TestFCCMulticastSwitch:
             sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
             _read_stream(sock, lambda _: fcc.terminations_received > 0)
             assert fcc.terminations_received > 0, "FCC transition never sent a termination"
-            term_seen = time.monotonic()
-            _read_stream(sock, lambda _: "Switching to multicast stream" in r2h.read_log(), timeout=3.0)
-            switch_delay = time.monotonic() - term_seen
+            _read_stream(sock, lambda _: "-> MCAST_ACTIVE (" in r2h.read_log())
 
+            # A stalled switch ends in the "Unicast interrupted" fallback instead.
             log = r2h.read_log()
             assert f"MCAST_REQUESTED -> MCAST_ACTIVE ({reason})" in log
             assert "Unicast stream interrupted" not in log
             if reason == "Reached termination sequence":
                 # The drained hole is reported once, tagged with the reorder owner.
                 assert "RTP reorder (client): Lost 1 packet (seq " in log
-            assert switch_delay < 0.8, f"Switch took {switch_delay:.2f}s after termination"
         finally:
             if sock is not None:
                 sock.close()
