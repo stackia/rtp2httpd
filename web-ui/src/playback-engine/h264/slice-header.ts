@@ -460,6 +460,8 @@ export interface H264PictureId {
   field: boolean;
   bottom: boolean;
   reference: boolean;
+  /** Whether this slice is intra-coded (I or SI). */
+  intra: boolean;
   /** Display order (POC) of a field, comparable only with its complementary field. */
   fieldPoc: number;
   /** `fieldPoc` counts modulo this value; 0 when it does not wrap. */
@@ -480,7 +482,12 @@ export function parseSlicePictureId(nal: Uint8Array, params: ParamLookup): H264P
   try {
     const br = new BitReader(unescapeRbsp(nal.subarray(0, Math.min(nal.length, 48))), 8);
     const firstMb = br.ue();
-    br.ue(); // slice_type
+    const rawType = br.ue();
+    if (rawType > 9) {
+      return null;
+    }
+    const sliceType = rawType % 5;
+    const intra = sliceType === SLICE_I || sliceType === SLICE_SI;
     const pps = params.pps(br.ue());
     const sps = pps ? params.sps(pps.spsId) : undefined;
     if (!sps) {
@@ -525,6 +532,7 @@ export function parseSlicePictureId(nal: Uint8Array, params: ParamLookup): H264P
       field,
       bottom,
       reference: ((nal[0] >> 5) & 3) !== 0,
+      intra,
       fieldPoc,
       fieldPocModulus,
       bottomPocOffset,

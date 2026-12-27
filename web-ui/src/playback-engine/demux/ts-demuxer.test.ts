@@ -195,6 +195,103 @@ describe("H.264 field-coded video", () => {
     }
   });
 
+  it("treats non-IDR reference intra pictures as keyframes without RAI or recovery SEI", async () => {
+    const { buildPps, buildSlice, buildSps } = await import("../h264/test-helpers");
+    const sps = buildSps({ log2MaxFrameNum: 4, log2MaxPocLsb: 6, maxNumRefFrames: 2 });
+    const pps = buildPps({ cabac: false, bottomFieldPicOrder: true, l0: 2, l1: 2 });
+    const slice = (o: {
+      sliceType: number;
+      frameNum: number;
+      field?: "top" | "bottom";
+      pocLsb: number;
+      refIdc?: number;
+      firstMb?: number;
+    }) => buildSlice({ sps: sps.sps, pps: pps.pps, ...o });
+    const aud = new Uint8Array([0x09, 0x10]);
+    const pat = section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]);
+    const pmt = section(256, [2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0]);
+    const t0 = 900000;
+    const packets = [
+      pat,
+      pmt,
+      // Pre-keyframe P-frame and non-reference / mixed-slice pictures must not start output.
+      ...pesPackets(annexB(aud, sps.nal, pps.nal, slice({ sliceType: 7, frameNum: 7, pocLsb: 10, refIdc: 0 })), t0, t0),
+      ...pesPackets(
+        annexB(
+          aud,
+          slice({ sliceType: 2, frameNum: 7, pocLsb: 12, firstMb: 0 }),
+          slice({ sliceType: 0, frameNum: 7, pocLsb: 12, firstMb: 60 }),
+        ),
+        t0 + 3600,
+        t0 + 3600,
+      ),
+      // Open-GOP entry: single-PES BFF field pair (I bottom + P top), no RAI, no recovery SEI.
+      ...pesPackets(
+        annexB(
+          aud,
+          sps.nal,
+          pps.nal,
+          slice({ sliceType: 7, frameNum: 8, field: "bottom", pocLsb: 16 }),
+          aud,
+          slice({ sliceType: 5, frameNum: 8, field: "top", pocLsb: 17 }),
+        ),
+        t0 + 18000,
+        t0 + 7200,
+      ),
+      // Leading B-frame (single-PES field pair with AUD before the second field).
+      ...pesPackets(
+        annexB(
+          aud,
+          slice({ sliceType: 6, frameNum: 9, field: "bottom", pocLsb: 12, refIdc: 0 }),
+          aud,
+          slice({ sliceType: 6, frameNum: 9, field: "top", pocLsb: 13, refIdc: 0 }),
+        ),
+        t0 + 10800,
+        t0 + 10800,
+      ),
+      // Following P-frame.
+      ...pesPackets(
+        annexB(
+          aud,
+          slice({ sliceType: 5, frameNum: 9, field: "bottom", pocLsb: 22 }),
+          aud,
+          slice({ sliceType: 5, frameNum: 9, field: "top", pocLsb: 23 }),
+        ),
+        t0 + 25200,
+        t0 + 14400,
+      ),
+    ];
+
+    const demux = new TSDemuxer({ match: true, ts_packet_size: 188, sync_offset: 0 });
+    demux.onTrackMetadata = vi.fn();
+    const orders: string[] = [];
+    demux.onFieldOrder = (order) => orders.push(order);
+    const samples: { units: { type: number; data: Uint8Array }[]; isKeyframe: boolean; dts: number; pts: number }[] =
+      [];
+    demux.onDataAvailable = (_audio, video) => {
+      const track = video as unknown as { samples: typeof samples; length: number };
+      samples.push(...track.samples);
+      track.samples = [];
+      track.length = 0;
+    };
+    demux.parseChunks(transport(packets, 188), 0);
+    demux.flushPendingPESPackets();
+    demux.flushSegmentBoundary();
+
+    expect(samples.map((s) => [s.isKeyframe, s.dts, s.pts])).toEqual([
+      [true, 10080, 10200],
+      [false, 10120, 10120],
+      [false, 10160, 10280],
+    ]);
+    // Mid-sample AUD before the second field is stripped.
+    expect(samples.map((s) => s.units.map((u) => u.type))).toEqual([
+      [9, 7, 8, 1, 1],
+      [9, 1, 1],
+      [9, 1, 1],
+    ]);
+    expect(orders).toEqual(["bff"]);
+  });
+
   describe("field order", () => {
     type Picture = { field?: "top" | "bottom"; frameNum: number; pocLsb: number; deltaPocBottom?: number };
 
