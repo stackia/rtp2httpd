@@ -47,6 +47,13 @@ def _open_stream(port: int, path: str) -> socket.socket:
     return sock
 
 
+def _wait_until(predicate, message: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, message
+        time.sleep(0.01)
+
+
 def _read_stream(sock: socket.socket, until, timeout: float = _FCC_STREAM_TIMEOUT) -> bytes:
     """Read a streaming response while *until(data)* is false, failing if it closes early."""
     data = b""
@@ -304,8 +311,9 @@ class TestFCCMulticastSwitch:
             assert r2h.port is not None
             sender.start()
             fcc.start()
-            # Like a real FCC server, the unicast burst starts behind live multicast.
-            time.sleep(0.3)
+            # Multicast has to be past the unicast sent before the sync, or the packets
+            # to lose would already have been delivered.
+            _wait_until(lambda: sender.packets_sent >= fcc.sync_after + 10, "Multicast never started")
             sock = _open_stream(r2h.port, _fcc_path(mcast_port, fcc))
             _read_stream(sock, lambda _: fcc.terminations_received > 0)
             assert fcc.terminations_received > 0, "FCC transition never sent a termination"
