@@ -199,6 +199,8 @@ class MockFCCServer:
     tail_drop_offsets : tuple[int, ...]
         After a normal termination reporting sequence S, skip the unicast
         packets S - k for each k, simulating loss at the end of the burst.
+        The burst pauses after the sync notification until the termination
+        arrives, so that those packets cannot have been sent already.
     """
 
     def __init__(
@@ -394,6 +396,9 @@ class MockFCCServer:
                         self._sock.sendto(sync_pk, client_addr)
                     except OSError:
                         pass
+                while self.tail_drop_offsets and self._unicast_stop_seq.get(client_addr) is None:
+                    if self._stop.wait(0.001):
+                        return
 
             self._stop.wait(interval)
 
