@@ -42,7 +42,7 @@ function privateAudioKind(descriptors: Uint8Array): AudioStreamKind | undefined 
       const registration = String.fromCharCode(...descriptors.subarray(offset + 2, end));
       if (registration === "AC-3") return "ac3";
       if (registration === "EC-3") return "eac3";
-    } else if (tag === 0x82) {
+    } else if (tag === 0x6a || tag === 0x81 || tag === 0x82) {
       return "ac3";
     } else if (tag === 0x7a) {
       return "eac3";

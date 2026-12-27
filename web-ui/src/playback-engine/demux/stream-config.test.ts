@@ -132,6 +132,48 @@ describe("program map", () => {
     demux.parseChunks(new Uint8Array(packets.flatMap((packet) => [...packet])), 0);
     expect(configs).toMatchObject([{ originalCodec: "ac-3" }]);
   });
+
+  it.each([
+    ["DVB AC-3 descriptor (0x6a)", [0x6a, 0x01, 0x00]],
+    ["ATSC AC-3 descriptor (0x81)", [0x81, 0x00]],
+    ["registration descriptor AC-3", [0x05, 0x04, 0x41, 0x43, 0x2d, 0x33]],
+  ])("detects AC-3 in private PES via %s", (_label, descriptor) => {
+    const demux = new TSDemuxer(PROBE);
+    const configs: TrackMetadata[] = [];
+    demux.onTrackMetadata = (_type, meta) => configs.push(meta);
+    const sectionLength = 18 + descriptor.length;
+    const pmt = section(256, [
+      2,
+      0xb0 | (sectionLength >> 8),
+      sectionLength & 0xff,
+      0,
+      1,
+      0xc1,
+      0,
+      0,
+      0xe1,
+      1,
+      0xf0,
+      0,
+      0x06,
+      0xe1,
+      1,
+      0xf0 | (descriptor.length >> 8),
+      descriptor.length & 0xff,
+      ...descriptor,
+      0,
+      0,
+      0,
+      0,
+    ]);
+    const packets = [
+      section(0, [0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0]),
+      pmt,
+      ...pesPackets(0xbd, ac3Frame(), 900000),
+    ];
+    demux.parseChunks(new Uint8Array(packets.flatMap((packet) => [...packet])), 0);
+    expect(configs).toMatchObject([{ originalCodec: "ac-3", audioSampleRate: 48000, channelCount: 2 }]);
+  });
 });
 
 describe("audio configuration", () => {
