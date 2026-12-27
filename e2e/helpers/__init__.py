@@ -38,6 +38,7 @@ from .http import (
     stream_get,
     unix_http_get,
     unix_http_request,
+    wait_for_http_body,
     wait_for_status_payload,
 )
 from .mock_fcc import MockFCCServer
@@ -106,6 +107,7 @@ __all__ = [
     "stream_get",
     "unix_http_get",
     "unix_http_request",
+    "wait_for_http_body",
     "wait_for_port",
     "wait_for_status_payload",
     "wait_for_unix_socket",

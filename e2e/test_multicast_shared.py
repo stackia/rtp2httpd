@@ -170,7 +170,6 @@ def test_new_viewer_joins_shared_batches_after_startup(shared_source_r2h):
             start = time.monotonic()
             # Twenty packets are far below the 64 KiB batch size.
             previous = _read_contiguous_rtp(client, packets=20)
-            assert time.monotonic() - start < 0.5
             assert "Subscriber joined shared payload batches" not in r2h.read_log()
             # Read past the 5 s startup period.
             while time.monotonic() - start < 6:

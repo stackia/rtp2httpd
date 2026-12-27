@@ -9,6 +9,8 @@ producing roughly 2 Mbps of payload (similar to real IPTV streams).
 """
 
 import struct
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from helpers import (
@@ -450,6 +452,22 @@ def _assert_markers_ordered(markers: list[int]) -> None:
         assert diff == 0 or diff < 0x8000, f"Out-of-order marker at TS#{i}: {markers[i - 1]} -> {markers[i]}"
 
 
+def _stream_from_first_packet(r2h: R2HProcess, sender: MulticastSender, read_bytes: int) -> tuple[int, dict, bytes]:
+    """Start *sender* once the client is subscribed, so that it cannot join after the packets under test."""
+    assert r2h.port is not None
+    subscribed = "Multicast: Subscriber attached"
+    count = r2h.read_log().count(subscribed)
+    path = f"/rtp/{sender.addr}:{sender.port}"
+    with ThreadPoolExecutor(1) as pool:
+        response = pool.submit(stream_get, "127.0.0.1", r2h.port, path, read_bytes, _MCAST_STREAM_TIMEOUT)
+        deadline = time.monotonic() + _MCAST_STREAM_TIMEOUT
+        while r2h.read_log().count(subscribed) == count:
+            assert time.monotonic() < deadline, "The client never subscribed"
+            time.sleep(0.01)
+        sender.start()
+        return response.result()
+
+
 class TestRTPReorder:
     """Verify the RTP reorder buffer corrects out-of-order delivery."""
 
@@ -483,16 +501,8 @@ class TestRTPReorder:
         r2h = R2HProcess(r2h_binary, find_free_port(), extra_args=["-v", "4", "-m", "100", "-r", LOOPBACK_IF])
         sender = MulticastSender(addr=MCAST_ADDR, port=mcast_port, pps=400, skip_seqs=range(200, 300))
         r2h.start()
-        sender.start()
         try:
-            assert r2h.port is not None
-            status, _, body = stream_get(
-                "127.0.0.1",
-                r2h.port,
-                f"/rtp/{MCAST_ADDR}:{mcast_port}",
-                read_bytes=450_000,
-                timeout=_MCAST_STREAM_TIMEOUT,
-            )
+            status, _, body = _stream_from_first_packet(r2h, sender, read_bytes=450_000)
             assert status == 200
             # About 340 delivered packets: well past seq 331, where the gap is passed.
             assert len(body) >= 440_000, "Stream ended before the gap was passed"
@@ -518,15 +528,8 @@ class TestRTPReorder:
             skip_seqs=range(200, 300),
             stop_after_seq=340,
         )
-        sender.start()
         try:
-            status, _, body = stream_get(
-                "127.0.0.1",
-                multicast_r2h.port,
-                f"/rtp/{MCAST_ADDR}:{mcast_port}",
-                read_bytes=2_000_000,
-                timeout=_MCAST_STREAM_TIMEOUT,
-            )
+            status, _, body = _stream_from_first_packet(multicast_r2h, sender, read_bytes=2_000_000)
             assert status == 200
             markers = _extract_ts_markers(body)
             _assert_markers_ordered(markers)

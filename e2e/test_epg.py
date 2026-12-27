@@ -30,6 +30,7 @@ from helpers import (
     assert_head_matches_get,
     find_free_port,
     http_get,
+    wait_for_http_body,
     write_temp_file,
 )
 
@@ -111,7 +112,7 @@ def plain_epg_r2h(r2h_binary):
         ],
     )
     r2h.start()
-    time.sleep(1.0)  # allow async M3U + EPG fetch
+    wait_for_http_body(port, "/epg.xml", b"Test Programme")
     yield r2h
     r2h.stop()
     upstream.stop()
@@ -154,7 +155,7 @@ def gz_epg_r2h(r2h_binary):
         ],
     )
     r2h.start()
-    time.sleep(1.0)
+    wait_for_http_body(port, "/epg.xml.gz", gz_data)
     yield r2h
     r2h.stop()
     upstream.stop()
@@ -180,7 +181,7 @@ rtp://239.0.0.1:1234
 """
     r2h = R2HProcess(r2h_binary, port, config_content=config)
     r2h.start()
-    time.sleep(0.5)
+    wait_for_http_body(port, f"/epg.xml?r2h-token={SECRET}", b"Test Programme")
     yield r2h
     r2h.stop()
     os.unlink(epg_path)
