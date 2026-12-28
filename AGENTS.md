@@ -17,7 +17,7 @@ RTP/IPTV multicast-to-HTTP daemon in C11, with an embedded React/TypeScript web 
 - Use pnpm and `.nvmrc` through nvm when available, otherwise system Node. Use uv for Python dependencies and `uv run` for scripts.
 - Chinese documentation in `docs/` is authoritative. Use the translation skill below when synchronizing `docs/en/`.
 - Commit messages and PR titles use `type(scope): subject`. Do not add `Co-Authored-By` trailers.
-- PR descriptions must state the AI harness and model used, e.g. `AI: Claude Code, Claude Opus 5.6`. Report the ones actually in use; do not guess.
+- PR descriptions must state the AI harness, model, and thinking effort used, e.g. `AI: Claude Code, Claude Opus 5.6, high effort`. Report the ones actually in use; if one cannot be determined, say so instead of guessing.
 
 ## Task-specific guidance
 
