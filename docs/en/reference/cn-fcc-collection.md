@@ -147,6 +147,7 @@ The following FCC (Fast Channel Change) server addresses were collected from the
   - `182.128.24.170:8027` (Guangyuan)
   - `182.134.43.42:8027` (Yibin)
   - `182.138.3.103:15970` (Suining, Nanchong)
+  - `171.211.187.170:8027` (Meishan)
 - China Mobile: `183.223.164.65:8027`
 
 ## Chongqing
