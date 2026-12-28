@@ -308,6 +308,10 @@ int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, str
 
   stream_metadata_note_media(ctx, pkt_type, payload, payload_len, origin);
 
+  /* Adjust buffer to point to payload */
+  buf_ref->data_offset = payload - (uint8_t *)buf_ref->data;
+  buf_ref->data_size = (size_t)payload_len;
+
   if (pkt_type == 0) {
     /* Non-RTP packet.  The only legitimate case is an upstream that sends bare
      * MPEG-TS over UDP (RTSP servers negotiating plain MP2T, raw TS multicast
@@ -330,10 +334,6 @@ int stream_process_rtp_payload(stream_context_t *ctx, buffer_ref_t *buf_ref, str
   }
 
   /* pkt_type == 1: Regular RTP packet */
-
-  /* Adjust buffer to point to payload */
-  buf_ref->data_offset = payload - (uint8_t *)buf_ref->data;
-  buf_ref->data_size = (size_t)payload_len;
 
   /* Process through reorder buffer (also serves as FEC packet store) */
   return rtp_reorder_insert(&ctx->reorder, buf_ref, seqn, ctx->conn, ctx->snapshot.initialized,

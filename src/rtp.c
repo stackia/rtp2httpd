@@ -1,9 +1,28 @@
 #include "rtp.h"
 #include "connection.h"
 #include "rtp_fec.h"
+#include "stream.h"
 #include "utils.h"
 #include <stdint.h>
 #include <string.h>
+
+/* Some ZTE catch-up servers put an 8-byte private header starting with "ZX"
+ * in front of the TS packets of every datagram. */
+#define ZX_HEADER_SIZE 8
+
+static inline void rtp_skip_zx_header(uint8_t **payload, int *size) {
+  uint8_t *data = *payload;
+  int ts_size = *size - ZX_HEADER_SIZE;
+
+  /* MPEG-TS starts with 0x47, so regular media stops at the first byte. */
+  if (likely(ts_size < TS_PACKET_SIZE || data[0] != 'Z'))
+    return;
+  if (data[1] != 'X' || ts_size % TS_PACKET_SIZE != 0 || !stream_payload_is_mpegts(data + ZX_HEADER_SIZE, ts_size))
+    return;
+
+  *payload = data + ZX_HEADER_SIZE;
+  *size = ts_size;
+}
 
 int rtp_get_payload(uint8_t *buf, int recv_len, uint8_t **payload, int *size, uint16_t *seqn) {
   int payloadstart, payloadlength;
@@ -73,11 +92,13 @@ int rtp_get_payload(uint8_t *buf, int recv_len, uint8_t **payload, int *size, ui
 
     *payload = buf + payloadstart;
     *size = payloadlength;
+    rtp_skip_zx_header(payload, size);
     return 1; /* RTP packet */
   } else {
     /* Not an RTP packet - treat entire packet as payload */
     *payload = buf;
     *size = recv_len;
+    rtp_skip_zx_header(payload, size);
     return 0; /* Non-RTP packet */
   }
 }

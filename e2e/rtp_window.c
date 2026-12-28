@@ -37,6 +37,12 @@ void stream_send_http_headers(connection_t *conn, const char *content_type, cons
   (void)extra_headers;
 }
 
+int stream_payload_is_mpegts(const uint8_t *payload, int payload_len) {
+  (void)payload;
+  (void)payload_len;
+  return 0;
+}
+
 int snapshot_process_packet(snapshot_context_t *ctx, const uint8_t *payload, int payload_len, connection_t *conn) {
   (void)ctx;
   (void)payload;

@@ -280,7 +280,8 @@ class MockRTSPServer(_RTSPServerBase):
     the RTSP source is still connected).
 
     With ``encapsulate_rtp=False`` the interleaved frames carry bare MPEG-TS
-    instead, which is how ``MP2T/TCP`` upstreams behave.
+    instead, which is how ``MP2T/TCP`` upstreams behave.  *payload_prefix* is
+    put in front of the TS packets of every frame.
     """
 
     def __init__(
@@ -299,6 +300,7 @@ class MockRTSPServer(_RTSPServerBase):
         challenge: str = 'Basic realm="mock"',
         options_public: str | None = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN",
         encapsulate_rtp: bool = True,
+        payload_prefix: bytes = b"",
         setup_transport: str = "RTP/AVP/TCP;unicast;interleaved=0-1",
         host: str = "127.0.0.1",
     ):
@@ -319,6 +321,7 @@ class MockRTSPServer(_RTSPServerBase):
         )
         self._num_packets = num_packets
         self._encapsulate_rtp = encapsulate_rtp
+        self._payload_prefix = payload_prefix
         self._setup_transport = setup_transport
 
     def _setup_response(self, cseq: str, transport_hdr: str) -> str:
@@ -332,10 +335,10 @@ class MockRTSPServer(_RTSPServerBase):
                 if self._stop.is_set():
                     break
                 if self._encapsulate_rtp:
-                    payload = make_rtp_packet(seq, ts)
+                    payload = make_rtp_packet(seq, ts, payload=self._payload_prefix + TS_NULL_PACKET)
                 else:
                     # Bare MPEG-TS, one 1316-byte chunk (7 x 188) per frame.
-                    payload = TS_NULL_PACKET * 7
+                    payload = self._payload_prefix + TS_NULL_PACKET * 7
                 frame = b"\x24" + struct.pack("!BH", 0, len(payload)) + payload
                 conn.sendall(frame)
                 seq = (seq + 1) & 0xFFFF
@@ -355,11 +358,16 @@ class MockRTSPServerUDP(_RTSPServerBase):
     packets to the ``client_port`` extracted from the Transport header.
 
     Sends a fixed burst then closes (same rationale as the TCP variant).
+    *encapsulate_rtp* and *payload_prefix* work as in the TCP variant.
     """
 
-    def __init__(self, port: int = 0, num_packets: int = 200):
+    def __init__(
+        self, port: int = 0, num_packets: int = 200, encapsulate_rtp: bool = True, payload_prefix: bytes = b""
+    ):
         super().__init__(port)
         self._num_packets = num_packets
+        self._encapsulate_rtp = encapsulate_rtp
+        self._payload_prefix = payload_prefix
         self._server_rtp_port = 0
         self._server_rtcp_port = 0
         self._client_rtp_port = 0
@@ -391,8 +399,11 @@ class MockRTSPServerUDP(_RTSPServerBase):
             for _ in range(self._num_packets):
                 if self._stop.is_set():
                     break
-                rtp = make_rtp_packet(seq, ts)
-                udp_sock.sendto(rtp, (client_ip, self._client_rtp_port))
+                if self._encapsulate_rtp:
+                    payload = make_rtp_packet(seq, ts, payload=self._payload_prefix + TS_NULL_PACKET)
+                else:
+                    payload = self._payload_prefix + TS_NULL_PACKET * 7
+                udp_sock.sendto(payload, (client_ip, self._client_rtp_port))
                 seq = (seq + 1) & 0xFFFF
                 ts = (ts + 3600) & 0xFFFFFFFF
                 time.sleep(0.001)

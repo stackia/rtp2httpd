@@ -11,6 +11,7 @@ import pytest
 from helpers import (
     LOOPBACK_IF,
     MCAST_ADDR,
+    ZX_HEADER,
     R2HProcess,
     find_free_port,
     find_free_udp_port,
@@ -36,10 +37,10 @@ def r2h(r2h_binary):
     process.stop()
 
 
-def _media_packet(seq: int) -> bytes:
+def _media_packet(seq: int, prefix: bytes = b"") -> bytes:
     """An RTP packet whose whole payload depends on its sequence number."""
     ts = b"\x47\x1f\xff\x10" + struct.pack("!H", seq & 0xFFFF) + bytes((seq * 31 + i) & 0xFF for i in range(182))
-    return make_rtp_packet(seq, seq * 3600, payload=ts * 7)
+    return make_rtp_packet(seq, seq * 3600, payload=prefix + ts * 7)
 
 
 def _wait_log(r2h, message: str, count: int = 1) -> None:
@@ -86,19 +87,21 @@ def _check_streams(r2h, path: str, clients: int, datagrams: list[tuple[int, byte
                 )
 
 
-def _with_losses(port: int, fec_port: int, first_seq: int, k: int, m: int, groups: int) -> list[tuple[int, bytes]]:
+def _with_losses(
+    port: int, fec_port: int, first_seq: int, k: int, m: int, groups: int, prefix: bytes = b""
+) -> list[tuple[int, bytes]]:
     """Groups of media followed by parity; all but the first group lose *m* packets."""
     datagrams = []
     for group in range(groups):
         begin = first_seq + group * k
-        packets = [_media_packet(begin + i) for i in range(k)]
+        packets = [_media_packet(begin + i, prefix) for i in range(k)]
         # Lose the ends of the group, a run in the middle and scattered packets in turn.
         lost = [{0, 1, k - 1}, set(range(k // 2, k // 2 + m)), set(range(5, k, k // m))][group % 3] if group else set()
         lost = set(sorted(lost)[:m])
         datagrams += [(port, packet) for i, packet in enumerate(packets) if i not in lost]
         datagrams += [(fec_port, packet) for packet in make_fec_packets(packets, m)]
     # Recovery of the last group is triggered by the media that follows it.
-    return datagrams + [(port, _media_packet(first_seq + groups * k + i)) for i in range(20)]
+    return datagrams + [(port, _media_packet(first_seq + groups * k + i, prefix)) for i in range(20)]
 
 
 @pytest.mark.parametrize("clients", [1, 2])
@@ -141,6 +144,15 @@ def test_separate_fec_port_recovers_all_losses(r2h):
     expected = b"".join(_media_packet(1000 + i)[12:] for i in range(620))
     _check_streams(r2h, f"/rtp/{MCAST_ADDR}:{port}?fec={fec_port}", 2, datagrams, expected)
     assert _WIDENED not in r2h.read_log()  # Already wide
+
+
+def test_recovered_packets_have_no_zx_header(r2h):
+    """Parity covers the ZTE private header, which is skipped after recovery."""
+    port = find_free_udp_port()
+    datagrams = _with_losses(port, port, 1000, 100, 5, groups=6, prefix=ZX_HEADER)
+    expected = b"".join(_media_packet(1000 + i)[12:] for i in range(620))
+    _check_streams(r2h, f"/rtp/{MCAST_ADDR}:{port}", 1, datagrams, expected)
+    assert "): Lost" not in r2h.read_log()
 
 
 def test_unprotected_loss_with_fec_port_does_not_replay(r2h):
