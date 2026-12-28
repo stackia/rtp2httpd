@@ -1,5 +1,6 @@
 export type RuntimeConfig = {
   appPathPrefix?: string;
+  statusPath?: string;
   logLevel?: number;
 };
 
@@ -12,6 +13,10 @@ function getRuntimeConfig(): RuntimeConfig {
 
 export function getAppPathPrefix(): string {
   return getRuntimeConfig().appPathPrefix ?? "";
+}
+
+export function getStatusPath(): string | undefined {
+  return getRuntimeConfig().statusPath;
 }
 
 export function getRuntimeLogLevel(): number | undefined {

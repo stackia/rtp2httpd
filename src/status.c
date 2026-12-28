@@ -1,5 +1,6 @@
 #include "status.h"
 #include "connection.h"
+#include "epg.h"
 #include "http.h"
 #include "rtp2httpd.h"
 #include "supervisor.h"
@@ -1015,6 +1016,22 @@ static void signal_supervisor(connection_t *c, int signum, const char *success_m
 }
 
 void handle_reload_config(connection_t *c) { signal_supervisor(c, SIGHUP, "Configuration reload triggered"); }
+
+void handle_reload_m3u(connection_t *c) {
+  const epg_cache_t *epg = epg_get_cache();
+  int has_external_m3u = config.external_m3u_url && config.external_m3u_url[0] != '\0';
+  int has_epg = epg && epg->url && epg->url[0] != '\0';
+
+  if (!api_method_allowed(c, "POST", NULL))
+    return;
+
+  if (!has_external_m3u && !has_epg) {
+    api_reply(c, STATUS_400, 0, "No external M3U or EPG URL configured");
+    return;
+  }
+
+  signal_supervisor(c, SIGUSR2, "M3U/EPG reload triggered");
+}
 
 void handle_restart_workers(connection_t *c) { signal_supervisor(c, SIGUSR1, "Worker restart triggered"); }
 

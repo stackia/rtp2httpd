@@ -58,6 +58,7 @@ static int desired_workers = 0;
 static volatile sig_atomic_t supervisor_stop_flag = 0;
 static volatile sig_atomic_t supervisor_reload_flag = 0;
 static volatile sig_atomic_t supervisor_restart_workers_flag = 0;
+static volatile sig_atomic_t supervisor_reload_m3u_flag = 0;
 
 /* fork() fails for lack of system-wide resources, so all workers share the backoff */
 static int64_t fork_retry_at = 0;
@@ -89,6 +90,14 @@ static void supervisor_sigusr1_handler(int signum) {
   supervisor_restart_workers_flag = 1;
 }
 
+/**
+ * Signal handler for SIGUSR2 (reload M3U/EPG)
+ */
+static void supervisor_sigusr2_handler(int signum) {
+  (void)signum;
+  supervisor_reload_m3u_flag = 1;
+}
+
 static void install_signal_handler(int signum, void (*handler)(int)) {
   struct sigaction sa;
 
@@ -103,6 +112,7 @@ static void supervisor_install_signal_handlers(void) {
   install_signal_handler(SIGINT, supervisor_signal_handler);
   install_signal_handler(SIGHUP, supervisor_sighup_handler);
   install_signal_handler(SIGUSR1, supervisor_sigusr1_handler);
+  install_signal_handler(SIGUSR2, supervisor_sigusr2_handler);
 
   /* We use waitpid() to collect children. */
   signal(SIGCHLD, SIG_DFL);
@@ -113,6 +123,7 @@ static void worker_restore_default_signal_handlers(void) {
   signal(SIGINT, SIG_DFL);
   signal(SIGHUP, SIG_DFL);
   signal(SIGUSR1, SIG_DFL);
+  signal(SIGUSR2, SIG_DFL);
 }
 
 /**
@@ -149,15 +160,16 @@ static void record_restart(worker_info_t *w) {
  */
 static int spawn_worker(int worker_idx) {
   sigset_t previous_mask;
-  sigset_t sighup_mask;
+  sigset_t worker_sig_mask;
   pid_t supervisor_pid = getpid();
   int fork_errno;
 
-  /* Keep SIGHUP pending until the child has installed its worker handler. */
-  sigemptyset(&sighup_mask);
-  sigaddset(&sighup_mask, SIGHUP);
-  if (sigprocmask(SIG_BLOCK, &sighup_mask, &previous_mask) < 0) {
-    logger(LOG_ERROR, "Failed to block SIGHUP before forking worker %d: %s", worker_idx, strerror(errno));
+  /* Keep SIGHUP and SIGUSR2 pending until the child has installed its worker handlers. */
+  sigemptyset(&worker_sig_mask);
+  sigaddset(&worker_sig_mask, SIGHUP);
+  sigaddset(&worker_sig_mask, SIGUSR2);
+  if (sigprocmask(SIG_BLOCK, &worker_sig_mask, &previous_mask) < 0) {
+    logger(LOG_ERROR, "Failed to block worker signals before forking worker %d: %s", worker_idx, strerror(errno));
     return -1;
   }
 
@@ -175,7 +187,7 @@ static int spawn_worker(int worker_idx) {
     /* Child process: become a worker */
 
     worker_restore_default_signal_handlers();
-    worker_install_sighup_handler();
+    worker_install_signal_handlers();
     if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) < 0)
       _exit(EXIT_FAILURE);
 
@@ -221,9 +233,10 @@ static int spawn_worker(int worker_idx) {
  */
 static void broadcast_signal_to_workers(int signum, const char *reason) {
   logger(LOG_INFO, "%s, sending %s to tracked workers", reason,
-         signum == SIGTERM  ? "SIGTERM"
-         : signum == SIGHUP ? "SIGHUP"
-                            : "signal");
+         signum == SIGTERM   ? "SIGTERM"
+         : signum == SIGHUP  ? "SIGHUP"
+         : signum == SIGUSR2 ? "SIGUSR2"
+                             : "signal");
   for (int i = 0; i < STATUS_MAX_WORKERS; i++) {
     if (workers[i].pid > 0) {
       kill(workers[i].pid, signum);
@@ -488,6 +501,11 @@ int supervisor_run(void) {
     if (supervisor_restart_workers_flag) {
       supervisor_restart_workers_flag = 0;
       broadcast_signal_to_workers(SIGTERM, "Received SIGUSR1, restarting workers");
+    }
+
+    if (supervisor_reload_m3u_flag) {
+      supervisor_reload_m3u_flag = 0;
+      broadcast_signal_to_workers(SIGUSR2, "Received SIGUSR2, reloading M3U/EPG");
     }
 
     status_supervisor_drain_logs();

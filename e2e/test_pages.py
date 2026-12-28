@@ -376,6 +376,7 @@ class TestAppPathPrefix:
         text = body.decode("utf-8", errors="replace")
         assert f'<base href="{APP_PREFIX}/">' in text
         assert f'"appPathPrefix":"{APP_PREFIX}"' in text
+        assert '"statusPath":"/status"' in text
         assert '"logLevel":4' in text
 
     def test_prefixed_player_html(self, prefixed_r2h):
@@ -383,6 +384,9 @@ class TestAppPathPrefix:
         assert status == 200
         assert "html" in get_header(hdrs, "Content-Type").lower()
         assert len(body) > 100
+        text = body.decode("utf-8", errors="replace")
+        assert f'"appPathPrefix":"{APP_PREFIX}"' in text
+        assert '"statusPath":"/status"' in text
 
     @pytest.mark.parametrize(
         ("manifest_path", "start_url"),

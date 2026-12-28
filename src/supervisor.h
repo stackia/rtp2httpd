@@ -8,8 +8,8 @@
  *
  * Forks the configured number of workers and keeps them running: exited
  * workers are restarted within a rate limit, and failed forks are retried with
- * backoff. SIGHUP reloads the configuration, SIGUSR1 restarts all workers, and
- * SIGTERM/SIGINT stop them and return.
+ * backoff. SIGHUP reloads the configuration, SIGUSR1 restarts all workers,
+ * SIGUSR2 reloads external M3U/EPG, and SIGTERM/SIGINT stop them and return.
  *
  * @return 0 on success, non-zero on error
  */

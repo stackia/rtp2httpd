@@ -290,10 +290,11 @@ rtp2httpd supports configuration hot reload: after editing the configuration fil
 
 ### Signal Reference
 
-| Signal    | Action                                                                    |
-| --------- | ------------------------------------------------------------------------- |
-| `SIGHUP`  | Hot reload configuration: re-read and apply settings from the config file |
-| `SIGUSR1` | Restart all worker processes                                              |
+| Signal    | Action                                                                            |
+| --------- | --------------------------------------------------------------------------------- |
+| `SIGHUP`  | Hot reload configuration: re-read and apply settings from the config file         |
+| `SIGUSR1` | Restart all worker processes                                                      |
+| `SIGUSR2` | Reload the external M3U playlist and EPG immediately without reloading the config |
 
 **Examples** (replace `12345` with the supervisor process PID):
 
@@ -303,6 +304,9 @@ kill -HUP 12345
 
 # Restart all workers
 kill -USR1 12345
+
+# Reload external M3U / EPG immediately
+kill -USR2 12345
 ```
 
 ### SIGHUP Hot Reload Behavior
@@ -323,9 +327,14 @@ kill -USR1 12345
 
 Sending `SIGUSR1` to the supervisor terminates all worker processes, which the supervisor then automatically respawns. Use this when you need to refresh worker state without modifying the configuration file. Active client connections will be interrupted.
 
-### Via the Status Page
+### SIGUSR2 M3U / EPG Reload
 
-The [status page](/en/guide/url-formats#status-page) provides equivalent management functions without manually looking up the PID:
+Sending `SIGUSR2` to the supervisor forwards the signal to all worker processes, making them immediately re-download and reload the configured external M3U playlist and EPG without waiting for `external-m3u-update-interval` (even when the interval is set to `0`), without re-reading the config file, and without interrupting active client connections. Workers keep serving the cached playlist and EPG while the download is in progress, and retain the existing cache if the upstream fetch fails.
 
+### Via the Status Page and Web Player
+
+The [status page](/en/guide/url-formats#status-page) provides equivalent management functions without manually looking up the PID (the web player also provides a **Reload M3U / EPG Now** button when the playlist is unavailable):
+
+- **Reload M3U / EPG Now**: equivalent to `SIGUSR2` (API: `POST <status-page-path>/api/reload-m3u`)
 - **Reload Config**: equivalent to `SIGHUP` (API: `POST <status-page-path>/api/reload-config`)
 - **Restart Workers**: equivalent to `SIGUSR1` (API: `POST <status-page-path>/api/restart-workers`)

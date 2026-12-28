@@ -940,7 +940,7 @@ static void route_status_api(connection_t *c, const char *name, size_t name_len)
   } endpoints[] = {
       {"disconnect", handle_disconnect_client},    {"log-level", handle_set_log_level},
       {"clear-logs", handle_clear_logs},           {"reload-config", handle_reload_config},
-      {"restart-workers", handle_restart_workers},
+      {"restart-workers", handle_restart_workers}, {"reload-m3u", handle_reload_m3u},
   };
 
   for (size_t i = 0; i < ARRAY_SIZE(endpoints); i++) {

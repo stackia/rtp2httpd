@@ -11,6 +11,10 @@
 
 /* Global EPG cache */
 static epg_cache_t epg_cache = {.data_fd = -1};
+static int epg_fetch_in_flight = 0;
+static int epg_reload_pending = 0;
+static uintptr_t epg_generation = 0;
+static int epg_last_epfd = -1;
 
 /* Detect gzip-compressed data via gzip magic number (0x1f 0x8b) */
 static int epg_fd_is_gzipped(int fd) {
@@ -52,7 +56,22 @@ static void calculate_epg_etag(int fd, size_t size) {
 
 /* Async fetch completion callback (fd-based) */
 static void epg_fetch_fd_callback(int fd, size_t content_size, void *user_data) {
-  (void)user_data;
+  uintptr_t generation = (uintptr_t)user_data;
+
+  epg_fetch_in_flight = 0;
+
+  if (epg_reload_pending || generation != epg_generation || !epg_cache.url || epg_cache.url[0] == '\0') {
+    int should_reload = epg_reload_pending && epg_cache.url && epg_cache.url[0] != '\0' && epg_last_epfd >= 0;
+    epg_reload_pending = 0;
+    if (fd >= 0)
+      close(fd);
+    if (should_reload) {
+      epg_cache.retry_count = 0;
+      epg_cache.next_retry_time = 0;
+      epg_fetch_async(epg_last_epfd);
+    }
+    return;
+  }
 
   if (fd < 0) {
     epg_cache.fetch_error_count++;
@@ -92,6 +111,8 @@ static void epg_fetch_fd_callback(int fd, size_t content_size, void *user_data) 
 }
 
 void epg_cleanup(void) {
+  epg_generation++;
+  epg_reload_pending = 0;
   if (epg_cache.url) {
     free(epg_cache.url);
     epg_cache.url = NULL;
@@ -202,7 +223,7 @@ int epg_set_url(const char *url) {
 
 int epg_fetch_async(int epfd) {
   /* Check if URL is set */
-  if (!epg_cache.url) {
+  if (!epg_cache.url || epg_cache.url[0] == '\0') {
     logger(LOG_DEBUG, "No EPG URL configured, skipping async fetch");
     return -1;
   }
@@ -212,9 +233,16 @@ int epg_fetch_async(int epfd) {
     return -1;
   }
 
-  logger(LOG_INFO, "Starting async EPG fetch from: %s", epg_cache.url);
+  epg_last_epfd = epfd;
+  if (epg_fetch_in_flight) {
+    logger(LOG_DEBUG, "Async EPG fetch already in progress, queuing reload");
+    epg_reload_pending = 1;
+    return 0;
+  }
 
-  http_fetch_start_async_fd(epg_cache.url, epg_fetch_fd_callback, NULL, epfd);
+  logger(LOG_INFO, "Starting async EPG fetch from: %s", epg_cache.url);
+  epg_fetch_in_flight = 1;
+  http_fetch_start_async_fd(epg_cache.url, epg_fetch_fd_callback, (void *)epg_generation, epfd);
   return 0;
 }
 
