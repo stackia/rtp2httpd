@@ -63,7 +63,7 @@ from .ports import (
     worker_port_range,
 )
 from .r2h_process import R2HProcess, make_m3u_rtsp_config
-from .rtp import MulticastSender, make_rtp_packet
+from .rtp import TS_NULL_PACKET, ZX_HEADER, MulticastSender, make_rtp_packet
 from .rtp_fec import make_fec_packets
 
 __all__ = [
@@ -72,6 +72,8 @@ __all__ = [
     "LOOPBACK_IF",
     "MCAST_ADDR",
     "PROJECT_ROOT",
+    "TS_NULL_PACKET",
+    "ZX_HEADER",
     "MockFCCServer",
     "MockHTTPUpstream",
     "MockHTTPUpstreamSilent",

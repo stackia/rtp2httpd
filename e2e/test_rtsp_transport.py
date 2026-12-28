@@ -7,6 +7,8 @@ handshake sequence for both transport modes.
 
 import pytest
 from helpers import (
+    TS_NULL_PACKET,
+    ZX_HEADER,
     MockRTSPServer,
     MockRTSPServerSilent,
     MockRTSPServerUDP,
@@ -619,5 +621,34 @@ class TestRTSPUDPStream:
             assert "DESCRIBE" in methods
             assert "SETUP" in methods
             assert "PLAY" in methods
+        finally:
+            rtsp.stop()
+
+
+# ===================================================================
+# ZTE private header (both transports)
+# ===================================================================
+
+
+class TestRTSPZXHeader:
+    """Datagrams that carry an 8-byte ``ZX`` header in front of the TS packets."""
+
+    @pytest.mark.parametrize("encapsulate_rtp", [True, False], ids=["rtp", "bare"])
+    @pytest.mark.parametrize("server", [MockRTSPServer, MockRTSPServerUDP], ids=["tcp", "udp"])
+    def test_zx_header_is_stripped(self, shared_r2h, server, encapsulate_rtp):
+        """The private header of ZTE catch-up servers must not reach the client."""
+        rtsp = server(num_packets=500, encapsulate_rtp=encapsulate_rtp, payload_prefix=ZX_HEADER)
+        rtsp.start()
+        try:
+            status, headers, body = stream_get(
+                "127.0.0.1",
+                shared_r2h.port,
+                f"/rtsp/127.0.0.1:{rtsp.port}/stream",
+                read_bytes=188 * 70,
+                timeout=_STREAM_TIMEOUT,
+            )
+            assert status == 200
+            assert body[: 188 * 70] == TS_NULL_PACKET * 70
+            assert headers["r2h-upstream-payload"] == ("mp2t-rtp" if encapsulate_rtp else "mp2t-direct")
         finally:
             rtsp.stop()

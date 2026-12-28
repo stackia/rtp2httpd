@@ -11,6 +11,7 @@ import pytest
 from helpers import (
     LOOPBACK_IF,
     MCAST_ADDR,
+    ZX_HEADER,
     MockFCCServer,
     MulticastSender,
     R2HProcess,
@@ -102,6 +103,25 @@ def test_shared_batches_keep_exact_continuity(shared_source_r2h, reorder, duplic
                 _read_contiguous_rtp(rejoined)
                 _read_contiguous_rtp(first, first_seq)
             assert r2h.read_log().count("Multicast: Successfully joined group") == 1
+    finally:
+        sender.stop()
+
+
+@pytest.mark.parametrize("encapsulate_rtp", [True, False], ids=["rtp", "bare"])
+def test_zx_header_is_stripped_before_and_after_batching(shared_source_r2h, encapsulate_rtp):
+    """Private delivery and shared batches both skip the ZTE private header."""
+    r2h = shared_source_r2h
+    sender = MulticastSender(pps=700, unique_payloads=True, encapsulate_rtp=encapsulate_rtp, payload_prefix=ZX_HEADER)
+    sender.start()
+    try:
+        with _stream(r2h, f"/rtp/{MCAST_ADDR}:{sender.port}") as client:
+            seq = _read_contiguous_rtp(client)
+            deadline = time.monotonic() + 15
+            while "Subscriber joined shared payload batches" not in r2h.read_log():
+                assert time.monotonic() < deadline, r2h.read_log()
+                seq = _read_contiguous_rtp(client, seq)
+            for _ in range(4):
+                seq = _read_contiguous_rtp(client, seq)
     finally:
         sender.stop()
 

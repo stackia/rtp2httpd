@@ -12,6 +12,9 @@ from .ports import find_free_udp_port
 # A minimal 188-byte MPEG-TS null packet (sync byte 0x47, PID 0x1FFF = null)
 TS_NULL_PACKET = b"\x47\x1f\xff\x10" + b"\xff" * 184
 
+# Private header some ZTE catch-up servers put in front of the TS packets.
+ZX_HEADER = b"ZX\x01\x02\x03\x04\x05\x06"
+
 
 def _make_ts_with_marker(marker: int) -> bytes:
     """TS null packet with a 2-byte big-endian marker embedded at bytes 4-5."""
@@ -50,6 +53,8 @@ class MulticastSender:
     packet loss. Skipped sequences take no send time, so a long gap cannot
     trip the receiver's no-data timeout on hosts with coarse sleep timing.
     *stop_after_seq* ends the stream after that sequence.
+
+    *payload_prefix* is put in front of the TS packets of every datagram.
     """
 
     def __init__(
@@ -64,6 +69,7 @@ class MulticastSender:
         encapsulate_rtp: bool = True,
         skip_seqs: range | set[int] | None = None,
         stop_after_seq: int | None = None,
+        payload_prefix: bytes = b"",
     ):
         self.addr = addr
         self.port = port or find_free_udp_port()
@@ -75,6 +81,7 @@ class MulticastSender:
         self.encapsulate_rtp = encapsulate_rtp
         self.skip_seqs = skip_seqs or ()
         self.stop_after_seq = stop_after_seq
+        self.payload_prefix = payload_prefix
         self._payload = TS_NULL_PACKET * ts_per_rtp
         self._sock: socket.socket | None = None
         self._thread: threading.Thread | None = None
@@ -103,6 +110,7 @@ class MulticastSender:
                 payload = _make_ts_with_marker(seq) * self.ts_per_rtp
             else:
                 payload = self._payload
+            payload = self.payload_prefix + payload
             pkt = make_rtp_packet(seq, ts, payload=payload) if self.encapsulate_rtp else payload
 
             if seq in self.skip_seqs and seq != self.stop_after_seq:

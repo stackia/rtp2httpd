@@ -14,6 +14,7 @@ typedef struct buffer_ref_s buffer_ref_t;
  * - If RTP packet (version 2): Strips RTP header and returns only the payload
  * (and optionally sequence number)
  * - If non-RTP packet: Returns the entire packet as payload
+ * - In both cases, a ZTE "ZX" private header in front of MPEG-TS is skipped
  *
  * @param buf Buffer containing packet data
  * @param recv_len Length of received data
