@@ -194,6 +194,10 @@ def tcp_sockets(pid: int) -> list[str]:
             except FileNotFoundError:
                 pass
         return [link for link in links if link in inodes]
+    if sys.platform.startswith("freebsd"):
+        # sockstat is part of the base system. The third column is the PID.
+        rows = subprocess.check_output(["sockstat", "-4", "-P", "tcp"], text=True).splitlines()
+        return [row for row in rows if len(fields := row.split()) >= 3 and fields[2] == str(pid)]
     command = ["lsof", "-nP", "-a", "-p", str(pid), "-iTCP"]
     return subprocess.run(command, capture_output=True, text=True, check=False).stdout.splitlines()[1:]
 
