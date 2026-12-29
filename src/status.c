@@ -573,6 +573,15 @@ void status_update_client_bytes(int status_index, uint64_t bytes_sent, uint32_t 
   client_write_end(client);
 }
 
+int status_client_transferring(int status_index, uint32_t generation) {
+  client_stats_payload_t snapshot;
+  uint32_t owner_pid, current;
+
+  return generation && status_index >= 0 && status_index < STATUS_MAX_CLIENTS &&
+         snapshot_client(&status_shared->clients[status_index], &snapshot, &owner_pid, &current) &&
+         current == generation && snapshot.current_bandwidth > 0;
+}
+
 void status_update_client_state(int status_index, client_state_type_t state) {
   client_stats_t *client = owned_client(status_index);
   if (!client)

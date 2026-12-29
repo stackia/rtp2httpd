@@ -81,6 +81,9 @@ void dlna_dmc_search(void);
 int dlna_dmc_play(const char *device_id, const char *source_id, const char *source_path, const char *title);
 int dlna_dmc_stop(const char *device_id);
 
+/** Associate an incoming live stream with a pending cast, in any worker. */
+void dlna_dmc_track_stream(const connection_t *c, const char *source_id);
+
 /**
  * Serve the cast API of the web player.
  * @param path Request path without the leading slash

@@ -28,6 +28,7 @@ class MockDMR:
     *description* replaces the whole response body of the description.
     *faults* maps an action to UPnP error codes, consumed one per call.
     *hang* names actions that are never answered.
+    *drop_reply* maps actions to seconds to wait after executing them before closing without a reply.
     """
 
     def __init__(
@@ -42,6 +43,7 @@ class MockDMR:
         max_age: int = 1800,
         faults: dict[str, list[int]] | None = None,
         hang: set[str] | None = None,
+        drop_reply: dict[str, float] | None = None,
         answer_search: bool = True,
     ):
         self.ssdp_port = ssdp_port
@@ -54,6 +56,7 @@ class MockDMR:
         self.max_age = max_age
         self.faults = faults or {}
         self.hang = hang or set()
+        self.drop_reply = drop_reply or {}
         self.answer_search = answer_search
         self.port = find_free_port()
 
@@ -288,6 +291,10 @@ class _Handler(BaseHTTPRequestHandler):
             self.dmr._stop.wait(30)
             return
         error, values = self.dmr.handle_action(action, {arg.tag: arg.text or "" for arg in request[0]})
+        if action in self.dmr.drop_reply:
+            self.dmr._stop.wait(self.dmr.drop_reply[action])
+            self.close_connection = True
+            return
         if error:
             content = (
                 "<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail>"

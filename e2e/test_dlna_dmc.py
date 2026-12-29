@@ -278,6 +278,36 @@ class TestUntrustedDevices:
 
 
 class TestCasting:
+    def test_transitioning_after_play_timeout(self, cast):
+        """A live renderer can pull continuously without ever acknowledging Play."""
+        tv = cast.tv(drop_reply={"Play": 20})
+        tv.forced_state = "TRANSITIONING"
+        cast.start("workers = 2")
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing", timeout=16)
+        assert tv.bytes_played > 0
+        tv.forced_state = "LG_TRANSITIONING"
+        polls = len(tv.actions)
+        tv.wait_for(lambda tv: len(tv.actions) > polls)
+        assert cast.list()["devices"][0]["state"] == "playing"
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"]
+        tv.stop_playback()
+        cast.wait_state("stopped", timeout=10)
+
+    def test_missing_play_reply(self, cast):
+        """The TV starts the channel even if the Play response never arrives."""
+        tv = cast.tv(drop_reply={"Play": 0})
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        tv.wait_for(lambda tv: tv.bytes_played > 0)
+        state = cast.wait(lambda devices: devices[0]["state"] in ("error", "playing"))[0]
+        assert state["state"] == "playing", state
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"]
+        assert cast.post("stop", device=device)[0] == 200
+        cast.wait_state("idle")
+
     def test_renderer_pulls_the_stream(self, cast):
         tv = cast.tv()
         cast.start()

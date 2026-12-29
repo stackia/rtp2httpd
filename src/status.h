@@ -222,6 +222,9 @@ void status_unregister_client(int status_index);
  */
 void status_update_client_bytes(int status_index, uint64_t bytes_sent, uint32_t current_bandwidth);
 
+/* Check a particular connection, ignoring later reuse of its slot. */
+int status_client_transferring(int status_index, uint32_t generation);
+
 /**
  * Update client state by status index
  * Always triggers status event notification.

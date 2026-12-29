@@ -1,6 +1,7 @@
 #include "lan_media.h"
 #include "channel.h"
 #include "configuration.h"
+#include "dlna_dmc.h"
 #include "http.h"
 #include "lan.h"
 #include "lan_services.h"
@@ -91,4 +92,6 @@ void lan_media_route(connection_t *c, const char *path, size_t path_len, const c
   }
   c->lan_media = 1;
   connection_serve_live(c, source->service_path, client_addr);
+  if (config.dlna_dmc && c->streaming)
+    dlna_dmc_track_stream(c, id);
 }

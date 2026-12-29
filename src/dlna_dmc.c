@@ -6,6 +6,7 @@
 #include "lan_services.h"
 #include "rtp2httpd.h"
 #include "ssdp.h"
+#include "status.h"
 #include "upnp_client.h"
 #include "upnp_didl.h"
 #include "upnp_soap.h"
@@ -73,6 +74,8 @@ typedef struct {
   uint32_t command_seq;
   dmc_command_t command;
   char source_id[CHANNEL_ID_LEN + 1];
+  int stream_index;
+  uint32_t stream_generation; /* Zero until the renderer opens the selected source */
 } dmc_device_t;
 
 typedef struct {
@@ -104,6 +107,7 @@ typedef struct {
   int without_metadata;
   int retries;
   int failures;
+  int unconfirmed_start;
   int has_played;
   int stopped_polls;
 } dmc_control_t;
@@ -201,6 +205,7 @@ static int post_command(const char *device_id, dmc_command_t command, const char
     found = 1;
     device->command = command;
     device->command_seq++;
+    device->stream_generation = 0;
     device->state_changed_at = get_time_ms();
     device->info.state = command == COMMAND_PLAY ? DMC_STATE_CONNECTING : DMC_STATE_STOPPING;
     device->info.error = DMC_ERROR_NONE;
@@ -220,6 +225,33 @@ int dlna_dmc_play(const char *device_id, const char *source_id, const char *sour
 }
 
 int dlna_dmc_stop(const char *device_id) { return post_command(device_id, COMMAND_STOP, NULL, NULL, NULL); }
+
+void dlna_dmc_track_stream(const connection_t *c, const char *source_id) {
+  struct sockaddr_in peer;
+
+  if (!shared || c->client_addr.ss_family != AF_INET || c->status_index < 0)
+    return;
+  memcpy(&peer, &c->client_addr, sizeof(peer));
+  lock_table();
+  for (int i = 0; i < DMC_MAX_DEVICES; i++) {
+    dmc_device_t *device = &shared->devices[i];
+    if (device->used && device->command == COMMAND_PLAY && state_is_active(device->info.state) &&
+        device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr && strcmp(device->source_id, source_id) == 0) {
+      device->stream_index = c->status_index;
+      device->stream_generation = atomic_load(&status_shared->clients[c->status_index].generation);
+    }
+  }
+  unlock_table();
+}
+
+static int renderer_receiving(int index) {
+  const dmc_device_t *device = &shared->devices[index];
+  lock_table();
+  int slot = device->stream_index;
+  uint32_t generation = device->stream_generation;
+  unlock_table();
+  return status_client_transferring(slot, generation);
+}
 
 /* ── Control ───────────────────────────────────────────────────────── */
 
@@ -281,6 +313,7 @@ static void begin_command(int index) {
   control->without_metadata = 0;
   control->retries = 0;
   control->failures = 0;
+  control->unconfirmed_start = 0;
   control->has_played = 0;
   control->stopped_polls = 0;
   logger(LOG_INFO, "DMC: %s \"%s\"%s%s", command == COMMAND_PLAY ? "Casting to" : "Stopping", device->info.name,
@@ -292,7 +325,14 @@ static void monitor_result(int index, const char *state, const char *status) {
   dmc_control_t *control = &controls[index];
   int64_t elapsed = get_time_ms() - control->started_at;
 
-  if (strcmp(state, "PLAYING") == 0) {
+  /* Some LG renderers never finish Play and keep reporting a transition
+   * while receiving live TV. Only infer playback for this command's stream. */
+  int transitioning = strcmp(state, "TRANSITIONING") == 0 || strcmp(state, "LG_TRANSITIONING") == 0;
+  int receiving = control->unconfirmed_start && transitioning && renderer_receiving(index);
+  if (strcmp(state, "PLAYING") == 0 || receiving) {
+    if (receiving && !control->has_played)
+      logger(LOG_INFO, "DMC: Renderer is receiving the requested live stream while reporting %s", state);
+    control->unconfirmed_start = receiving;
     control->has_played = 1;
     control->stopped_polls = 0;
     set_state(index, DMC_STATE_PLAYING, DMC_ERROR_NONE, 0);
@@ -301,13 +341,15 @@ static void monitor_result(int index, const char *state, const char *status) {
   }
 
   if (strncmp(state, "PAUSED", 6) == 0) {
+    control->unconfirmed_start = 0;
     control->stopped_polls = 0;
     set_state(index, DMC_STATE_PAUSED, DMC_ERROR_NONE, 0);
     go_to(index, STEP_MONITOR, POLL_PLAYING_MS);
     return;
   }
 
-  if (strcmp(state, "STOPPED") == 0 || strcmp(state, "NO_MEDIA_PRESENT") == 0) {
+  if (strcmp(state, "STOPPED") == 0 || strcmp(state, "NO_MEDIA_PRESENT") == 0 ||
+      (control->unconfirmed_start && control->has_played && transitioning)) {
     if (control->has_played) {
       /* Asked twice, since a device may briefly stop while it reconnects */
       if (++control->stopped_polls >= 2) {
@@ -316,6 +358,9 @@ static void monitor_result(int index, const char *state, const char *status) {
         go_to(index, STEP_NONE, 0);
         return;
       }
+    } else if (control->unconfirmed_start) {
+      fail(index, DMC_ERROR_TIMEOUT, 0);
+      return;
     } else if (elapsed >= START_GRACE_MS || strcmp(status, "ERROR_OCCURRED") == 0) {
       fail_start(index, DMC_ERROR_PLAYBACK_FAILED, 0);
       return;
@@ -324,7 +369,10 @@ static void monitor_result(int index, const char *state, const char *status) {
     control->stopped_polls = 0;
     set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
     if (!control->has_played && elapsed >= START_TIMEOUT_MS) {
-      fail_start(index, DMC_ERROR_PLAYBACK_FAILED, 0);
+      if (control->unconfirmed_start)
+        fail(index, DMC_ERROR_TIMEOUT, 0);
+      else
+        fail_start(index, DMC_ERROR_PLAYBACK_FAILED, 0);
       return;
     }
   }
@@ -337,6 +385,21 @@ static void handle_action_result(int index, const upnp_response_t *response, con
   int failed = response->result != UPNP_RESULT_RESPONSE;
   int fault = !failed && (response->status != 200 || !message || message->is_fault);
   int upnp_error = message && message->is_fault ? message->error_code : 0;
+
+  /* A renderer may already be playing when the HTTP reply is lost. Check
+   * transport state before reporting a failure. An unsolicited Stop here
+   * would tear down exactly the stream the viewer just requested. */
+  if ((control->step == STEP_SET_URI || control->step == STEP_PLAY) &&
+      (response->result == UPNP_RESULT_TIMEOUT || response->result == UPNP_RESULT_INVALID)) {
+    logger(LOG_INFO, "DMC: %s reply from \"%s\" %s, checking transport state",
+           control->step == STEP_PLAY ? "Play" : "SetAVTransportURI", device->info.name,
+           response->result == UPNP_RESULT_TIMEOUT ? "timed out" : "incomplete");
+    control->unconfirmed_start = 1;
+    control->started_at = get_time_ms();
+    set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
+    go_to(index, STEP_MONITOR, POLL_STARTING_MS / 2);
+    return;
+  }
 
   switch (control->step) {
   case STEP_HALT:
@@ -396,7 +459,7 @@ static void handle_action_result(int index, const upnp_response_t *response, con
     } else if (++control->failures < MAX_POLL_FAILURES) {
       go_to(index, STEP_MONITOR, POLL_STARTING_MS);
     } else {
-      fail(index, DMC_ERROR_LOST, upnp_error);
+      fail(index, control->unconfirmed_start && !control->has_played ? DMC_ERROR_TIMEOUT : DMC_ERROR_LOST, upnp_error);
     }
     break;
   }
