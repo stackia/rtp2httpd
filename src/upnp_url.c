@@ -60,6 +60,31 @@ int upnp_url_parse(const char *url, upnp_url_t *out) {
                    sizeof(out->path) - (authority[authority_len] == '/' ? 0 : 1), authority + authority_len);
 }
 
+/* Remove the segments "." and ".." from a path that starts with '/', leaving the
+ * query alone (RFC 3986, section 5.2.4) */
+static void remove_dot_segments(char *path) {
+  char *end = path + strcspn(path, "?");
+  char *in = path;
+  char *out = path;
+
+  while (in < end) {
+    size_t len = 1 + strcspn(in + 1, "/?");
+    int up = len == 3 && memcmp(in, "/..", 3) == 0;
+
+    if (up || (len == 2 && memcmp(in, "/.", 2) == 0)) {
+      while (up && out > path && *--out != '/')
+        ;
+      if (in + len == end)
+        *out++ = '/';
+    } else {
+      memmove(out, in, len);
+      out += len;
+    }
+    in += len;
+  }
+  memmove(out, end, strlen(end) + 1);
+}
+
 int upnp_url_resolve(const upnp_url_t *base, const char *reference, upnp_url_t *out) {
   size_t keep;
 
@@ -72,13 +97,20 @@ int upnp_url_resolve(const upnp_url_t *base, const char *reference, upnp_url_t *
   *out = *base;
   if (reference[0] == '\0')
     return 0;
-  if (reference[0] == '/')
-    return copy_path(out->path, sizeof(out->path), reference);
+  if (reference[0] == '/') {
+    if (copy_path(out->path, sizeof(out->path), reference) != 0)
+      return -1;
+    remove_dot_segments(out->path);
+    return 0;
+  }
 
   /* Relative to the directory of the base path */
   out->path[strcspn(out->path, "?")] = '\0';
   keep = reference[0] == '?' ? strlen(out->path) : (size_t)(strrchr(out->path, '/') - out->path) + 1;
-  return copy_path(out->path + keep, sizeof(out->path) - keep, reference);
+  if (copy_path(out->path + keep, sizeof(out->path) - keep, reference) != 0)
+    return -1;
+  remove_dot_segments(out->path);
+  return 0;
 }
 
 int upnp_url_format(const upnp_url_t *url, char *out, size_t out_size) {

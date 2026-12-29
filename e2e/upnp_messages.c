@@ -317,6 +317,10 @@ static void test_url(void) {
   expect_resolved("", "http://192.0.2.1:8080/dir/desc.xml?q=/x");
   expect_resolved("/ctl", "http://192.0.2.1:8080/ctl");
   expect_resolved("ctl?u=http://x/", "http://192.0.2.1:8080/dir/ctl?u=http://x/");
+  expect_resolved("../ctl", "http://192.0.2.1:8080/ctl");
+  expect_resolved("../../a/./b/../ctl?u=../x", "http://192.0.2.1:8080/a/ctl?u=../x");
+  expect_resolved("a/..", "http://192.0.2.1:8080/dir/");
+  expect_resolved("/a/../.hidden/..x/.", "http://192.0.2.1:8080/.hidden/..x/");
   expect_resolved("?z", "http://192.0.2.1:8080/dir/desc.xml?z");
   expect_resolved("http://192.0.2.9/ctl", "http://192.0.2.9:80/ctl");
   expect_resolved("//192.0.2.9/ctl", NULL);
