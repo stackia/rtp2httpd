@@ -3,6 +3,7 @@
 #include "configuration.h"
 #include "lan.h"
 #include "lan_media.h"
+#include "service.h"
 #include "ssdp.h"
 #include "status.h"
 #include "upnp_client.h"
@@ -45,6 +46,7 @@
 
 #define POLL_STARTING_MS 1000
 #define POLL_PLAYING_MS 4000
+#define SEGMENT_GRACE_MS 15000 /* Short-lived HTTP requests separated by a segment duration. */
 #define START_TIMEOUT_MS 30000
 /* Devices may still report the old state right after Play */
 #define START_GRACE_MS 8000
@@ -71,6 +73,7 @@ typedef struct {
   /* Latest command. The sequence tells worker 0 about a new one. */
   uint32_t command_seq;
   dmc_command_t command;
+  int64_t last_segment_at; /* HLS uses short, separate requests. */
   int stream_index;
   uint32_t stream_generation; /* Zero until the renderer opens the selected source */
 } dmc_device_t;
@@ -212,6 +215,7 @@ static int post_command(const char *device_id, dmc_command_t command, const char
     found = 1;
     device->command = command;
     device->command_seq++;
+    device->last_segment_at = 0;
     device->stream_generation = 0;
     int64_t now = get_time_ms();
     device->info.elapsed_ms = command == COMMAND_PLAY ? 0 : elapsed_ms(device, now);
@@ -247,6 +251,8 @@ void dlna_dmc_track_stream(const connection_t *c, const char *media_id) {
     if (device->used && device->command == COMMAND_PLAY && state_is_active(device->info.state) &&
         device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr &&
         strcmp(device->info.media_id, media_id) == 0) {
+      if (c->cast_resource)
+        device->last_segment_at = get_time_ms();
       device->stream_index = c->status_index;
       device->stream_generation = atomic_load(&status_shared->clients[c->status_index].generation);
     }
@@ -257,10 +263,11 @@ void dlna_dmc_track_stream(const connection_t *c, const char *media_id) {
 static int renderer_receiving(int index) {
   const dmc_device_t *device = &shared->devices[index];
   lock_table();
+  int64_t segment = device->last_segment_at;
   int slot = device->stream_index;
   uint32_t generation = device->stream_generation;
   unlock_table();
-  return status_client_transferring(slot, generation);
+  return (segment && get_time_ms() - segment < SEGMENT_GRACE_MS) || status_client_transferring(slot, generation);
 }
 
 /* ── Control ───────────────────────────────────────────────────────── */
@@ -595,15 +602,28 @@ static int send_set_uri(int index) {
   upnp_buf_t metadata;
   int result = -1;
 
+  const char *path = device->info.source_path;
+  if (strchr(device->info.media_id, '/')) {
+    const channel_source_t *source = channel_find_source_by_path(path, NULL);
+    path = source ? source->catchup_path : NULL;
+  }
+  const service_t *service = path ? service_hashmap_get(path) : NULL;
+  const char *http_url = service ? service->http_url : NULL;
+  const channel_format_t *format = http_url ? channel_format(http_url) : NULL;
+  const char *suffix = format ? format->suffix : http_url ? ".ts" : NULL;
   if (lan_build_base_url(control->local_addr, base_url, sizeof(base_url)) != 0 ||
-      lan_media_build_url(base_url, device->info.media_id, url, sizeof(url)) != 0) {
+      lan_media_build_url(base_url, device->info.media_id, suffix, url, sizeof(url)) != 0) {
     fail(index, DMC_ERROR_NO_LISTENER, 0);
     return 0;
   }
 
   upnp_buf_init(&metadata, MAX_SOAP_SIZE / 4);
   if (!control->without_metadata) {
-    didl_item_t item = {.id = device->info.media_id, .parent_id = "0", .title = device->info.title, .url = url};
+    didl_item_t item = {.id = device->info.media_id,
+                        .parent_id = "0",
+                        .title = device->info.title,
+                        .mime = format ? format->mime : NULL,
+                        .url = url};
     didl_begin(&metadata);
     didl_append_item(&metadata, &item, NULL);
     didl_end(&metadata);

@@ -208,7 +208,7 @@ static void send_description(connection_t *c) {
 /* ── ContentDirectory ──────────────────────────────────────────────── */
 
 static void append_object(upnp_buf_t *buf, const dms_object_t *object, const char *base_url, const char *filter) {
-  if (!object->channel) {
+  if (!object->media_id) {
     didl_container_t container = {.id = object->id,
                                   .parent_id = object->parent_id,
                                   .title = object->title ? object->title : lan_device_name(),
@@ -223,7 +223,7 @@ static void append_object(upnp_buf_t *buf, const dms_object_t *object, const cha
                         .channel_number = object->channel->number,
                         .url = url};
 
-    if (lan_media_build_url(base_url, object->channel->id, url, sizeof(url)) < 0) {
+    if (lan_media_build_url(base_url, object->media_id, NULL, url, sizeof(url)) < 0) {
       buf->failed = 1;
       return;
     }
@@ -320,7 +320,7 @@ static void handle_browse(connection_t *c, const soap_message_t *request) {
     send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
     return;
   }
-  if (dms_catalog_find(object_id, &object) < 0 || (!metadata && object.channel)) {
+  if (dms_catalog_find(object_id, &object) < 0 || (!metadata && object.media_id)) {
     send_fault(c, ERROR_NO_SUCH_OBJECT, "No such object");
     return;
   }

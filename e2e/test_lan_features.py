@@ -207,7 +207,7 @@ def test_all_together(lan):
     wait_until(lan.cast_devices)
     assert lan.cast("play", device=lan.cast_devices()[0]["id"], source="TV/One") == 200
     lan.tv.wait_for(lambda tv: tv.play_status == 200)
-    assert lan.tv.uri.startswith(lan.url("/live/"))
+    assert lan.tv.uri.startswith(lan.url("/cast/"))
 
 
 @pytest.mark.parametrize("source", ["file", "arguments"])

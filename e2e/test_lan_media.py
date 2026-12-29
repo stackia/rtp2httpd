@@ -166,6 +166,10 @@ def test_redirects_are_followed(channels, path):
 
 @pytest.mark.parametrize("path", ["/loop", "/rtsp", "/playlist", "/to-playlist", "/to-extension", "/refused"])
 def test_unusable_upstream(channels, path):
+    if "/cast/" in channels.urls[path] and path in ("/playlist", "/to-playlist", "/to-extension"):
+        status, _, body = fetch(channels, path)
+        assert status == 200 and b"/hls/" in body
+        return
     assert fetch(channels, path)[0] == 503
     errors = [line for line in channels.log().splitlines() if "Cannot follow" in line]
     assert "upstream-key" not in str(errors)

@@ -1,6 +1,5 @@
 #include "channel.h"
 #include "configuration.h"
-#include "http.h"
 #include "utils.h"
 #include "vendor/hashmap/hashmap.h"
 #include "vendor/md5/md5.h"
@@ -74,23 +73,35 @@ static int normalize_number(const char *value, char *out, size_t out_size) {
 
 /* Judge the container by the file extension; without a known one, IPTV sources
  * are MPEG-TS. */
-int channel_url_is_mpegts(const char *url) {
-  static const char *const other[] = {".m3u8", ".m3u", ".mpd", ".flv", ".mp4", ".m4s", ".mkv",
-                                      ".webm", ".ism", ".mp3", ".aac", ".m4a", ".mov"};
+const channel_format_t *channel_format(const char *url) {
+  static const channel_format_t formats[] = {{".m3u8", "application/vnd.apple.mpegurl"},
+                                             {".m3u", "audio/x-mpegurl"},
+                                             {".mpd", "application/dash+xml"},
+                                             {".flv", "video/x-flv"},
+                                             {".mp4", "video/mp4"},
+                                             {".m4s", "video/iso.segment"},
+                                             {".mkv", "video/x-matroska"},
+                                             {".webm", "video/webm"},
+                                             {".ism", "application/vnd.ms-sstr+xml"},
+                                             {".mp3", "audio/mpeg"},
+                                             {".aac", "audio/aac"},
+                                             {".m4a", "audio/mp4"},
+                                             {".mov", "video/quicktime"},
+                                             {".avi", "video/x-msvideo"},
+                                             {".ogg", "audio/ogg"},
+                                             {".wav", "audio/wav"},
+                                             {".flac", "audio/flac"}};
   size_t len = strcspn(url, "?#");
-  const char *label = http_find_url_label(url);
-  if (label && (size_t)(label - url) < len)
-    len = (size_t)(label - url);
-
-  for (size_t i = 0; i < ARRAY_SIZE(other); i++) {
-    size_t ext_len = strlen(other[i]);
-    if (len > ext_len && strncasecmp(url + len - ext_len, other[i], ext_len) == 0)
-      return 0;
+  for (size_t i = 0; i < ARRAY_SIZE(formats); i++) {
+    size_t n = strlen(formats[i].suffix);
+    if (len >= n && strncasecmp(url + len - n, formats[i].suffix, n) == 0)
+      return &formats[i];
   }
-  return 1;
+  return NULL;
 }
 
 static void free_source(channel_source_t *source) {
+  free(source->label);
   free(source->service_path);
   free(source->catchup_path);
 }
@@ -123,7 +134,7 @@ static channel_item_t *append_item(void) {
   return &channel_index->items[channel_index->count++];
 }
 
-static int append_source(channel_t *channel, const char *service_path, const char *catchup_path, int is_mpegts,
+static int append_source(channel_t *channel, const char *service_path, const channel_entry_t *entry, int is_mpegts,
                          int is_external) {
   channel_source_t *sources = realloc(channel->sources, (channel->source_count + 1) * sizeof(*sources));
   channel_source_t *source;
@@ -137,8 +148,10 @@ static int append_source(channel_t *channel, const char *service_path, const cha
   source->is_mpegts = (uint8_t)(is_mpegts != 0);
   source->is_external = (uint8_t)(is_external != 0);
   source->service_path = strdup(service_path);
-  source->catchup_path = catchup_path[0] ? strdup(catchup_path) : NULL;
-  if (!source->service_path || (catchup_path[0] && !source->catchup_path)) {
+  source->label = entry->label[0] ? strdup(entry->label) : NULL;
+  source->catchup_path = entry->catchup_path[0] ? strdup(entry->catchup_path) : NULL;
+  if (!source->service_path || (entry->label[0] && !source->label) ||
+      (entry->catchup_path[0] && !source->catchup_path)) {
     free_source(source);
     return -1;
   }
@@ -171,7 +184,7 @@ int channel_index_add(const channel_entry_t *entry, const char *service_path, co
       channel_make_id(entry->group, NULL, item->channel.group_id);
   }
 
-  if (append_source(&item->channel, service_path, entry->catchup_path, channel_url_is_mpegts(url), is_external) != 0)
+  if (append_source(&item->channel, service_path, entry, channel_format(url) == NULL, is_external) != 0)
     goto oom;
 
   if (!item->channel.logo && entry->logo[0]) {
@@ -267,6 +280,7 @@ void channel_index_commit(void) {
     digest_string(&ctx, channel->logo);
     for (size_t s = 0; s < channel->source_count; s++) {
       digest_string(&ctx, channel->sources[s].id);
+      digest_string(&ctx, channel->sources[s].label);
       digest_string(&ctx, channel->sources[s].is_mpegts ? "1" : "0");
     }
   }

@@ -66,7 +66,9 @@ typedef struct connection_s {
   /* r2h-token Set-Cookie flag: set cookie when token was provided via URL
      query */
   int should_set_r2h_cookie;
-  int lan_media; /* 1 for streams requested through lan_media.h URLs */
+  char *cast_id;     /* HTTP cast, also carried by its playlist resources */
+  int cast_resource; /* Signed child of a cast playlist */
+  int lan_media;     /* 1 for streams requested through lan_media.h URLs */
 } connection_t;
 
 typedef enum {
@@ -107,13 +109,13 @@ void connection_handle_read(connection_t *c);
 
 /**
  * Serve a configured stream to a LAN device. The request
- * cannot alter the service through its query, and HEAD is answered without
- * contacting the upstream server.
+ * cannot alter the service through its query. HTTP casts forward HEAD upstream.
  * @param service_path Name of the service, as in service_t.url
  * @param range Validated Unix start-end for catch-up, NULL for live
  * @param client_addr Client address for status display and access log
  */
 void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr);
+void connection_serve_cast_resource(connection_t *c, const char *url, const char *client_addr);
 
 /**
  * Serve the cached EPG.

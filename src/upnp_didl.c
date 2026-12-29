@@ -44,7 +44,9 @@ void didl_append_item(upnp_buf_t *buf, const didl_item_t *item, const char *filt
   append_object_start(buf, "item", item->id, item->parent_id);
   upnp_buf_append_str(buf, ">");
   upnp_buf_append_element(buf, "dc:title", item->title);
-  upnp_buf_append_element(buf, "upnp:class", DIDL_CLASS_LIVE_ITEM);
+  upnp_buf_append_element(buf, "upnp:class",
+                          item->mime && !strncmp(item->mime, "audio/", 6) ? "object.item.audioItem"
+                                                                          : DIDL_CLASS_LIVE_ITEM);
 
   if (didl_filter_selects(filter, "upnp:channelName"))
     upnp_buf_append_element(buf, "upnp:channelName", item->title);
@@ -57,7 +59,10 @@ void didl_append_item(upnp_buf_t *buf, const didl_item_t *item, const char *filt
     upnp_buf_append_element(buf, "upnp:albumArtURI", item->logo_url);
 
   if (didl_filter_selects(filter, "res")) {
-    upnp_buf_append_str(buf, "<res protocolInfo=\"" UPNP_LIVE_PROTOCOL_INFO "\">");
+    if (item->mime)
+      upnp_buf_appendf(buf, "<res protocolInfo=\"http-get:*:%s:*\">", item->mime);
+    else
+      upnp_buf_append_str(buf, "<res protocolInfo=\"" UPNP_LIVE_PROTOCOL_INFO "\">");
     upnp_buf_append_xml(buf, item->url);
     upnp_buf_append_str(buf, "</res>");
   }

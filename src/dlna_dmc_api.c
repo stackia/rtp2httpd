@@ -181,7 +181,7 @@ static void handle_play(connection_t *c) {
       send_error(c, STATUS_503, "not_ready");
     return;
   }
-  if (range[0] ? !source->catchup_path : !source->is_mpegts) {
+  if (range[0] && !source->catchup_path) {
     send_error(c, STATUS_400, "unsupported_source");
     return;
   }

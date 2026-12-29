@@ -45,7 +45,7 @@ dlna-dms = yes
 ## Channel List Rules
 
 - **Groups**: Each `group-title` is a folder, in playlist order. Channels without a group come after the folders
-- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are treated as one channel. It appears only once and uses the first MPEG-TS source
+- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are treated as one channel. If there is only one MPEG-TS source, select the channel to play it. If there are several, open the channel folder to choose a source. Each source uses the `$label` at the end of its URL or, if absent, its original position in the playlist (e.g. “线路 2” for the second source)
 - **Filtering**: Sources whose URL ends in `.m3u8`, `.flv`, `.mp4`, and similar are not used. Channels without any other source do not appear
 - **Catch-up**: Only live channels are offered, `catchup-source` does not appear
 - **Logos**: `tvg-logo` is passed to the TV if it is an `http://` or `https://` address

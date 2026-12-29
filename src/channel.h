@@ -25,8 +25,9 @@ typedef struct {
   char id[CHANNEL_ID_LEN + 1]; /* Derived from service_path */
   uint8_t is_mpegts;           /* 0 if the URL names another container, e.g. .m3u8 or .flv */
   uint8_t is_external;         /* Comes from the external M3U */
+  char *label;                 /* Optional $label from the playlist */
   char *service_path;          /* Name of the service, as in service_t.url */
-  char *catchup_path;          /* Registered MPEG-TS catch-up service for this line, or NULL */
+  char *catchup_path;          /* Registered catch-up service for this line, or NULL */
 } channel_source_t;
 
 typedef struct {
@@ -40,7 +41,13 @@ typedef struct {
   size_t source_count; /* At least 1 */
 } channel_t;
 
-int channel_url_is_mpegts(const char *url);
+/* Known non-TS containers. NULL means use the default MPEG-TS profile. */
+typedef struct {
+  const char *suffix;
+  const char *mime;
+} channel_format_t;
+
+const channel_format_t *channel_format(const char *url);
 
 /** Hash strings into an ID. b may be NULL. */
 void channel_make_id(const char *a, const char *b, char id[CHANNEL_ID_LEN + 1]);
@@ -79,6 +86,7 @@ typedef struct {
   const char *group;
   const char *logo;
   const char *tvg_chno;
+  const char *label;
   const char *catchup_path;
 } channel_entry_t;
 

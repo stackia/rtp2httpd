@@ -885,8 +885,7 @@ static void append_extinf(m3u_entry_t *entry, const char *url, const char *servi
     return;
   }
 
-  if (channel_url_is_mpegts(catchup_url) && url_template_has_placeholders(catchup_url) &&
-      strlen(catchup_name) < sizeof(entry->catchup_path))
+  if (url_template_has_placeholders(catchup_url) && strlen(catchup_name) < sizeof(entry->catchup_path))
     snprintf(entry->catchup_path, sizeof(entry->catchup_path), "%s", catchup_name);
 
   rewrite_catchup_mode_for_proxy(entry->line, rewritten, sizeof(rewritten));
@@ -908,7 +907,7 @@ static void append_extinf(m3u_entry_t *entry, const char *url, const char *servi
 }
 
 /* Add the live service of a URL line to the channel index */
-static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url,
+static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url, const char *label,
                                  service_source_t source) {
   char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_chno[64];
   const struct {
@@ -933,6 +932,7 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                              .group = group,
                              .logo = logo,
                              .tvg_chno = tvg_chno,
+                             .label = label[0] ? label + 1 : label,
                              .catchup_path = entry->catchup_path};
   channel_index_add(&channel, service_name, url, source == SERVICE_SOURCE_EXTERNAL);
 }
@@ -972,7 +972,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
-  index_channel_source(entry, service_name, url, source);
+  index_channel_source(entry, service_name, url, label, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);

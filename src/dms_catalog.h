@@ -15,7 +15,9 @@ typedef struct {
   char id[DMS_OBJECT_ID_SIZE];
   char parent_id[DMS_OBJECT_ID_SIZE];
   const char *title;        /* NULL for the root */
-  const channel_t *channel; /* NULL for a container */
+  const channel_t *channel; /* Set for a channel and its source items */
+  const char *media_id;     /* NULL for a container */
+  char fallback[32];
   unsigned int child_count;
 } dms_object_t;
 

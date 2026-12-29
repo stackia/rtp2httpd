@@ -2,6 +2,7 @@
 #include "buffer_pool.h"
 #include "configuration.h"
 #include "connection.h"
+#include "dlna_dmc.h"
 #include "http.h"
 #include "http_headers.h"
 #include "http_proxy_rewrite.h"
@@ -542,8 +543,10 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     session->rewrite_body_buffer[session->rewrite_body_buffer_used] = '\0';
 
     /* Build base URL and rewrite context */
-    char *base_url = build_proxy_base_url(session->host_header, session->x_forwarded_host, session->x_forwarded_proto);
-    if (!base_url) {
+    char *base_url = session->conn->cast_id ? NULL
+                                            : build_proxy_base_url(session->host_header, session->x_forwarded_host,
+                                                                   session->x_forwarded_proto);
+    if (!session->conn->cast_id && !base_url) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to build base URL for rewriting");
       return -1;
     }
@@ -551,6 +554,7 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     rewrite_context_t ctx = {.upstream_host = session->target_host,
                              .upstream_port = session->target_port,
                              .upstream_path = session->target_path,
+                             .cast_id = session->conn->cast_id,
                              .base_url = base_url};
 
     int rewrite_result = rewrite_m3u_content(&ctx, session->rewrite_body_buffer, &rewritten, &rewritten_size);
@@ -573,10 +577,13 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
   /* Rebuild headers in place; the saved copy is not needed after finalization. */
   for (char *line = strtok(session->saved_response_headers, "\r\n"); line; line = strtok(NULL, "\r\n")) {
     if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
-        strncasecmp(line, "Trailer:", 8) == 0)
+        strncasecmp(line, "Trailer:", 8) == 0 ||
+        (session->conn->cast_id && strncasecmp(line, "Content-Type:", 13) == 0))
       continue;
     failed |= str_appendf(headers, sizeof(headers), &headers_len, "%s\r\n", line);
   }
+  if (session->conn->cast_id)
+    failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Type: application/vnd.apple.mpegurl\r\n");
   failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Length: %zu\r\n", rewritten_size);
 
   if (failed || connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0 ||
@@ -940,7 +947,7 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
 
   if (session->response_status_code >= 200 && session->response_status_code < 300 && is_m3u_response &&
       strcasecmp(session->method, "HEAD") != 0) {
-    if (session->conn->lan_media) {
+    if (session->conn->lan_media && !session->conn->cast_id) {
       /* Its rewritten URLs would hand the r2h-token to the device */
       logger(LOG_ERROR,
              "HTTP Proxy: A live channel for LAN devices has to be MPEG-TS, but the upstream sent a playlist");
@@ -990,6 +997,15 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
      */
     int is_redirect = http_proxy_is_redirect_status(session->response_status_code);
     int is_lan_media = session->conn->lan_media && status >= 200 && status < 300;
+    if (is_lan_media && session->conn->cast_id) {
+      const char *type = session->response_content_type;
+      if (session->conn->cast_resource && !is_m3u_response && strcasecmp(session->method, "HEAD") != 0)
+        dlna_dmc_track_stream(session->conn, session->conn->cast_id);
+      /* Keep the upstream MIME type for arbitrary formats and HLS resources. */
+      is_lan_media = !session->conn->cast_resource && !is_m3u_response && !channel_format(session->target_path) &&
+                     (!*type || !strncasecmp(type, "video/mp2t", 10) || !strncasecmp(type, "video/mpeg", 10) ||
+                      !strncasecmp(type, "application/octet-stream", 24));
+    }
     char rewritten_location[HTTP_PROXY_PATH_SIZE];
     int location_rewritten = 0;
 

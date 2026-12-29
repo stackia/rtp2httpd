@@ -175,7 +175,7 @@ int http_url_decode_text(char *str) {
   return 0;
 }
 
-char *http_url_encode(const char *str) {
+static char *encode_url(const char *str, int keep_slash) {
   static const char hex_chars[] = "0123456789ABCDEF";
   size_t len;
   size_t encoded_len = 0;
@@ -190,7 +190,7 @@ char *http_url_encode(const char *str) {
   /* Calculate required buffer size */
   for (i = 0; i < len; i++) {
     unsigned char c = (unsigned char)str[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || (keep_slash && c == '/')) {
       encoded_len++;
     } else {
       encoded_len += 3; /* %XX */
@@ -205,7 +205,7 @@ char *http_url_encode(const char *str) {
   /* Encode the string */
   for (i = 0, j = 0; i < len; i++) {
     unsigned char c = (unsigned char)str[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || (keep_slash && c == '/')) {
       encoded[j++] = c;
     } else {
       encoded[j++] = '%';
@@ -217,6 +217,9 @@ char *http_url_encode(const char *str) {
 
   return encoded;
 }
+
+char *http_url_encode(const char *str) { return encode_url(str, 1); }
+char *http_url_encode_component(const char *str) { return encode_url(str, 0); }
 
 static int http_filename_forbidden_char(unsigned char c) {
   return c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||

@@ -182,7 +182,7 @@ The rewrite covers the same URL formats M3U transform recognizes: `http://`, `rt
 
 If this request already converted time-shift times to UTC using the User-Agent `TZ/` or `r2h-seek-tz`, rewritten `http://` / `rtsp://` locations automatically get `r2h-seek-tz=UTC` appended, so they are not converted again when the player follows the redirect. See [Time Processing Guide](/en/guide/time-processing#across-30x-redirects) for details.
 
-For the `/live/` addresses used by HDHomeRun and DLNA devices, `Location` is not rewritten. Instead, rtp2httpd follows `http://` redirects itself, up to 5 times.
+For HDHomeRun and DLNA device addresses under `/live/`, `/cast/`, `/catchup/` and `/hls/`, rtp2httpd follows up to five `http://` redirects itself.
 
 ### Notes
 

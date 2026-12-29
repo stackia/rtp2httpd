@@ -4,7 +4,7 @@ The built-in player can cast live channels and catch-up programmes to TVs and bo
 
 > [!IMPORTANT]
 > - For catch-up, set `catchup` and a `catchup-source` with time placeholders on the channel’s `#EXTINF` line. The upstream must offer the requested time period.
-> - rtp2httpd does not transcode. The TV must be able to play MPEG-TS over HTTP and support the video and audio codecs of the channel. Sources whose URL ends in `.m3u8`, `.flv`, `.mp4`, and similar cannot be cast
+> - You can cast any configured source, including HLS, MP4 and FLV. rtp2httpd does not transcode. Playback depends on the protocols, containers and audio and video codecs supported by the TV’s DLNA receiver
 
 ## Enabling
 
@@ -32,7 +32,7 @@ Casting does not depend on the DLNA media server (`dlna-dms`). You can enable ju
 | Click the device name | Switches to another TV, and the previous one stops playing                            |
 | Close the web page    | The TV keeps playing, and the casting status is restored when you open the page again |
 
-Several web pages can control the same TV. The latest action wins, and the other pages follow it. The TV takes up one client connection, which counts towards `maxclients`.
+Several web pages can control the same TV. The latest action wins, and the other pages follow it. The TV’s connections count towards `maxclients`. For HLS, the TV may request several segments at once.
 
 ## Casting a Catch-up Programme
 
@@ -61,7 +61,9 @@ lan-interface = br-lan
 
 If `dlna-dmc` is enabled, casting remains available after you set `r2h-token`. Both listing devices and controlling a TV require the token, so do it from a player page opened with the token.
 
-The TV does not receive `r2h-token`, only a dedicated address for the source being cast. The address is limited to the selected source and, for catch-up, the requested time range. It becomes invalid when rtp2httpd restarts or `r2h-token` changes. Cast again in that case.
+The web player sends the source and optional catch-up time range to rtp2httpd, which generates a LAN address the TV can reach. A direct link copied from the player may include the global token. The cast address only carries a ticket for the selected source and time range. Anyone with the address can play the same content. Stopping playback does not revoke the ticket. It expires when rtp2httpd restarts or you change `r2h-token`.
+
+For HLS, rtp2httpd signs each HTTP resource in the playlist, including nested playlists and segments, even when no token is set. The signature does not hide upstream paths or query parameters. The TV fetches HTTPS resources directly and must be able to reach them.
 
 > [!WARNING]
 > - Without `r2h-token`, anyone who can open the player can control the TVs in the LAN

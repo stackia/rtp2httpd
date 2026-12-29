@@ -162,6 +162,7 @@ int http_url_decode_text(char *str);
  * @return Newly allocated encoded string (caller must free), or NULL on error
  */
 char *http_url_encode(const char *str);
+char *http_url_encode_component(const char *str); /* Also escape '/' */
 
 /* Max sanitized download filename (excluding NUL), including the .ts suffix. */
 #ifndef HTTP_DOWNLOAD_FILENAME_MAX

@@ -410,14 +410,72 @@ class TestCasting:
         cast.wait_state("playing")
         assert tv.action_names().count("Play") == 3
 
-    def test_playlist_and_mpegts_only(self, cast):
-        cast.tv()
-        cast.start()
-        device = cast.wait_device()
-        assert cast.post("play", device=device, source="TV/Playlist") == (
-            400,
-            {"success": False, "error": "unsupported_source"},
+    @pytest.mark.parametrize(("suffix", "mime"), [("mp4", "video/mp4"), ("flv", "video/x-flv"), ("mp3", "audio/mpeg")])
+    def test_renderer_decides_format(self, cast, suffix, mime):
+        upstream = MockHTTPUpstream(routes={f"/media.{suffix}": {"headers": {"Content-Type": mime}, "body": b"abc"}})
+        upstream.start()
+        try:
+            cast.extra_channels = ["#EXTINF:-1,Media", f"http://127.0.0.1:{upstream.port}/media.{suffix}?v=1$HD"]
+            tv = cast.tv()
+            cast.start()
+            cast.play(cast.wait_device(), "Media/HD")
+            tv.wait_for(lambda tv: tv.bytes_played == 3)
+            assert tv.uri.endswith("." + suffix)
+            assert f"http-get:*:{mime}:*" in tv.actions[1][1]["CurrentURIMetaData"]
+            path = urlsplit(tv.uri).path
+            status, headers, body = http_get("127.0.0.1", cast.port, path)
+            assert (status, headers["Content-Type"], body) == (200, mime, b"abc")
+            assert "contentFeatures.dlna.org" not in headers
+        finally:
+            upstream.stop()
+
+    @pytest.mark.parametrize("token", [False, True])
+    def test_hls_resources(self, cast, token):
+        mime = "application/vnd.apple.mpegurl"
+        master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nsub/stream.m3u8\n"
+        media = b'#EXTM3U\n#EXT-X-MAP:URI="/init.mp4"\n#EXTINF:6,\npart.m4s?x=a%2Fb&n=2\n'
+        upstream = MockHTTPUpstream(
+            routes={
+                "/master.m3u8": {"headers": {"Content-Type": mime}, "body": master},
+                "/sub/stream.m3u8": {"headers": {"Content-Type": mime}, "body": media},
+                "/init.mp4": {"headers": {"Content-Type": "video/mp4"}, "body": b"init"},
+                "/sub/part.m4s": {"headers": {"Content-Type": "video/iso.segment"}, "body": b"segment"},
+            }
         )
+        upstream.start()
+        try:
+            base = f"http://127.0.0.1:{upstream.port}/master.m3u8"
+            cast.extra_channels = [
+                f'#EXTINF:-1 catchup="default" catchup-source="{base}?playseek={{utc}}-{{utcend}}",HLS',
+                base,
+            ]
+            tv = cast.tv()
+            headers = {"Cookie": f"r2h-token={TOKEN}"} if token else {}
+            cast.prefix = "/iptv"
+            cast.start("workers = 3", "app-path-prefix = /iptv", *([f"r2h-token = {TOKEN}"] if token else []))
+            device = cast.wait_device(headers)
+            last = ""
+            for params in ({}, {"catchup": "1704110400-1704114000"}):
+                assert cast.post("play", headers, device=device, source="HLS", **params)[0] == 200
+                tv.wait_for(lambda tv, last=last: tv.uri != last and tv.bytes_played > 0)
+                last = tv.uri
+                assert last.endswith(".m3u8") and TOKEN not in last
+                status, response, playlist = http_get("127.0.0.1", cast.port, urlsplit(last).path)
+                assert (status, response["Content-Type"]) == (200, mime)
+                child = playlist.decode().splitlines()[-1]
+                assert child.startswith("/iptv/hls/") and TOKEN not in child
+                status, _, content = http_get("127.0.0.1", cast.port, child)
+                assert status == 200 and TOKEN.encode() not in content
+                init = content.decode().split('"')[1]
+                segment = content.decode().splitlines()[-1]
+                assert http_get("127.0.0.1", cast.port, init)[2] == b"init"
+                status, response, data = http_get("127.0.0.1", cast.port, segment)
+                assert (status, response["Content-Type"], data) == (200, "video/iso.segment", b"segment")
+                assert upstream.requests_log[-1]["path"] == "/sub/part.m4s?x=a%2Fb&n=2"
+                assert http_get("127.0.0.1", cast.port, segment.replace("part.m4s", "other.ts"))[0] in (401, 404)
+                assert segment.split("/")[3] not in cast.r2h.read_log()
+        finally:
+            upstream.stop()
 
 
 class TestCatchup:
@@ -501,10 +559,6 @@ class TestCatchup:
             upstream.stop()
 
     def test_reject_invalid_replays(self, cast):
-        cast.extra_channels = [
-            '#EXTINF:-1 catchup="default" catchup-source="http://127.0.0.1:9/${utc}/archive.m3u8",HLS',
-            "http://127.0.0.1:9/live.ts",
-        ]
         tv = cast.tv()
         cast.start()
         device = cast.wait_device()
@@ -513,11 +567,10 @@ class TestCatchup:
                 400,
                 {"success": False, "error": "invalid_request"},
             )
-        for source in (NEWS, "HLS"):
-            assert cast.post("play", device=device, source=source, catchup="1704110400-1704114000") == (
-                400,
-                {"success": False, "error": "unsupported_source"},
-            )
+        assert cast.post("play", device=device, source=NEWS, catchup="1704110400-1704114000") == (
+            400,
+            {"success": False, "error": "unsupported_source"},
+        )
         assert tv.actions == []
 
 

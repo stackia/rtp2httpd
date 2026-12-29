@@ -36,6 +36,7 @@ SERVICES = """#EXTM3U
 #EXTINF:-1 tvg-chno="5" tvg-logo="http://192.0.2.1/logo.png?a=1&b=2" group-title="News & <More>" catchup="default" catchup-source="rtsp://192.0.2.1/tvod?playseek=${{(b)yyyyMMddHHmmss}}-${{(e)yyyyMMddHHmmss}}",First "1"
 rtp://{mcast}:{mcast_port}$HD
 rtp://{mcast}:{mcast_port}$Backup
+http://192.0.2.1/hidden.m3u8
 #EXTINF:-1 group-title="Sports",Match
 http://127.0.0.1:{http_port}/live.ts
 #EXTINF:-1 group-title="News & <More>",Second
@@ -165,10 +166,18 @@ class TestBrowse:
 
     def test_item_metadata_matches_listing(self, dms):
         group = group_id(dms, "News & <More>")
-        listed = dms.browse(group).objects[0]
+        folder = dms.browse(group).objects[0]
+        assert is_container(folder) and folder.attrib["childCount"] == "3"
+        assert folder.attrib["parentID"] == group
+        assert ET.tostring(dms.browse(folder.attrib["id"], metadata=True).objects[0]) == ET.tostring(folder)
+        sources = dms.browse(folder.attrib["id"])
+        assert sources.titles == ["HD", "Backup", "线路 4"]
+        assert len({resource_url(item) for item in sources.objects}) == 3
+        assert dms.browse(folder.attrib["id"], start=1, count=1).titles == ["Backup"]
+        listed = sources.objects[0]
         metadata = dms.browse(listed.attrib["id"], metadata=True)
         assert ET.tostring(metadata.objects[0]) == ET.tostring(listed)
-        assert listed.attrib["parentID"] == group
+        assert listed.attrib["parentID"] == folder.attrib["id"]
         assert listed.findtext("upnp:class", namespaces=NAMESPACES) == "object.item.videoItem.videoBroadcast"
         assert listed.findtext("upnp:channelNr", namespaces=NAMESPACES) == "5"
         assert listed.findtext("upnp:albumArtURI", namespaces=NAMESPACES) == "http://192.0.2.1/logo.png?a=1&b=2"
@@ -233,7 +242,10 @@ class TestStream:
     @pytest.mark.parametrize(("group", "channel"), [("News & <More>", 'First "1"'), ("Sports", "Match")])
     def test_plays_mpegts(self, dms, group, channel):
         """Both a multicast and an HTTP source answer as the item announced."""
-        url = resource_url(find(dms.browse(group_id(dms, group)).objects, channel))
+        item = find(dms.browse(group_id(dms, group)).objects, channel)
+        if is_container(item):
+            item = dms.browse(item.attrib["id"]).objects[0]
+        url = resource_url(item)
         status, headers, body = self.fetch(url)
         assert status == 200
         assert headers["content-type"] == "video/mpeg"

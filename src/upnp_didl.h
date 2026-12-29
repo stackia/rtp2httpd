@@ -27,6 +27,7 @@ typedef struct {
   const char *title;
   const char *logo_url;       /* Optional */
   const char *channel_number; /* Optional, only written if it is a number */
+  const char *mime;           /* Optional non-TS cast type */
   const char *url;            /* Media URL */
 } didl_item_t;
 

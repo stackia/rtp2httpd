@@ -9,6 +9,7 @@
 #include "http_proxy_rewrite.h"
 #include "configuration.h"
 #include "http_proxy.h"
+#include "lan_media.h"
 #include "utils.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -113,12 +114,19 @@ static int rewrite_url_to_proxy_format(const rewrite_context_t *ctx, const char 
   if (url[0] == '\0')
     return -1;
 
-  if (!url_is_absolute(url)) {
+  if (ctx->cast_id && strncmp(url, "//", 2) == 0) {
+    if (snprintf(absolute_url, sizeof(absolute_url), "http:%s", url) >= (int)sizeof(absolute_url))
+      return -1;
+    url = absolute_url;
+  } else if (!url_is_absolute(url)) {
     if (rewrite_resolve_relative_url(url, ctx->upstream_host, ctx->upstream_port, ctx->upstream_path, absolute_url,
                                      sizeof(absolute_url)) < 0)
       return -1;
     url = absolute_url;
   }
+
+  if (ctx->cast_id)
+    return lan_media_resource_url(ctx->cast_id, url, output, output_size);
 
   /* Fails for schemes the proxy does not serve, such as https */
   return http_proxy_build_url(url, ctx->base_url, output, output_size);
