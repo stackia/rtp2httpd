@@ -25,6 +25,7 @@ typedef struct {
   char id[CHANNEL_ID_LEN + 1]; /* Derived from service_path */
   char *label;                 /* $label of the URL, NULL if none */
   char *service_path;          /* Name of the service, as in service_t.url */
+  char *catchup_path;          /* Registered MPEG-TS catch-up service for this line, or NULL */
   int is_mpegts;               /* 0 if the URL names another container, e.g. .m3u8 or .flv */
 } channel_source_t;
 
@@ -40,6 +41,7 @@ typedef struct {
   size_t source_count; /* At least 1 */
 } channel_t;
 
+int channel_url_is_mpegts(const char *url);
 size_t channel_count(void);
 
 /** Channel in playlist order, or NULL if index is out of range. */
@@ -76,6 +78,7 @@ typedef struct {
   const char *tvg_id;
   const char *tvg_name;
   const char *tvg_chno;
+  const char *catchup_path;
 } channel_entry_t;
 
 typedef struct channel_index_s channel_index_t;

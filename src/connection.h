@@ -106,13 +106,14 @@ void connection_report_queue(connection_t *c);
 void connection_handle_read(connection_t *c);
 
 /**
- * Serve the live stream of a configured service to a LAN device. The request
+ * Serve a configured stream to a LAN device. The request
  * cannot alter the service through its query, and HEAD is answered without
  * contacting the upstream server.
  * @param service_path Name of the service, as in service_t.url
+ * @param range Validated Unix start-end for catch-up, NULL for live
  * @param client_addr Client address for status display and access log
  */
-void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr);
+void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr);
 
 /**
  * Serve the cached EPG.

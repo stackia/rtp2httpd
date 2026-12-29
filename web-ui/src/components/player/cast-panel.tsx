@@ -19,6 +19,8 @@ import { PLAYER_CONTROL_BUTTON_CLASS } from "./classnames";
 
 interface CastPanelProps {
   cast: Cast;
+  catchupTitle: string | null;
+  onGoLive: () => void;
   channel: Channel | null;
   locale: Locale;
   activeSourceIndex: number;
@@ -49,6 +51,8 @@ const ICON_BUTTON_CLASS = clsx(
 /** Takes the place of the video player while a device plays the channel. */
 export function CastPanel({
   cast,
+  catchupTitle,
+  onGoLive,
   channel,
   locale,
   activeSourceIndex,
@@ -103,7 +107,7 @@ export function CastPanel({
             <ChevronLeft className="h-6 w-6" aria-hidden="true" />
           </button>
           <div className="min-w-0 flex-1">
-            <h2 className="truncate font-bold text-lg split:text-2xl">{channel?.name}</h2>
+            <h2 className="truncate font-bold text-lg split:text-2xl">{catchupTitle ?? channel?.name}</h2>
             <div role="status" className="mt-0.5 flex items-center justify-center gap-1.5 text-blue-50/70 text-sm">
               {isBusy ? (
                 <span className="player-performance-loading-spinner h-3 w-3 shrink-0 animate-spin rounded-full border border-blue-200 border-t-transparent" />
@@ -115,7 +119,12 @@ export function CastPanel({
                   )}
                 />
               )}
-              {t(stateKey)}
+              {catchupTitle && (
+                <span className="truncate">
+                  {channel?.name} · {t("catchup")}
+                </span>
+              )}
+              <span className="shrink-0">{t(stateKey)}</span>
             </div>
           </div>
           <button
@@ -140,6 +149,11 @@ export function CastPanel({
         )}
 
         <div className="flex max-w-full flex-wrap items-center justify-center gap-2">
+          {catchupTitle && (
+            <button type="button" className={ACTION_BUTTON_CLASS} onClick={onGoLive} disabled={isRestoring}>
+              {t("goLive")}
+            </button>
+          )}
           {channel && channel.sources.length > 1 && (
             <select
               aria-label={t("source")}
@@ -149,7 +163,11 @@ export function CastPanel({
               className="min-h-10 max-w-32 cursor-pointer truncate rounded-full border border-blue-100/20 bg-slate-800 px-3 text-sm text-white"
             >
               {channel.sources.map((source, index) => (
-                <option key={source.url} value={index}>
+                <option
+                  key={source.url}
+                  value={index}
+                  disabled={!!catchupTitle && !(source.catchup && source.catchupSource)}
+                >
                   {source.label || `${t("source")} ${index + 1}`}
                 </option>
               ))}

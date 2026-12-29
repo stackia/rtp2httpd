@@ -128,6 +128,7 @@ static void handle_list(connection_t *c) {
     char model[sizeof(device->model) * 6];
     char title[sizeof(device->title) * 6];
     char source[sizeof(device->source_path) * 6];
+    const char *range = strchr(device->media_id, '/');
 
     json_escape_string_to_buffer(device->name, name, sizeof(name));
     json_escape_string_to_buffer(device->model, model, sizeof(model));
@@ -135,8 +136,8 @@ static void handle_list(connection_t *c) {
     json_escape_string_to_buffer(device->source_path, source, sizeof(source));
     str_appendf(json, size, &len,
                 "%s{\"id\":\"%s\",\"name\":\"%s\",\"model\":\"%s\",\"state\":\"%s\",\"source\":\"%s\","
-                "\"title\":\"%s\",\"error\":\"%s\",\"upnpError\":%d}",
-                i ? "," : "", device->id, name, model, state_name(device->state), source, title,
+                "\"title\":\"%s\",\"catchup\":\"%s\",\"error\":\"%s\",\"upnpError\":%d}",
+                i ? "," : "", device->id, name, model, state_name(device->state), source, title, range ? range + 1 : "",
                 error_name(device->error), device->upnp_error);
   }
   str_appendf(json, size, &len, "]}");
@@ -154,6 +155,8 @@ static int read_device_id(const connection_t *c, char id[DMC_DEVICE_ID_LEN + 1])
 static void handle_play(connection_t *c) {
   char device_id[DMC_DEVICE_ID_LEN + 1];
   char path[DMC_SOURCE_PATH_SIZE];
+  char media_id[LAN_MEDIA_ID_SIZE];
+  char range[LAN_RANGE_SIZE] = "";
   const channel_source_t *source;
   const channel_t *channel;
 
@@ -163,7 +166,21 @@ static void handle_play(connection_t *c) {
     return;
   }
 
-  /* Only live channels of the playlist can be cast, never an arbitrary URL */
+  /* Only allow a time range on an indexed source. Do not accept upstream
+   * URLs, service paths for arbitrary replays, or query overrides. */
+  for (const char *field = c->http_req->body; field && *field;) {
+    if (strncasecmp(field, "catchup=", 8) == 0) {
+      if (range[0] || http_parse_query_param(field, "catchup", range, sizeof(range)) != 0 ||
+          !lan_media_valid_range(range)) {
+        send_error(c, STATUS_400, "invalid_request");
+        return;
+      }
+    }
+    field = strchr(field, '&');
+    if (field)
+      field++;
+  }
+
   source = channel_find_source_by_path(path, &channel);
   if (!source) {
     if (channel_index_ready())
@@ -172,11 +189,12 @@ static void handle_play(connection_t *c) {
       send_error(c, STATUS_503, "not_ready");
     return;
   }
-  if (!source->is_mpegts) {
+  if (range[0] ? !source->catchup_path : !source->is_mpegts) {
     send_error(c, STATUS_400, "unsupported_source");
     return;
   }
-  if (dlna_dmc_play(device_id, source->id, source->service_path, channel->name) != 0) {
+  snprintf(media_id, sizeof(media_id), "%s%s%s", source->id, range[0] ? "/" : "", range);
+  if (dlna_dmc_play(device_id, media_id, source->service_path, channel->name) != 0) {
     send_error(c, STATUS_404, "unknown_device");
     return;
   }

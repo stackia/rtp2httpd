@@ -290,7 +290,7 @@ static void serve_channel_number(connection_t *c, const char *path, size_t path_
     return;
   }
   c->lan_media = 1;
-  connection_serve_live(c, source->service_path, client_addr);
+  connection_serve_lan(c, source->service_path, NULL, client_addr);
 }
 
 void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr) {
@@ -310,7 +310,7 @@ void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const c
     connection_serve_epg(c, 0);
   } else if (has_key && is_path(path, path_len, "epg.xml.gz")) {
     connection_serve_epg(c, 1);
-  } else if (has_key && lan_media_match(path, path_len)) {
+  } else if (has_key && starts_with(path, path_len, "live/") && lan_media_match(path, path_len)) {
     lan_media_route(c, path, path_len, client_addr);
   } else if (!is_endpoint(path, path_len)) {
     http_send_404(c);

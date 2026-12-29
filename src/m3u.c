@@ -29,9 +29,10 @@ typedef struct {
   char line[MAX_M3U_LINE];     /* Original #EXTINF line */
   char name[MAX_SERVICE_NAME]; /* Service name: group and channel name */
   char channel_name[MAX_SERVICE_NAME];
-  char catchup_source[MAX_URL_LENGTH]; /* Empty if absent */
-  int active;                          /* A valid #EXTINF is waiting for URL lines */
-  int url_count;                       /* URL lines consumed so far */
+  char catchup_path[MAX_SERVICE_NAME + 32]; /* Shared by all URL lines of this EXTINF */
+  char catchup_source[MAX_URL_LENGTH];      /* Empty if absent */
+  int active;                               /* A valid #EXTINF is waiting for URL lines */
+  int url_count;                            /* URL lines consumed so far */
 } m3u_entry_t;
 
 /* Global M3U cache for state tracking and transformed playlist */
@@ -859,8 +860,7 @@ static void parse_extinf(const char *line, m3u_entry_t *entry) {
 
 /* Create the catchup service of an entry and write its #EXTINF line pointing to
  * it. The original line is written if there is nothing to rewrite. */
-static void append_extinf(const m3u_entry_t *entry, const char *url, const char *service_name,
-                          service_source_t source) {
+static void append_extinf(m3u_entry_t *entry, const char *url, const char *service_name, service_source_t source) {
   char appended_url[MAX_URL_LENGTH];
   char name[MAX_SERVICE_NAME + 20];
   char rewritten[MAX_M3U_LINE];
@@ -884,6 +884,10 @@ static void append_extinf(const m3u_entry_t *entry, const char *url, const char 
     append_m3u_line(entry->line);
     return;
   }
+
+  if (channel_url_is_mpegts(catchup_url) && url_template_has_placeholders(catchup_url) &&
+      strlen(catchup_name) < sizeof(entry->catchup_path))
+    snprintf(entry->catchup_path, sizeof(entry->catchup_path), "%s", catchup_name);
 
   rewrite_catchup_mode_for_proxy(entry->line, rewritten, sizeof(rewritten));
 
@@ -928,7 +932,8 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                              .logo = logo,
                              .tvg_id = tvg_id,
                              .tvg_name = tvg_name,
-                             .tvg_chno = tvg_chno};
+                             .tvg_chno = tvg_chno,
+                             .catchup_path = entry->catchup_path[0] ? entry->catchup_path : NULL};
   channel_index_add(&channel, service_name, label[0] ? label + 1 : "", url, source == SERVICE_SOURCE_EXTERNAL);
 }
 
@@ -962,12 +967,12 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
   char url[MAX_M3U_LINE];
   snprintf(url, sizeof(url), "%s", line);
   http_strip_url_label(url);
-  index_channel_source(entry, service_name, label, url, source);
 
   /* The #EXTINF line can carry only one catchup-source, so further URLs just
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
+  index_channel_source(entry, service_name, label, url, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);

@@ -2,12 +2,13 @@
 #define __DLNA_DMC_H__
 
 #include "connection.h"
+#include "lan_media.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
 /* DLNA Digital Media Controller: finds MediaRenderers (TVs) on the LAN and has
- * them play a live channel, which they fetch from this server themselves.
+ * them play a live channel or catch-up programme, which they fetch from this server themselves.
  *
  * Discovery and control run in worker 0. The device table is in shared memory,
  * so that every worker can list the devices and leave a command for worker 0. */
@@ -49,6 +50,7 @@ typedef struct {
   dmc_error_t error;
   int upnp_error; /* Error code reported by the device, 0 if none */
   char source_path[DMC_SOURCE_PATH_SIZE];
+  char media_id[LAN_MEDIA_ID_SIZE]; /* source ID and optional catch-up range */
   char title[DMC_TITLE_SIZE];
 } dmc_device_info_t;
 
@@ -78,11 +80,11 @@ int dlna_dmc_list(dmc_device_info_t devices[DMC_MAX_DEVICES], int *searching);
 void dlna_dmc_search(void);
 
 /** @return 0 on success, -1 if the device is not known */
-int dlna_dmc_play(const char *device_id, const char *source_id, const char *source_path, const char *title);
+int dlna_dmc_play(const char *device_id, const char *media_id, const char *source_path, const char *title);
 int dlna_dmc_stop(const char *device_id);
 
-/** Associate an incoming live stream with a pending cast, in any worker. */
-void dlna_dmc_track_stream(const connection_t *c, const char *source_id);
+/** Associate an incoming stream with a pending cast, in any worker. */
+void dlna_dmc_track_stream(const connection_t *c, const char *media_id);
 
 /**
  * Serve the cast API of the web player.

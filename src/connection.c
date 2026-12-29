@@ -1184,12 +1184,17 @@ static void route_service(connection_t *c, const char *url, const char *path, si
     start_stream(c, service, client_addr, decoded_path, query);
 }
 
-void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr) {
+void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr) {
   service_t *configured = service_hashmap_get(service_path);
   service_t *service = configured ? service_clone(configured) : NULL;
 
   if (!service) {
     http_send_404(c);
+    return;
+  }
+  if (range && service_set_catchup_range(service, range) != 0) {
+    service_free(service);
+    http_send_400(c);
     return;
   }
   if (c->http_req->user_agent[0]) {
@@ -1254,7 +1259,9 @@ static void route_request(connection_t *c) {
     path_len--;
   lan_route = lan_services_match(path, path_len);
 
-  if (lan_route & LAN_ROUTE_AUTHORIZED) {
+  /* A valid ticket can also appear on a stale or mistyped media URL. */
+  if ((lan_route & LAN_ROUTE_AUTHORIZED) || strncmp(path, "live/", 5) == 0 || strncmp(path, "catchup/", 8) == 0 ||
+      strncmp(path, "hdhomerun/", 10) == 0) {
     char masked_url[HTTP_URL_BUFFER_SIZE];
     mask_url(labelless_url, masked_url, sizeof(masked_url));
     logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, masked_url, req->method);

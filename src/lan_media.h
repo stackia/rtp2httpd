@@ -1,6 +1,7 @@
 #ifndef __LAN_MEDIA_H__
 #define __LAN_MEDIA_H__
 
+#include "channel.h"
 #include "connection.h"
 #include <stddef.h>
 
@@ -10,15 +11,21 @@
  * configured the form is "live/<id>/<ticket>.ts"; the ticket opens this ID only
  * and is void after a restart or a change of the token.
  *
- * The endpoint exists while HDHomeRun, DMS or DMC is in effect.
+ * DMC can also issue "catchup/<source>/<start>-<end>[/<ticket>].ts".
+ * The time range in Unix seconds is part of the signed media ID. Only
+ * the live endpoint is available through an HDHomeRun key.
  */
 
 /** Large enough for any URL built by lan_media_build_url() */
 #define LAN_MEDIA_URL_SIZE 1024
+#define LAN_RANGE_SIZE 22 /* two Unix timestamps of up to ten digits and '-' */
+#define LAN_MEDIA_ID_SIZE (CHANNEL_ID_LEN + 1 + LAN_RANGE_SIZE)
+
+int lan_media_valid_range(const char *range);
 
 /**
  * @param base_url Base URL including the trailing slash
- * @param id Channel ID (plays its preferred source) or source ID
+ * @param id Channel ID (plays its preferred source) or a source ID with optional /<range>
  * @return 0 on success, -1 on error
  */
 int lan_media_build_url(const char *base_url, const char *id, char *out, size_t out_size);

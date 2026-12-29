@@ -73,7 +73,6 @@ typedef struct {
   /* Latest command. The sequence tells worker 0 about a new one. */
   uint32_t command_seq;
   dmc_command_t command;
-  char source_id[CHANNEL_ID_LEN + 1];
   int stream_index;
   uint32_t stream_generation; /* Zero until the renderer opens the selected source */
 } dmc_device_t;
@@ -193,7 +192,7 @@ void dlna_dmc_search(void) { atomic_store(&shared->search_requested, 1); }
 
 /* Leave a command for worker 0. The state changes right away, so that a client
  * never sees the previous session after its request was accepted. */
-static int post_command(const char *device_id, dmc_command_t command, const char *source_id, const char *source_path,
+static int post_command(const char *device_id, dmc_command_t command, const char *media_id, const char *source_path,
                         const char *title) {
   int found = 0;
 
@@ -211,7 +210,7 @@ static int post_command(const char *device_id, dmc_command_t command, const char
     device->info.error = DMC_ERROR_NONE;
     device->info.upnp_error = 0;
     if (command == COMMAND_PLAY) {
-      snprintf(device->source_id, sizeof(device->source_id), "%s", source_id);
+      snprintf(device->info.media_id, sizeof(device->info.media_id), "%s", media_id);
       snprintf(device->info.source_path, sizeof(device->info.source_path), "%s", source_path);
       copy_text(device->info.title, sizeof(device->info.title), title);
     }
@@ -220,13 +219,13 @@ static int post_command(const char *device_id, dmc_command_t command, const char
   return found ? 0 : -1;
 }
 
-int dlna_dmc_play(const char *device_id, const char *source_id, const char *source_path, const char *title) {
-  return post_command(device_id, COMMAND_PLAY, source_id, source_path, title);
+int dlna_dmc_play(const char *device_id, const char *media_id, const char *source_path, const char *title) {
+  return post_command(device_id, COMMAND_PLAY, media_id, source_path, title);
 }
 
 int dlna_dmc_stop(const char *device_id) { return post_command(device_id, COMMAND_STOP, NULL, NULL, NULL); }
 
-void dlna_dmc_track_stream(const connection_t *c, const char *source_id) {
+void dlna_dmc_track_stream(const connection_t *c, const char *media_id) {
   struct sockaddr_in peer;
 
   if (!shared || c->client_addr.ss_family != AF_INET || c->status_index < 0)
@@ -236,7 +235,8 @@ void dlna_dmc_track_stream(const connection_t *c, const char *source_id) {
   for (int i = 0; i < DMC_MAX_DEVICES; i++) {
     dmc_device_t *device = &shared->devices[i];
     if (device->used && device->command == COMMAND_PLAY && state_is_active(device->info.state) &&
-        device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr && strcmp(device->source_id, source_id) == 0) {
+        device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr &&
+        strcmp(device->info.media_id, media_id) == 0) {
       device->stream_index = c->status_index;
       device->stream_generation = atomic_load(&status_shared->clients[c->status_index].generation);
     }
@@ -267,7 +267,7 @@ static void set_state(int index, dmc_state_t state, dmc_error_t error, int upnp_
     device->info.error = error;
     device->info.upnp_error = upnp_error;
     if (state == DMC_STATE_IDLE)
-      device->info.source_path[0] = device->info.title[0] = '\0';
+      device->info.media_id[0] = device->info.source_path[0] = device->info.title[0] = '\0';
   }
   unlock_table();
 }
@@ -331,7 +331,7 @@ static void monitor_result(int index, const char *state, const char *status) {
   int receiving = control->unconfirmed_start && transitioning && renderer_receiving(index);
   if (strcmp(state, "PLAYING") == 0 || receiving) {
     if (receiving && !control->has_played)
-      logger(LOG_INFO, "DMC: Renderer is receiving the requested live stream while reporting %s", state);
+      logger(LOG_INFO, "DMC: Renderer is receiving the requested stream while reporting %s", state);
     control->unconfirmed_start = receiving;
     control->has_played = 1;
     control->stopped_polls = 0;
@@ -537,14 +537,14 @@ static int send_set_uri(int index) {
   int result = -1;
 
   if (lan_build_base_url(control->local_addr, base_url, sizeof(base_url)) != 0 ||
-      lan_media_build_url(base_url, device->source_id, url, sizeof(url)) != 0) {
+      lan_media_build_url(base_url, device->info.media_id, url, sizeof(url)) != 0) {
     fail(index, DMC_ERROR_NO_LISTENER, 0);
     return 0;
   }
 
   upnp_buf_init(&metadata, MAX_SOAP_SIZE / 4);
   if (!control->without_metadata) {
-    didl_item_t item = {.id = device->source_id, .parent_id = "0", .title = device->info.title, .url = url};
+    didl_item_t item = {.id = device->info.media_id, .parent_id = "0", .title = device->info.title, .url = url};
     didl_begin(&metadata);
     didl_append_item(&metadata, &item, NULL);
     didl_end(&metadata);

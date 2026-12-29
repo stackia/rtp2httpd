@@ -16,6 +16,7 @@ from helpers import (
     LOOPBACK_IF,
     MCAST_ADDR,
     MockDMR,
+    MockHTTPUpstream,
     MulticastSender,
     R2HProcess,
     build_config,
@@ -53,6 +54,7 @@ def cast(r2h_binary, sender):
             self.ssdp_port = find_free_udp_port()
             self.port = find_free_port()
             self.prefix = ""
+            self.extra_channels: list[str] = []
             self.r2h: R2HProcess | None = None
 
         def config(self, *global_lines: str, enabled: bool | None = True) -> str:
@@ -74,6 +76,7 @@ def cast(r2h_binary, sender):
                         f"rtp://{MCAST_ADDR}:{sender.port}?second=1",
                         '#EXTINF:-1 group-title="TV",Playlist',
                         "http://127.0.0.1:9/live.m3u8",
+                        *self.extra_channels,
                     ]
                 ),
             )
@@ -415,6 +418,82 @@ class TestCasting:
             400,
             {"success": False, "error": "unsupported_source"},
         )
+
+
+class TestCatchup:
+    @pytest.mark.parametrize("token", [False, True])
+    def test_cast_programme(self, cast, token):
+        data = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 50
+        route = {"body": data, "headers": {"Content-Type": "video/mp2t"}}
+        upstream = MockHTTPUpstream(routes={"/archive": route, "/replay/1704110400.ts": route})
+        upstream.start()
+        try:
+            base = f"http://127.0.0.1:{upstream.port}"
+            cast.extra_channels = [
+                f'#EXTINF:-1 catchup="default" catchup-source="{base}/archive?playseek={{utc:YmdHMS}}-{{utcend:YmdHMS}}",Show',
+                f"{base}/live.ts$HD",
+                f"{base}/live.ts$SD",
+                f'#EXTINF:-1 catchup="default" catchup-source="{base}/replay/{{(b)timestamp}}.ts?duration={{duration}}",Other',
+                f"{base}/other.ts",
+            ]
+            tv = cast.tv()
+            headers = {"Cookie": f"r2h-token={TOKEN}"} if token else {}
+            cast.start("workers = 3", "hdhomerun = yes", *([f"r2h-token = {TOKEN}"] if token else []))
+            device = cast.wait_device(headers)
+            window = "1704110400-1704114000"
+            assert cast.post("play", headers, device=device, source="Show/SD", catchup=window)[0] == 200
+            tv.wait_for(lambda tv: tv.bytes_played == len(data))
+            path = urlsplit(tv.uri).path
+            assert path.startswith("/catchup/") and window in path and TOKEN not in tv.uri
+            assert upstream.requests_log[0]["path"] == "/archive?playseek=20240101120000-20240101130000"
+            status = cast.list(headers)["devices"][0]
+            assert (status["source"], status["catchup"]) == ("Show/SD", window)
+            assert http_get("127.0.0.1", cast.port, path + "?playseek=other")[2] == data
+            assert upstream.requests_log[-1]["path"] == upstream.requests_log[0]["path"]
+            if token:
+                assert http_get("127.0.0.1", cast.port, path.replace("1704114000", "1704114100"))[0] == 401
+                ticket = path.split("/")[-1][:-3]
+                assert ticket not in cast.r2h.read_log()
+                info = json.loads(http_get("127.0.0.1", cast.port, "/discover.json", headers=headers)[2])
+                key_path = urlsplit(info["BaseURL"]).path
+                assert http_get("127.0.0.1", cast.port, key_path + path)[0] == 404
+
+            assert (
+                cast.post("play", headers, device=device, source="Show/SD", catchup="1704114000-1704117600")[0] == 200
+            )
+            tv.wait_for(lambda tv: len(upstream.requests_log) >= 3)
+            assert upstream.requests_log[-1]["path"] == "/archive?playseek=20240101130000-20240101140000"
+            assert cast.post("play", headers, device=device, source="Other", catchup=window)[0] == 200
+            tv.wait_for(lambda tv: len(upstream.requests_log) >= 4)
+            assert upstream.requests_log[-1]["path"] == "/replay/1704110400.ts?duration=3600"
+            if token:
+                other = urlsplit(tv.uri).path.split("/")[2]
+                assert http_get("127.0.0.1", cast.port, path.replace(path.split("/")[2], other))[0] == 401
+            cast.play(device, headers=headers)
+            tv.wait_for(lambda tv: "/live/" in tv.uri and tv.bytes_played > len(data))
+            assert cast.wait_state("playing", headers=headers)["catchup"] == ""
+        finally:
+            upstream.stop()
+
+    def test_reject_invalid_replays(self, cast):
+        cast.extra_channels = [
+            '#EXTINF:-1 catchup="default" catchup-source="http://127.0.0.1:9/${utc}/archive.m3u8",HLS',
+            "http://127.0.0.1:9/live.ts",
+        ]
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        for window in ("", "abc", "1-1", "2-1", "1-9999999999", "1-2&url=evil", "1-2/3"):
+            assert cast.post("play", device=device, source=NEWS, catchup=window) == (
+                400,
+                {"success": False, "error": "invalid_request"},
+            )
+        for source in (NEWS, "HLS"):
+            assert cast.post("play", device=device, source=source, catchup="1704110400-1704114000") == (
+                400,
+                {"success": False, "error": "unsupported_source"},
+            )
+        assert tv.actions == []
 
 
 class TestFailures:

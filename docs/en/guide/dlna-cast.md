@@ -1,9 +1,9 @@
 # Cast to TV
 
-The built-in player can cast live channels to TVs and boxes in the LAN that support DLNA. The TV fetches the stream directly from rtp2httpd. Your phone or computer only selects the channel, and the TV keeps playing after you close the web page.
+The built-in player can cast live channels and catch-up programmes to TVs and boxes in the LAN that support DLNA. The TV fetches the stream directly from rtp2httpd. Your phone or computer only selects the channel, and the TV keeps playing after you close the web page.
 
 > [!IMPORTANT]
-> - Only live channels can be cast, catch-up and time-shift are not supported
+> - For catch-up, set `catchup` and a `catchup-source` with time placeholders on the channel’s `#EXTINF` line. The upstream must offer the requested time period.
 > - rtp2httpd does not transcode. The TV must be able to play MPEG-TS over HTTP and support the video and audio codecs of the channel. Sources whose URL ends in `.m3u8`, `.flv`, `.mp4`, and similar cannot be cast
 
 ## Enabling
@@ -34,6 +34,14 @@ Casting does not depend on the DLNA media server (`dlna-dms`). You can enable ju
 
 Several web pages can control the same TV. The latest action wins, and the other pages follow it. The TV takes up one client connection, which counts towards `maxclients`.
 
+## Casting a Catch-up Programme
+
+Select a past programme in the guide, then choose a TV. Playback starts at the position you reached in the web player. While casting, you can also choose another past programme directly from the guide. Click **Go Live** to resume live TV on the device.
+
+Each cast requests one time range. The web player does not queue the next programme or track playback progress on the TV. **Play here** resumes from the point where you started the cast. Live TV and catch-up can use different sources. When switching sources during catch-up, you can only choose sources configured for catch-up.
+
+The web player reads the guide and the TV fetches the stream from rtp2httpd. This works independently of `dlna-dms`. The DLNA media server still lists only live channels.
+
 ## Network Requirements
 
 - The TV and rtp2httpd need to be in the same IPv4 subnet, VLANs and routers cannot be crossed
@@ -51,7 +59,7 @@ lan-interface = br-lan
 
 If `dlna-dmc` is enabled, casting remains available after you set `r2h-token`. Both listing devices and controlling a TV require the token, so do it from a player page opened with the token.
 
-The TV does not receive `r2h-token`, only a dedicated address for the source being cast. That address can play nothing but this source, and becomes invalid when rtp2httpd restarts or `r2h-token` changes. Cast again in that case.
+The TV does not receive `r2h-token`, only a dedicated address for the source being cast. The address is limited to the selected source and, for catch-up, the requested time range. It becomes invalid when rtp2httpd restarts or `r2h-token` changes. Cast again in that case.
 
 > [!WARNING]
 > - Without `r2h-token`, anyone who can open the player can control the TVs in the LAN

@@ -1,5 +1,6 @@
 import type { TranslationKey } from "../i18n/player";
 import type { Channel } from "../types/player";
+import { CATCHUP_LIVE_SPLIT_OFFSET_MS, CATCHUP_MAX_SEGMENT_MS } from "./catchup-windows";
 import { stripPlaylistUrlLabel } from "./media-direct-link";
 import { buildStatusPath, getAppPathPrefix } from "./url";
 
@@ -14,13 +15,33 @@ export type CastState =
   | "stopped"
   | "error";
 
-export interface CastDevice {
+export interface CastSelection {
+  /** Decoded live service path, even when casting a catch-up programme. */
+  source: string;
+  /** Unix seconds "start-end", or the empty string for live TV. */
+  catchup: string;
+}
+
+export function sameCast(a: CastSelection | null, b: CastSelection | null): boolean {
+  return a?.source === b?.source && a?.catchup === b?.catchup;
+}
+
+/** One TV request covers the rest of the selected programme. Without a
+ * completed programme, stop short of live as the local player does. */
+export function castRange(start: Date, end?: Date, now = Date.now()): string {
+  const begin = Math.floor(start.getTime() / 1000);
+  const until =
+    end && end.getTime() <= now
+      ? end.getTime()
+      : Math.min(start.getTime() + CATCHUP_MAX_SEGMENT_MS, now - CATCHUP_LIVE_SPLIT_OFFSET_MS);
+  return `${begin}-${Math.max(begin + 1, Math.floor(until / 1000))}`;
+}
+
+export interface CastDevice extends CastSelection {
   id: string;
   name: string;
   model: string;
   state: CastState;
-  /** Service path of the channel source being cast, see getCastSourcePath(). */
-  source: string;
   title: string;
   error: string;
   upnpError: number;
@@ -66,7 +87,8 @@ function command(name: string, params: Record<string, string> = {}): Promise<unk
 export const castApi = {
   status: () => request("") as Promise<CastStatus>,
   search: () => command("search"),
-  play: (device: string, source: string) => command("play", { device, source }),
+  play: (device: string, { source, catchup }: CastSelection) =>
+    command("play", catchup ? { device, source, catchup } : { device, source }),
   stop: (device: string) => command("stop", { device }),
 };
 
@@ -120,6 +142,7 @@ const CAST_ERROR_KEYS: Record<string, TranslationKey> = {
   no_listener: "castErrorNoListener",
   unknown_source: "castErrorSource",
   unsupported_source: "castErrorSource",
+  invalid_request: "castErrorSource",
   not_ready: "castErrorNotReady",
   forbidden: "castErrorForbidden",
   network: "castErrorNetwork",

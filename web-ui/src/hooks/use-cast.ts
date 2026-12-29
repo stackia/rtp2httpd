@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
-import { type CastDevice, CastError, castApi, isCastActive } from "../lib/cast";
+import { type CastDevice, CastError, type CastSelection, castApi, isCastActive, sameCast } from "../lib/cast";
 import { getCastTarget, saveCastTarget } from "../lib/player-storage";
 import { isCastEnabled } from "../lib/runtime-config";
 
@@ -15,13 +15,16 @@ const CHANNEL_CHANGE_DELAY_MS = 400;
 interface UseCastOptions {
   /** Source selected in the page, as known to the server; null if there is none. */
   sourcePath: string | null;
+  catchup: string;
+  /** Freeze the local playback position when the user chooses a device. */
+  onHandoff: () => string;
   /** The playlist is loaded, so sourcePath reflects a real selection. */
   ready: boolean;
   /**
    * The device plays another channel than the page selected: another viewer changed it.
    * @returns Whether the page could follow
    */
-  onRemoteSource: (sourcePath: string) => boolean;
+  onRemoteSource: (selection: CastSelection) => boolean;
 }
 
 /**
@@ -29,7 +32,7 @@ interface UseCastOptions {
  * itself. The device keeps playing when the page closes; a page opened later picks
  * the session up again.
  */
-export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
+export function useCast({ sourcePath, catchup, onHandoff, ready, onRemoteSource }: UseCastOptions) {
   const [enabled] = useState(isCastEnabled);
   const [target, setTarget] = useState<CastTarget | null>(() => (enabled ? getCastTarget() : null));
   /** A target from an earlier visit, until its device turns out to be still playing. */
@@ -44,9 +47,9 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
   const [commandError, setCommandError] = useState<string | null>(null);
 
   /** Source the device was last told to play, or was found playing. */
-  const requestedSourceRef = useRef<string | null>(null);
+  const requestedSourceRef = useRef<CastSelection | null>(null);
   /** Selection to leave alone, because the page could not follow the device. */
-  const ignoredSourceRef = useRef<string | null>(null);
+  const ignoredSourceRef = useRef<CastSelection | null>(null);
   /** Bumped around every command, so a status requested before it is not mistaken for its result. */
   const commandGenRef = useRef(0);
   const pendingCommandsRef = useRef(0);
@@ -63,9 +66,11 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
     ignoredSourceRef.current = null;
   }, []);
 
-  const followDevice = useEffectEvent((source: string) => {
-    requestedSourceRef.current = source;
-    if (source !== sourcePath && !onRemoteSource(source)) ignoredSourceRef.current = sourcePath;
+  const followDevice = useEffectEvent((current: CastSelection) => {
+    requestedSourceRef.current = current;
+    ignoredSourceRef.current = null;
+    const selected = sourcePath ? { source: sourcePath, catchup } : null;
+    if (!sameCast(current, selected) && !onRemoteSource(current)) ignoredSourceRef.current = selected;
   });
 
   const refresh = useEffectEvent(async () => {
@@ -85,7 +90,7 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
         if (isActive && !ready) return;
         if (isActive) {
           setIsRestoring(false);
-          followDevice(current.source);
+          followDevice(current);
         } else if (current || !status.searching) {
           changeTarget(null);
         }
@@ -93,8 +98,8 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
         // An unanswered stop could leave the device playing next to the page, so say so first
         if (current?.error === "stop_failed") setIsLeaving(false);
         else if (!isActive) changeTarget(null);
-      } else if (isActive && current.source && current.source !== requestedSourceRef.current) {
-        followDevice(current.source);
+      } else if (isActive && current.source && !sameCast(current, requestedSourceRef.current)) {
+        followDevice(current);
       }
     } catch (error) {
       if (generation !== commandGenRef.current) return;
@@ -155,14 +160,14 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
   const closePicker = useCallback(() => setIsPickerOpen(false), []);
 
   const play = useCallback(
-    (deviceId: string, source: string) => {
-      requestedSourceRef.current = source;
+    (deviceId: string, selection: CastSelection) => {
+      requestedSourceRef.current = selection;
       ignoredSourceRef.current = null;
       setIsLeaving(false);
       setDevices((items) =>
-        items.map((item) => (item.id === deviceId ? { ...item, state: "connecting", source, error: "" } : item)),
+        items.map((item) => (item.id === deviceId ? { ...item, state: "connecting", ...selection, error: "" } : item)),
       );
-      return runCommand(() => castApi.play(deviceId, source));
+      return runCommand(() => castApi.play(deviceId, selection));
     },
     [runCommand],
   );
@@ -181,16 +186,16 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
       if (target && target.id !== next.id && device && isCastActive(device.state)) void stopDevice(target.id);
       changeTarget({ id: next.id, name: next.name });
       setIsPickerOpen(false);
-      if (sourcePath) void play(next.id, sourcePath);
+      if (sourcePath) void play(next.id, { source: sourcePath, catchup: target ? catchup : onHandoff() });
       else setCommandError("unknown_source");
     },
-    [target, device, stopDevice, changeTarget, sourcePath, play],
+    [target, device, stopDevice, changeTarget, sourcePath, catchup, onHandoff, play],
   );
 
   /** Send the selected channel again after the device stopped or failed. */
   const restart = useCallback(() => {
-    if (target && sourcePath) void play(target.id, sourcePath);
-  }, [target, sourcePath, play]);
+    if (target && sourcePath) void play(target.id, { source: sourcePath, catchup });
+  }, [target, sourcePath, catchup, play]);
 
   /** Stop the device but stay in cast mode, so that the page does not start playing by itself. */
   const stop = useCallback(() => {
@@ -209,11 +214,12 @@ export function useCast({ sourcePath, ready, onRemoteSource }: UseCastOptions) {
   useEffect(() => {
     if (!deviceId || isRestoring || !sourcePath) return;
     const timer = window.setTimeout(() => {
-      if (sourcePath === requestedSourceRef.current || sourcePath === ignoredSourceRef.current) return;
-      void play(deviceId, sourcePath);
+      const selection = { source: sourcePath, catchup };
+      if (sameCast(selection, requestedSourceRef.current) || sameCast(selection, ignoredSourceRef.current)) return;
+      void play(deviceId, selection);
     }, CHANNEL_CHANGE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [deviceId, isRestoring, sourcePath, play]);
+  }, [deviceId, isRestoring, sourcePath, catchup, play]);
 
   return {
     enabled,

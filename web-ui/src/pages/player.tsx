@@ -32,7 +32,7 @@ import { usePersistedEnum } from "../hooks/use-persisted-enum";
 import { usePlayerAppearance } from "../hooks/use-player-appearance";
 import { usePlayerTranslation } from "../hooks/use-player-translation";
 import { useTheme } from "../hooks/use-theme";
-import { findCastChannel, getCastSourcePath } from "../lib/cast";
+import { type CastSelection, castRange, findCastChannel, getCastSourcePath } from "../lib/cast";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { isDocumentPictureInPictureSupported } from "../lib/document-picture-in-picture";
 import { loadEPG } from "../lib/epg-loader";
@@ -250,17 +250,14 @@ function PlayerPage() {
     [resetCurrentVideoTime],
   );
 
-  const isCastingRef = useRef(false);
+  const [castWindow, setCastWindow] = useState("");
   const handleProgramSelect = useCallback(
     (programStart: Date, programEnd: Date) => {
       const goingLive = programEnd.getTime() >= Date.now() - NEAR_LIVE_EDGE_MS;
-      if (isCastingRef.current) {
-        if (!goingLive) showToast(t("castLiveOnly"), "error");
-        return;
-      }
+      if (!goingLive) setCastWindow(castRange(programStart, programEnd));
       handleVideoSeek(programStart, goingLive);
     },
-    [handleVideoSeek, showToast, t],
+    [handleVideoSeek],
   );
 
   const copyMediaLink = useCallback(
@@ -333,23 +330,40 @@ function PlayerPage() {
 
   // Follow the device when another viewer changed its channel
   const handleRemoteCastSource = useCallback(
-    (sourcePath: string) => {
+    ({ source: sourcePath, catchup }: CastSelection) => {
       const match = metadata ? findCastChannel(metadata.channels, sourcePath) : null;
       if (!match) return false;
       selectChannel(match.channel);
       setActiveSourceIndex(match.sourceIndex);
+      setCastWindow(catchup);
+      if (catchup) {
+        setSeekAtLiveEdge(false);
+        setStreamStartTime(new Date(Number(catchup.split("-")[0]) * 1000));
+      }
       return true;
     },
     [metadata, selectChannel],
   );
 
+  // Programme at the current playback position (stream start + media clock)
+  const currentVideoProgram = useCurrentVideoProgram(playbackClock, currentEpgChannelId, epgData, streamStartTime);
+
   const cast = useCast({
+    catchup: seekAtLiveEdge ? "" : castWindow,
+    onHandoff: () => {
+      if (seekAtLiveEdge) return "";
+      const position = clampCatchupStartTime(mseToWallClock(playbackClock.get(), streamStartTime));
+      const range = castRange(position, currentVideoProgram?.end);
+      setCastWindow(range);
+      resetCurrentVideoTime();
+      setStreamStartTime(position);
+      return range;
+    },
     sourcePath: activeSource ? getCastSourcePath(activeSource.url) : null,
     ready: metadata !== null && currentChannel !== null,
     onRemoteSource: handleRemoteCastSource,
   });
   const isCasting = cast.target !== null;
-  isCastingRef.current = isCasting;
 
   // Save last played channel when in live mode
   useEffect(() => {
@@ -378,9 +392,6 @@ function PlayerPage() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [metadata, currentChannel, selectChannel]);
-
-  // Programme at the current playback position (stream start + media clock)
-  const currentVideoProgram = useCurrentVideoProgram(playbackClock, currentEpgChannelId, epgData, streamStartTime);
 
   const handleLocaleChange = useCallback(
     (nextLocale: Locale) => {
@@ -561,10 +572,8 @@ function PlayerPage() {
     }
   }, []);
 
-  // The device plays live, and its controls need no fullscreen
+  // Show the guide while the TV plays, preserving the selected programme.
   const enterCastMode = useEffectEvent(() => {
-    setSeekAtLiveEdge(true);
-    setStreamStartTime(new Date());
     if (isFullscreen) void handleFullscreenToggle();
     else setShowSidebar(true);
   });
@@ -659,6 +668,8 @@ function PlayerPage() {
             {isCasting ? (
               <CastPanel
                 cast={cast}
+                catchupTitle={seekAtLiveEdge ? null : currentVideoProgram?.title || t("catchup")}
+                onGoLive={() => handleVideoSeek(new Date(), true)}
                 channel={currentChannel}
                 locale={locale}
                 activeSourceIndex={activeSourceIndex}
