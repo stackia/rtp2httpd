@@ -94,6 +94,8 @@ Make sure that the playlist contains MPEG-TS sources. With `external-m3u`, the d
 
 Open the same channel in a player such as VLC first. If it plays on the computer but not on the TV, the TV most likely does not support the video or audio codec of the channel.
 
+If the TV receives a 503, the actual content of an HTTP live source may be unsuitable. rtp2httpd follows `http://` redirects of HTTP live sources on behalf of the TV (up to 5 times), but it does not support redirects to other protocols such as `rtsp://`, or live sources that return M3U8 although the URL does not show it. For redirects to `https://`, the address is passed to the TV unchanged, and playback depends on the TV.
+
 ### The Device Appears Twice or Its Identity Changed
 
 By default, the device identity is derived from the machine-id of the system (or the MAC address of a network interface if there is none) and the first listening port. If it changes along with the environment, for example when a container is recreated, you can pin it:
