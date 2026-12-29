@@ -198,8 +198,8 @@
     "default": 0,
     "attrname": "RTP2HTTPD_HDHOMERUN",
     "label": {
-      "en": "HDHomeRun tuner (0=off 1=on, manual setup)",
-      "zh": "HDHomeRun 调谐器（0=关闭 1=开启，手动添加）"
+      "en": "HDHomeRun emulation (0=off 1=on, manual setup)",
+      "zh": "HDHomeRun 模拟（0=关闭 1=开启，手动添加）"
     },
     "required": true,
     "scope": "config",

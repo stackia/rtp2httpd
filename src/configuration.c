@@ -854,7 +854,7 @@ static void usage(FILE *f, char *progname) {
           "(default: disabled)\n"
           "\t-O --cors-allow-origin <origin>  Set Access-Control-Allow-Origin header "
           "(default: disabled)\n"
-          "\t   --hdhomerun         Emulate an HDHomeRun tuner for Plex and similar "
+          "\t   --hdhomerun         Enable HDHomeRun emulation for Plex and similar apps "
           "(default: off)\n"
           "\t   --dlna-dms          Offer the channels as a DLNA media server "
           "(default: off; always off with r2h-token)\n"

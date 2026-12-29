@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /**
- * Emulation of an HDHomeRun network tuner, for Plex and other DVR software.
+ * HDHomeRun emulation for Plex and other DVR software.
  *
  * The HTTP API lives in the root of the app path, where clients expect it:
  * discover.json, lineup.json, lineup_status.json, lineup.post, device.xml and

@@ -943,7 +943,7 @@ return view.extend({
       "hdhomerun",
       _("HDHomeRun Emulation"),
       _(
-        "Emulate an HDHomeRun tuner, so that Plex and similar software can watch and record the channels."
+        "Emulate the HDHomeRun protocol so you can watch and record live TV in Plex and similar apps."
       )
     );
     o.default = "0";
@@ -955,7 +955,7 @@ return view.extend({
       "dlna_dms",
       _("DLNA Media Server"),
       _(
-        "Offer the channels to TVs and players as a DLNA media server. Disabled automatically while R2H Token is set."
+        "Share channels with DLNA players on the local network. Disabled automatically while R2H Token is set."
       )
     );
     o.default = "0";
@@ -965,9 +965,9 @@ return view.extend({
       "devices",
       form.Flag,
       "dlna_dmc",
-      _("Cast to DLNA TVs"),
+      _("DLNA Casting"),
       _(
-        "Allow casting from the built-in player to DLNA TVs."
+        "Allow DLNA casting from the built-in player."
       )
     );
     o.default = "0";
@@ -992,7 +992,7 @@ return view.extend({
       "lan_device_name",
       _("Device Name"),
       _(
-        "Name shown in the device lists of Plex and TVs."
+        "Name shown in Plex and DLNA players."
       )
     );
     o.placeholder = "rtp2httpd";

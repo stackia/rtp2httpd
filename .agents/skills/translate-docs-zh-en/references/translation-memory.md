@@ -19,6 +19,9 @@
 - 时移回看 -> time-shifted playback / time-shift / catch-up
 - 媒体直链 -> media link / direct media URL
 - 电子节目单 -> EPG (Electronic Program Guide)
+- DLNA 投屏 -> DLNA casting (DLNA Casting in titles)
+- DLNA 媒体服务器 -> DLNA media server (DLNA Media Server in titles)
+- HDHomeRun 模拟 -> HDHomeRun emulation (HDHomeRun Emulation in titles)
 - 频道 -> channel
 - 线路/源 -> source
 - 播放列表 -> playlist

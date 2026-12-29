@@ -29,9 +29,9 @@ rtp2httpd 是一个 IPTV 转发服务器，支持将组播 RTP/UDP、RTSP 转换
 
 ### 🏠 局域网设备接入
 
-- **HDHomeRun 模拟**：在 Plex、Emby、Jellyfin 等客户端中[手动添加网络调谐器](docs/guide/hdhomerun.md)，收看和录制直播频道
-- **DLNA 媒体服务器**：不支持导入 M3U 的电视和播放器也能[浏览并播放频道](docs/guide/dlna-server.md)
-- **投屏到电视**：在手机浏览器中选择直播频道或回看节目，[投屏到 DLNA 电视](docs/guide/dlna-cast.md)播放
+- **HDHomeRun 模拟**：在 Plex、Emby、Jellyfin 等客户端中[手动添加设备](docs/guide/hdhomerun.md)，收看和录制直播频道
+- **DLNA 媒体服务器**：在支持 DLNA 的播放器中[按分组浏览和播放直播频道](docs/guide/dlna-server.md)，无需导入 M3U 播放列表
+- **DLNA 投屏**：在内置 Web 播放器中选择直播频道或回看节目，[投到局域网内的 DLNA 接收设备](docs/guide/dlna-cast.md)
 
 ### ⚡ FCC 快速换台技术
 

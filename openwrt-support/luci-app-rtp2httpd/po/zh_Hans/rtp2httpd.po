@@ -480,13 +480,13 @@ msgstr "Plex 与 DLNA"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:944
 msgid "HDHomeRun Emulation"
-msgstr "模拟 HDHomeRun"
+msgstr "HDHomeRun 模拟"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:946
 msgid ""
-"Emulate an HDHomeRun tuner, so that Plex and similar software can watch and "
-"record the channels."
-msgstr "模拟 HDHomeRun 调谐器，供 Plex 等软件观看和录制频道。"
+"Emulate the HDHomeRun protocol so you can watch and record live TV in "
+"Plex and similar apps."
+msgstr "模拟 HDHomeRun 协议，方便你在 Plex 等应用中收看和录制直播节目。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:968
 msgid "DLNA Media Server"
@@ -494,17 +494,17 @@ msgstr "DLNA 媒体服务器"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:970
 msgid ""
-"Offer the channels to TVs and players as a DLNA media server. Disabled "
+"Share channels with DLNA players on the local network. Disabled "
 "automatically while R2H Token is set."
-msgstr "作为 DLNA 媒体服务器向电视和播放器提供频道。设置了 R2H Token 时自动停用。"
+msgstr "向局域网内的 DLNA 播放器共享频道。设置了 R2H Token 时自动停用。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:980
-msgid "Cast to DLNA TVs"
-msgstr "投屏到 DLNA 电视"
+msgid "DLNA Casting"
+msgstr "DLNA 投屏"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:982
-msgid "Allow casting from the built-in player to DLNA TVs."
-msgstr "允许从内置播放器投屏到 DLNA 电视。"
+msgid "Allow DLNA casting from the built-in player."
+msgstr "允许从内置播放器发起 DLNA 投屏。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:992
 msgid "LAN Interface"
@@ -521,8 +521,8 @@ msgid "Device Name"
 msgstr "设备名称"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1007
-msgid "Name shown in the device lists of Plex and TVs."
-msgstr "在 Plex 和电视的设备列表中显示的名称。"
+msgid "Name shown in Plex and DLNA players."
+msgstr "在 Plex 和 DLNA 播放器中显示的名称。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1017
 msgid "Device ID Seed"

@@ -9,7 +9,7 @@ rtp2httpd includes a modern web-based player that allows you to watch configured
 - **Time-Shifted Playback**: Supports EPG (Electronic Program Guide) and time-shifted playback (requires catchup source)
 - **Fast Startup**: Achieves millisecond-level channel switching with FCC
 - **Seamless Channel Switching**: Preloads the new stream when switching channels to reduce black screens
-- **Cast to TV**: Cast live channels and catch-up programmes to a DLNA TV on your local network. See [Cast to TV](./dlna-cast.md)
+- **[DLNA Casting](./dlna-cast.md)**: Cast live channels and catch-up programmes to a DLNA receiver on your local network
 - **Responsive Design**: UI adapts to both desktop and mobile devices
 - **PWA Support**: Can be added to the home screen on phones, tablets, desktops, or LG webOS TVs for app-like quick access
 - **Zero Overhead**: Pure web frontend implementation with virtually no resource overhead on rtp2httpd (no decoding/transcoding overhead)
@@ -225,5 +225,5 @@ Example: `{utc:YmdHMS}` → `20250115103045`
 
 - [M3U Playlist Integration](/en/guide/m3u-integration): M3U configuration and source labels
 - [FCC Fast Channel Change Setup](/en/guide/fcc-setup): Enable millisecond-level channel switching
-- [Cast to TV](./dlna-cast.md): Select channels on your phone and watch them on a DLNA TV
+- [DLNA Casting](./dlna-cast.md): Choose a channel in the web player and watch it on a DLNA receiver
 - [Configuration Reference](/en/reference/configuration): Player-related configuration parameters

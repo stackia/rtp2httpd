@@ -123,7 +123,7 @@ typedef struct {
                                   (NULL=use default) */
 
   /* Features for devices in the LAN */
-  int hdhomerun;         /* Emulate an HDHomeRun tuner over HTTP (0=no, 1=yes) */
+  int hdhomerun;         /* Emulate the HDHomeRun HTTP API (0=no, 1=yes) */
   int dlna_dms;          /* DLNA media server with the channel list (0=no, 1=yes) */
   int dlna_dmc;          /* Cast from the web player to DLNA renderers (0=no, 1=yes) */
   char *lan_interface;   /* Comma-separated LAN interfaces (NULL=auto) */

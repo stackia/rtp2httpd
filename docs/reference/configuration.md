@@ -106,9 +106,9 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 
 ### 局域网设备
 
-- `--hdhomerun` - 模拟 HDHomeRun 网络调谐器 (默认: 关闭)，详见 [HDHomeRun 模拟](../guide/hdhomerun.md)
+- `--hdhomerun` - 启用 HDHomeRun 模拟 (默认: 关闭)，详见 [HDHomeRun 模拟](../guide/hdhomerun.md)
 - `--dlna-dms` - 作为 DLNA 媒体服务器提供频道列表 (默认: 关闭；设置了 r2h-token 时自动停用)，详见 [DLNA 媒体服务器](../guide/dlna-server.md)
-- `--dlna-dmc` - 允许从内置播放器投屏到 DLNA 电视 (默认: 关闭)，详见 [投屏到电视](../guide/dlna-cast.md)
+- `--dlna-dmc` - 允许从内置播放器发起 DLNA 投屏 (默认: 关闭)，详见 [DLNA 投屏](../guide/dlna-cast.md)
 - `--lan-interface <接口[,接口]>` - 以上功能使用的局域网接口 (默认: 自动选择)
 - `--lan-device-name <名称>` - 在设备列表中显示的名称 (默认: rtp2httpd)
 - `--lan-device-id <文本>` - 用于派生设备标识的文本 (默认: 根据本机信息派生)
@@ -246,14 +246,14 @@ rtsp-user-agent = rtp2httpd/custom
 # 格式: host:port 或 host（默认端口 3478）
 rtsp-stun-server = stun.miwifi.com
 
-# 模拟 HDHomeRun 网络调谐器（默认: no）
+# 启用 HDHomeRun 模拟（默认: no）
 hdhomerun = no
 
 # 作为 DLNA 媒体服务器提供频道列表（默认: no）
 # 设置了 r2h-token 时自动停用，移除后恢复
 dlna-dms = no
 
-# 允许从内置播放器投屏到 DLNA 电视（默认: no）
+# 允许从内置播放器发起 DLNA 投屏（默认: no）
 dlna-dmc = no
 
 # HDHomeRun 和 DLNA 使用的局域网接口，多个接口用逗号分隔（默认: 自动选择）

@@ -106,9 +106,9 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 
 ### LAN Devices
 
-- `--hdhomerun` - Emulate an HDHomeRun network tuner (default: disabled). See [HDHomeRun Emulation](../guide/hdhomerun.md)
+- `--hdhomerun` - Enable HDHomeRun emulation (default: disabled). See [HDHomeRun Emulation](../guide/hdhomerun.md)
 - `--dlna-dms` - Offer the channel list as a DLNA media server (default: disabled; always disabled while r2h-token is set). See [DLNA Media Server](../guide/dlna-server.md)
-- `--dlna-dmc` - Allow casting from the built-in player to DLNA TVs (default: disabled). See [Cast to TV](../guide/dlna-cast.md)
+- `--dlna-dmc` - Allow DLNA casting from the built-in player (default: disabled). See [DLNA Casting](../guide/dlna-cast.md)
 - `--lan-interface <interface[,interface]>` - LAN interfaces used by the features above (default: automatic)
 - `--lan-device-name <name>` - Name shown in device lists (default: rtp2httpd)
 - `--lan-device-id <text>` - Text to derive the device identifiers from (default: derived from the machine)
@@ -248,14 +248,14 @@ rtsp-user-agent = rtp2httpd/custom
 # Format: host:port or host (default port: 3478)
 rtsp-stun-server = stun.miwifi.com
 
-# Emulate an HDHomeRun network tuner (default: no)
+# Enable HDHomeRun emulation (default: no)
 hdhomerun = no
 
 # Offer the channel list as a DLNA media server (default: no)
 # Disabled automatically while r2h-token is set, even if enabled here
 dlna-dms = no
 
-# Allow casting from the built-in player to DLNA TVs (default: no)
+# Allow DLNA casting from the built-in player (default: no)
 dlna-dmc = no
 
 # LAN interfaces used by HDHomeRun and DLNA, separated by commas (default: automatic)

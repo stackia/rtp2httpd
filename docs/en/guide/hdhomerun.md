@@ -1,6 +1,6 @@
 # HDHomeRun Emulation
 
-rtp2httpd can emulate an HDHomeRun network tuner for clients such as Plex, Emby, and Jellyfin. You can watch live TV through the tuner and record programmes using your client's recording features.
+rtp2httpd can emulate the HDHomeRun protocol. With emulation enabled, you can watch live TV in clients such as Plex, Emby, and Jellyfin and use their built-in recording features to save programmes.
 
 **If your client supports M3U, we recommend using the [M3U playlist](./m3u-integration.md) first.** Add `http://server:5140/playlist.m3u` directly to your client. You can leave HDHomeRun emulation disabled.
 
@@ -18,9 +18,9 @@ hdhomerun = yes
 
 It works if `http://server:5140/discover.json` shows the device information in a browser and `/lineup.json` shows the channel list.
 
-## Adding a Tuner Manually
+## Adding a Device Manually
 
-You must add the emulated tuner manually. If you have set `r2h-token`, use [an address with a dedicated key](#using-it-with-authentication).
+You must add the emulated device manually. If you have set `r2h-token`, use [an address with a dedicated key](#using-it-with-authentication).
 
 1. In your client's live TV settings, add a tuner and select HDHomeRun as the type
 2. Enter `http://server:5140` as the device address. If the client accepts only a host and port, enter `server:5140`
@@ -31,11 +31,11 @@ If `app-path-prefix` is set, both the device address and the guide address need 
 
 The guide comes from `x-tvg-url` in the M3U header. Without it, `/epg.xml` is not available and you need to choose another guide source in your client.
 
-rtp2httpd reports `maxclients` as the number of tuners. All clients share this connection limit. Consider raising it if other players are used at the same time.
+rtp2httpd reports `maxclients` as the number of tuners (`TunerCount`). All clients share this connection limit. Consider raising it if other players are used at the same time.
 
 ## Channel List Rules
 
-- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are sources of the same channel. The tuner uses the first MPEG-TS source
+- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are sources of the same channel. rtp2httpd uses the first MPEG-TS source
 - **Catch-up**: `catchup-source` never appears as a channel
 - **Channel numbers**: `tvg-chno` takes precedence and may look like `5` or `5.1`. Channels without a number get the unused integers starting from 1, in playlist order
 - **Number conflicts**: If several channels have the same `tvg-chno`, the first one keeps it. The others are assigned new numbers, and a warning is logged
@@ -52,7 +52,7 @@ rtp2httpd updates the channel list as soon as the configuration reloads or the e
 
 ## Device Identity
 
-Clients can identify the tuner by its `DeviceID`. By default it is derived from the machine-id of the system (or the MAC address of a network interface if there is none) and the first listening port. It survives restarts, and instances on different ports of the same machine do not conflict.
+Clients can identify the emulated device by its `DeviceID`. By default it is derived from the machine-id of the system (or the MAC address of a network interface if there is none) and the first listening port. It survives restarts, and instances on different ports of the same machine do not conflict.
 
 If the identity changes along with the environment, for example when a Docker container with a bridge network is recreated, you can pin it:
 
@@ -66,7 +66,7 @@ lan-device-name = Living room IPTV
 
 ## Using It with Authentication
 
-When you set `r2h-token`, the tuner endpoints also require authentication. If your client accepts a path in the device address, you can use a dedicated key.
+When you set `r2h-token`, the HDHomeRun endpoints also require authentication. If your client accepts a path in the device address, you can use a dedicated key.
 
 1. Open `http://server:5140/discover.json?r2h-token=your-token` in a browser
 2. Find `BaseURL` in the response, which looks like `http://server:5140/hdhomerun/<key>`
