@@ -115,6 +115,12 @@ void connection_handle_read(connection_t *c);
 void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr);
 
 /**
+ * Serve the cached EPG.
+ * @param requested_gz 1 for the .gz file, 0 for XML
+ */
+void connection_serve_epg(connection_t *c, int requested_gz);
+
+/**
  * Handle write event on client connection
  * @param c Connection
  */
@@ -184,6 +190,9 @@ int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_
 /* Backing capacity currently queued, including shared multicast batches.
  * Partial sends retain the entire backing buffer until the entry is removed. */
 static inline size_t connection_queue_bytes(const connection_t *c) { return c->send_queue.memory_bytes; }
+
+/** Bytes that can still be queued under the current queue limit. */
+size_t connection_queue_available(const connection_t *c);
 
 /**
  * Returns true when the client send queue has reached the HWM and upstream

@@ -329,6 +329,12 @@ static inline size_t connection_compute_queue_limit(const connection_t *c) {
   return connection_compute_limit_bytes(in.pool, in.fair_bytes, burst_factor);
 }
 
+size_t connection_queue_available(const connection_t *c) {
+  size_t limit = connection_compute_queue_limit(c);
+  size_t queued = connection_queue_bytes(c);
+  return queued < limit ? limit - queued : 0;
+}
+
 static size_t connection_update_queue_limit(connection_t *c, int64_t now_ms) {
   queue_limit_inputs_t in;
   connection_prepare_queue_limit_inputs(&in);
@@ -861,7 +867,7 @@ static void handle_playlist_request(connection_t *c) {
 /* Handle /epg.xml or /epg.xml.gz request - serve cached EPG data
  * requested_gz: 1 if client requested .gz version, 0 for .xml version
  */
-static void handle_epg_request(connection_t *c, int requested_gz) {
+void connection_serve_epg(connection_t *c, int requested_gz) {
   /* Get EPG cache */
   epg_cache_t *epg = epg_get_cache();
 
@@ -993,11 +999,11 @@ static int route_builtin(connection_t *c, const char *path, size_t path_len) {
     return 1;
   }
   if (path_equals(path, path_len, "epg.xml.gz")) {
-    handle_epg_request(c, 1);
+    connection_serve_epg(c, 1);
     return 1;
   }
   if (path_equals(path, path_len, "epg.xml")) {
-    handle_epg_request(c, 0);
+    connection_serve_epg(c, 0);
     return 1;
   }
 

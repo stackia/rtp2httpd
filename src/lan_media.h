@@ -10,7 +10,7 @@
  * configured the form is "live/<id>/<ticket>.ts"; the ticket opens this ID only
  * and is void after a restart or a change of the token.
  *
- * The endpoint exists while HDHomeRun, DMS or DMC is enabled.
+ * The endpoint exists while HDHomeRun, DMS or DMC is in effect.
  */
 
 /** Large enough for any URL built by lan_media_build_url() */

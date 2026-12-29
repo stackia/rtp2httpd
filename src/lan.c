@@ -136,6 +136,8 @@ int lan_find_interface(struct in_addr peer, lan_interface_t *out) {
   return -1;
 }
 
+int lan_token_required(void) { return config.r2h_token && config.r2h_token[0] != '\0'; }
+
 int lan_build_base_url(struct in_addr local, char *out, size_t out_size) {
   const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
   char ip[INET_ADDRSTRLEN];
@@ -275,7 +277,7 @@ void lan_device_hash(const char *role, uint8_t out[16]) {
   }
 
   md5Init(&ctx);
-  md5Update(&ctx, (uint8_t *)(uintptr_t) "rtp2httpd-device", sizeof("rtp2httpd-device"));
+  md5Update(&ctx, (uint8_t *)(uintptr_t)"rtp2httpd-device", sizeof("rtp2httpd-device"));
   md5Update(&ctx, (uint8_t *)(uintptr_t)role, strlen(role) + 1);
   md5Update(&ctx, (uint8_t *)seed, strlen(seed));
   md5Finalize(&ctx);

@@ -13,6 +13,7 @@ Sub-modules:
     r2h_process - R2HProcess server wrapper
     mock_rtsp   - MockRTSPServer / MockRTSPServerUDP
     mock_http   - MockHTTPUpstream
+    upnp        - UPnP control point: SSDP, SOAP and events
     mock_dmr    - MockDMR, a DLNA renderer that plays from the server
 """
 
@@ -67,15 +68,42 @@ from .ports import (
 from .r2h_process import R2HProcess, make_m3u_rtsp_config
 from .rtp import TS_NULL_PACKET, ZX_HEADER, MulticastSender, make_rtp_packet
 from .rtp_fec import make_fec_packets
+from .upnp import (
+    CONNECTION_MANAGER,
+    CONTENT_DIRECTORY,
+    MEDIA_SERVER,
+    NAMESPACES,
+    SSDP_ADDRESS,
+    BrowseResult,
+    EventReceiver,
+    SOAPError,
+    SSDPMessage,
+    SSDPMonitor,
+    UPnPDevice,
+    http_exchange,
+    is_container,
+    soap_envelope,
+    ssdp_search,
+    ssdp_socket,
+    subscribe,
+    title,
+)
 
 __all__ = [
     "BINARY_PATH",
+    "CONNECTION_MANAGER",
+    "CONTENT_DIRECTORY",
     "FIXTURES_DIR",
     "LOOPBACK_IF",
     "MCAST_ADDR",
+    "MEDIA_SERVER",
+    "NAMESPACES",
     "PROJECT_ROOT",
+    "SSDP_ADDRESS",
     "TS_NULL_PACKET",
     "ZX_HEADER",
+    "BrowseResult",
+    "EventReceiver",
     "MockDMR",
     "MockFCCServer",
     "MockHTTPUpstream",
@@ -89,6 +117,10 @@ __all__ = [
     "MockSTUNServer",
     "MulticastSender",
     "R2HProcess",
+    "SOAPError",
+    "SSDPMessage",
+    "SSDPMonitor",
+    "UPnPDevice",
     "assert_etag_cache_behavior",
     "assert_head_matches_get",
     "build_config",
@@ -101,15 +133,22 @@ __all__ = [
     "get_header",
     "get_status_payload",
     "get_upstream_path",
+    "http_exchange",
     "http_get",
     "http_request",
     "ipv6_loopback_available",
+    "is_container",
     "make_fec_packets",
     "make_m3u_rtsp_config",
     "make_rtp_packet",
     "raw_http_request",
     "run_native_test",
+    "soap_envelope",
+    "ssdp_search",
+    "ssdp_socket",
     "stream_get",
+    "subscribe",
+    "title",
     "unix_http_get",
     "unix_http_request",
     "wait_for_http_body",

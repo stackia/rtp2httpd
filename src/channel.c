@@ -86,7 +86,7 @@ static int normalize_number(const char *value, char *out, size_t out_size) {
 /* Judge the container by the file extension; without a known one, IPTV sources
  * are MPEG-TS. */
 static int url_is_mpegts(const char *url) {
-  static const char *const other[] = {".m3u8", ".m3u", ".mpd", ".flv",  ".mp4", ".m4s", ".mkv",
+  static const char *const other[] = {".m3u8", ".m3u", ".mpd", ".flv", ".mp4", ".m4s", ".mkv",
                                       ".webm", ".ism", ".mp3", ".aac", ".m4a", ".mov"};
   size_t len = strcspn(url, "?#$");
 
@@ -231,8 +231,8 @@ static int compare_numbers(const void *a, const void *b, void *udata) {
 /* tvg-chno wins, the first channel keeping a number several ask for. The others
  * get the lowest free integers in playlist order. */
 static void assign_numbers(void) {
-  struct hashmap *used = hashmap_new(sizeof(const char *), channel_index.count, 0, 0, hash_number, compare_numbers, NULL,
-                                     NULL);
+  struct hashmap *used =
+      hashmap_new(sizeof(const char *), channel_index.count, 0, 0, hash_number, compare_numbers, NULL, NULL);
   unsigned next = 1;
 
   if (!used) {

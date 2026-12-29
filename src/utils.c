@@ -603,9 +603,7 @@ int sockaddr_format_ip(const struct sockaddr *sa, char *buf, size_t size) {
 }
 
 char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto) {
-  const char *host = NULL;
-  const char *proto = "http";
-  char *base_url = NULL;
+  char *base_url;
 
   if (config.use_relative_path_in_m3u) {
     const char *prefix = (config.app_path_prefix && config.app_path_prefix[0] != '\0') ? config.app_path_prefix : "";
@@ -620,6 +618,14 @@ char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host
     snprintf(base_url, url_len, "%s/", prefix);
     return base_url;
   }
+
+  return build_absolute_base_url(host_header, x_forwarded_host, x_forwarded_proto);
+}
+
+char *build_absolute_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto) {
+  const char *host = NULL;
+  const char *proto = "http";
+  char *base_url = NULL;
 
   /* Extract protocol from config.hostname if configured */
   char config_protocol[16] = {0};

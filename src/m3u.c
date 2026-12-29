@@ -26,7 +26,7 @@
 
 /* The #EXTINF entry being parsed */
 typedef struct {
-  char line[MAX_M3U_LINE]; /* Original #EXTINF line */
+  char line[MAX_M3U_LINE];     /* Original #EXTINF line */
   char name[MAX_SERVICE_NAME]; /* Service name: group and channel name */
   char channel_name[MAX_SERVICE_NAME];
   char catchup_source[MAX_URL_LENGTH]; /* Empty if absent */
@@ -913,8 +913,8 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
     char *value;
     size_t size;
   } attributes[] = {
-      {"group-title", group, sizeof(group)},     {"tvg-logo", logo, sizeof(logo)},
-      {"tvg-id", tvg_id, sizeof(tvg_id)},        {"tvg-name", tvg_name, sizeof(tvg_name)},
+      {"group-title", group, sizeof(group)},    {"tvg-logo", logo, sizeof(logo)},
+      {"tvg-id", tvg_id, sizeof(tvg_id)},       {"tvg-name", tvg_name, sizeof(tvg_name)},
       {"tvg-chno", tvg_chno, sizeof(tvg_chno)},
   };
 

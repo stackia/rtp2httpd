@@ -104,6 +104,16 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
   - 格式：`host:port` 或 `host`（默认端口 3478）
   - 示例：`stun.miwifi.com` 或 `stun.miwifi.com:3478`
 
+### 局域网设备
+
+- `--hdhomerun` - 模拟 HDHomeRun 调谐器，供 Plex 等软件接入 (默认: 关闭)，详见 [接入 Plex](../guide/hdhomerun.md)
+- `--hdhomerun-discovery` - 允许局域网内的软件自动发现 HDHomeRun 设备 (默认: 关闭；设置了 r2h-token 时自动停用)
+- `--dlna-dms` - 作为 DLNA 媒体服务器提供频道列表 (默认: 关闭；设置了 r2h-token 时自动停用)，详见 [DLNA 媒体服务器](../guide/dlna-server.md)
+- `--dlna-dmc` - 允许从内置播放器投屏到 DLNA 电视 (默认: 关闭)，详见 [投屏到电视](../guide/dlna-cast.md)
+- `--lan-interface <接口[,接口]>` - 以上功能使用的局域网接口 (默认: 自动选择)
+- `--lan-device-name <名称>` - 在设备列表中显示的名称 (默认: rtp2httpd)
+- `--lan-device-id <文本>` - 用于派生设备标识的文本 (默认: 根据本机信息派生)
+
 ### 其他
 
 - `-S, --video-snapshot` - 启用视频快照功能 (默认: 关闭)
@@ -236,6 +246,31 @@ rtsp-user-agent = rtp2httpd/custom
 # 当 RTSP 服务器仅支持 UDP 传输且客户端位于 NAT 后时，可尝试使用 STUN 进行 NAT 穿透（不保证成功）
 # 格式: host:port 或 host（默认端口 3478）
 rtsp-stun-server = stun.miwifi.com
+
+# 模拟 HDHomeRun 调谐器，供 Plex 等软件接入（默认: no）
+hdhomerun = no
+
+# 允许局域网内的软件自动发现 HDHomeRun 设备（默认: no）
+# 设置了 r2h-token 时自动停用，移除后恢复
+hdhomerun-discovery = no
+
+# 作为 DLNA 媒体服务器提供频道列表（默认: no）
+# 设置了 r2h-token 时自动停用，移除后恢复
+dlna-dms = no
+
+# 允许从内置播放器投屏到 DLNA 电视（默认: no）
+dlna-dmc = no
+
+# HDHomeRun 和 DLNA 使用的局域网接口，多个接口用逗号分隔（默认: 自动选择）
+# 自动选择时使用所有带有私有 IPv4 地址的接口，并排除 upstream-interface 系列选项指定的接口
+;lan-interface = br-lan
+
+# 在 Plex、电视等设备列表中显示的名称（默认: rtp2httpd）
+;lan-device-name = 客厅 IPTV
+
+# 用于派生设备标识的任意文本（默认: 根据本机信息和监听端口派生）
+# 设备标识会随环境变化时设置，例如使用 bridge 网络的 Docker 容器
+;lan-device-id = living-room
 
 # CORS 跨域请求配置（默认: 禁用）
 # 设置后启用 CORS
