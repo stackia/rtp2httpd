@@ -58,7 +58,7 @@ features:
       </div>
       <aside class="demo-callout">
         <span class="demo-callout__label">Tip</span>
-        <p>Fast channel change requires using IPTV-optimized players, such as <a href="https://github.com/mytv-android/mytv-android" target="_blank" rel="noreferrer">mytv-android</a> / <a href="https://tivimate.com" target="_blank" rel="noreferrer">TiviMate</a> / <a href="https://apps.apple.com/us/app/cloud-stream-iptv-player/id1138002135" target="_blank" rel="noreferrer">Cloud Stream</a> / built-in web player. The player in the video is mytv-android.</p>
+        <p>Fast channel change requires using IPTV-optimized players, such as <a href="https://github.com/mytv-android/mytv-android" target="_blank" rel="noreferrer">mytv-android</a> / <a href="https://tivimate.com" target="_blank" rel="noreferrer">TiviMate</a> / <a href="https://apps.apple.com/cn/app/aptv/id1630403500" target="_blank" rel="noreferrer">APTV</a> / built-in web player. The player in the video is mytv-android.</p>
         <p>Some common general-purpose players (such as PotPlayer / IINA) are not optimized for startup speed and will not show significant improvement.</p>
       </aside>
     </article>

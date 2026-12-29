@@ -70,7 +70,7 @@ rtp2httpd 是一个 IPTV 转发服务器，支持将组播 RTP/UDP、RTSP 转换
 https://github.com/user-attachments/assets/ca1a332f-d6e7-4a1e-be88-92bef67758b3
 
 > [!TIP]
-> 快速换台需要使用针对 IPTV 优化的播放器，例如 [mytv-android](https://github.com/mytv-android/mytv-android) / [TiviMate](https://tivimate.com) / [Cloud Stream](https://apps.apple.com/us/app/cloud-stream-iptv-player/id1138002135) 等（视频中的播放器是 mytv-android）。
+> 快速换台需要使用针对 IPTV 优化的播放器，例如 [mytv-android](https://github.com/mytv-android/mytv-android) / [TiviMate](https://tivimate.com) / [APTV](https://apps.apple.com/cn/app/aptv/id1630403500) 等（视频中的播放器是 mytv-android）。
 > 常见普通播放器，例如 PotPlayer / IINA 等，没有专门优化起播速度，FCC 效果不明显。
 
 ### 内置播放器
