@@ -25,12 +25,12 @@ Casting does not depend on the DLNA media server (`dlna-dms`). You can enable ju
 2. Choose a TV from the list. The web page stops local playback and shows the casting status instead
 3. While casting, select another channel or source in the channel list, and the TV follows
 
-| Action | Effect |
-| --- | --- |
-| Stop casting | The TV stops playing, and the web page stays idle |
-| Play here | The TV stops playing, and playback returns to the web page |
-| Click the device name | Switches to another TV, and the previous one stops playing |
-| Close the web page | The TV keeps playing, and the casting status is restored when you open the page again |
+| Action                | Effect                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------- |
+| Stop casting          | The TV stops playing, and the web page stays idle                                     |
+| Play here             | The TV stops playing, and playback returns to the web page                            |
+| Click the device name | Switches to another TV, and the previous one stops playing                            |
+| Close the web page    | The TV keeps playing, and the casting status is restored when you open the page again |
 
 Several web pages can control the same TV. The latest action wins, and the other pages follow it. The TV takes up one client connection, which counts towards `maxclients`.
 
