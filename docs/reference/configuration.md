@@ -106,7 +106,7 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 
 ### 局域网设备
 
-- `--hdhomerun` - 模拟 HDHomeRun 调谐器，供 Plex 等软件接入 (默认: 关闭)，详见 [接入 Plex](../guide/hdhomerun.md)
+- `--hdhomerun` - 模拟 HDHomeRun 网络调谐器 (默认: 关闭)，详见 [HDHomeRun 模拟](../guide/hdhomerun.md)
 - `--dlna-dms` - 作为 DLNA 媒体服务器提供频道列表 (默认: 关闭；设置了 r2h-token 时自动停用)，详见 [DLNA 媒体服务器](../guide/dlna-server.md)
 - `--dlna-dmc` - 允许从内置播放器投屏到 DLNA 电视 (默认: 关闭)，详见 [投屏到电视](../guide/dlna-cast.md)
 - `--lan-interface <接口[,接口]>` - 以上功能使用的局域网接口 (默认: 自动选择)
@@ -246,7 +246,7 @@ rtsp-user-agent = rtp2httpd/custom
 # 格式: host:port 或 host（默认端口 3478）
 rtsp-stun-server = stun.miwifi.com
 
-# 模拟 HDHomeRun 调谐器，供 Plex 等软件接入（默认: no）
+# 模拟 HDHomeRun 网络调谐器（默认: no）
 hdhomerun = no
 
 # 作为 DLNA 媒体服务器提供频道列表（默认: no）
@@ -260,7 +260,7 @@ dlna-dmc = no
 # 自动选择时使用所有带有私有 IPv4 地址的接口，并排除 upstream-interface 系列选项指定的接口
 ;lan-interface = br-lan
 
-# 在 Plex、电视等设备列表中显示的名称（默认: rtp2httpd）
+# 在客户端设备列表中显示的名称（默认: rtp2httpd）
 ;lan-device-name = 客厅 IPTV
 
 # 用于派生设备标识的任意文本（默认: 根据本机信息和监听端口派生）

@@ -106,7 +106,7 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 
 ### LAN Devices
 
-- `--hdhomerun` - Emulate an HDHomeRun tuner for Plex and similar software (default: disabled). See [Plex Integration](../guide/hdhomerun.md)
+- `--hdhomerun` - Emulate an HDHomeRun network tuner (default: disabled). See [HDHomeRun Emulation](../guide/hdhomerun.md)
 - `--dlna-dms` - Offer the channel list as a DLNA media server (default: disabled; always disabled while r2h-token is set). See [DLNA Media Server](../guide/dlna-server.md)
 - `--dlna-dmc` - Allow casting from the built-in player to DLNA TVs (default: disabled). See [Cast to TV](../guide/dlna-cast.md)
 - `--lan-interface <interface[,interface]>` - LAN interfaces used by the features above (default: automatic)
@@ -248,7 +248,7 @@ rtsp-user-agent = rtp2httpd/custom
 # Format: host:port or host (default port: 3478)
 rtsp-stun-server = stun.miwifi.com
 
-# Emulate an HDHomeRun tuner for Plex and similar software (default: no)
+# Emulate an HDHomeRun network tuner (default: no)
 hdhomerun = no
 
 # Offer the channel list as a DLNA media server (default: no)
@@ -263,7 +263,7 @@ dlna-dmc = no
 # named by the upstream-interface options
 ;lan-interface = br-lan
 
-# Name shown in the device lists of Plex, TVs, etc. (default: rtp2httpd)
+# Device name shown in client applications (default: rtp2httpd)
 ;lan-device-name = Living room IPTV
 
 # Any text to derive the device identifiers from (default: derived from the machine
