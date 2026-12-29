@@ -101,6 +101,12 @@ load_env_file "$RUNTIME_ENV"
 : "${APP_WEB_LOGIN_URI:=}"
 : "${RTP2HTTPD_HOSTNAME:=}"
 : "${RTP2HTTPD_R2H_TOKEN:=}"
+: "${RTP2HTTPD_HDHOMERUN:=0}"
+: "${RTP2HTTPD_DLNA_DMS:=0}"
+: "${RTP2HTTPD_DLNA_DMC:=0}"
+: "${RTP2HTTPD_LAN_INTERFACE:=}"
+: "${RTP2HTTPD_LAN_DEVICE_NAME:=}"
+: "${RTP2HTTPD_LAN_DEVICE_ID:=}"
 : "${RTP2HTTPD_CORS_ALLOW_ORIGIN:=}"
 : "${RTP2HTTPD_XFF:=0}"
 : "${RTP2HTTPD_USE_RELATIVE_PATH_IN_M3U:=0}"
@@ -174,6 +180,24 @@ if [ -n "$RTP2HTTPD_HOSTNAME" ]; then
 fi
 if [ -n "$RTP2HTTPD_R2H_TOKEN" ]; then
   set -- "$@" --r2h-token "$RTP2HTTPD_R2H_TOKEN"
+fi
+if [ "$RTP2HTTPD_HDHOMERUN" = "1" ]; then
+  set -- "$@" --hdhomerun
+fi
+if [ "$RTP2HTTPD_DLNA_DMS" = "1" ]; then
+  set -- "$@" --dlna-dms
+fi
+if [ "$RTP2HTTPD_DLNA_DMC" = "1" ]; then
+  set -- "$@" --dlna-dmc
+fi
+if [ -n "$RTP2HTTPD_LAN_INTERFACE" ]; then
+  set -- "$@" --lan-interface "$RTP2HTTPD_LAN_INTERFACE"
+fi
+if [ -n "$RTP2HTTPD_LAN_DEVICE_NAME" ]; then
+  set -- "$@" --lan-device-name "$RTP2HTTPD_LAN_DEVICE_NAME"
+fi
+if [ -n "$RTP2HTTPD_LAN_DEVICE_ID" ]; then
+  set -- "$@" --lan-device-id "$RTP2HTTPD_LAN_DEVICE_ID"
 fi
 if [ -n "$RTP2HTTPD_CORS_ALLOW_ORIGIN" ]; then
   set -- "$@" --cors-allow-origin "$RTP2HTTPD_CORS_ALLOW_ORIGIN"
