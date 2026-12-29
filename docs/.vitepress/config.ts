@@ -1,14 +1,21 @@
 import { defineConfig } from "vitepress";
 import llmstxt from "vitepress-plugin-llms";
+import { addSearchToAssets, injectSearchNote, llmsTemplate, siteKey } from "./context7.js";
 
 export default defineConfig({
   vite: {
-    plugins: [llmstxt({ ignoreFiles: ["en/**/*"] })], // Keep only Chinese content (which is source of truth) for LLM
+    // Keep only Chinese content (the source of truth) for LLMs.
+    plugins: [llmstxt({ ignoreFiles: ["en/**/*"], customLLMsTxtTemplate: llmsTemplate })],
   },
 
   title: "rtp2httpd",
   cleanUrls: true,
-  head: [["link", { rel: "icon", href: "/icon.png", type: "image/png" }]],
+  head: [
+    ["link", { rel: "icon", href: "/icon.png", type: "image/png" }],
+    ["meta", { name: "context7-site-verification", content: siteKey }],
+  ],
+  transformHtml: injectSearchNote,
+  buildEnd: addSearchToAssets,
 
   sitemap: {
     hostname: "https://rtp2httpd.com",
