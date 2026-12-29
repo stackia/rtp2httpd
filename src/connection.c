@@ -861,7 +861,7 @@ static void handle_playlist_request(connection_t *c) {
 /* Handle /epg.xml or /epg.xml.gz request - serve cached EPG data
  * requested_gz: 1 if client requested .gz version, 0 for .xml version
  */
-static void handle_epg_request(connection_t *c, int requested_gz) {
+void connection_serve_epg(connection_t *c, int requested_gz) {
   /* Get EPG cache */
   epg_cache_t *epg = epg_get_cache();
 
@@ -993,11 +993,11 @@ static int route_builtin(connection_t *c, const char *path, size_t path_len) {
     return 1;
   }
   if (path_equals(path, path_len, "epg.xml.gz")) {
-    handle_epg_request(c, 1);
+    connection_serve_epg(c, 1);
     return 1;
   }
   if (path_equals(path, path_len, "epg.xml")) {
-    handle_epg_request(c, 0);
+    connection_serve_epg(c, 0);
     return 1;
   }
 

@@ -70,6 +70,7 @@ set(COMMON_SOURCES
   src/lan.c
   src/lan_media.c
   src/lan_services.c
+  src/hdhomerun.c
   src/epg.c
   src/embedded_web.c
   src/utils.c

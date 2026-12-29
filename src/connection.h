@@ -115,6 +115,12 @@ void connection_handle_read(connection_t *c);
 void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr);
 
 /**
+ * Serve the cached EPG.
+ * @param requested_gz 1 for the .gz file, 0 for XML
+ */
+void connection_serve_epg(connection_t *c, int requested_gz);
+
+/**
  * Handle write event on client connection
  * @param c Connection
  */

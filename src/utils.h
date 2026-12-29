@@ -117,6 +117,12 @@ const char *get_upstream_interface_for_http(const char *override);
 char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
 
 /**
+ * Same as build_proxy_base_url(), but never relative: use-relative-path-in-m3u
+ * is meant for playlists only.
+ */
+char *build_absolute_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
+
+/**
  * Get local IP address for FCC packets
  * Uses the configured upstream interface for FCC, or falls back to first
  * non-loopback address
