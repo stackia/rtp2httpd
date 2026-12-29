@@ -13,6 +13,10 @@
 #define UPNP_LIVE_CONTENT_FEATURES "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=8D100000000000000000000000000000"
 #define UPNP_LIVE_PROTOCOL_INFO "http-get:*:" UPNP_LIVE_MIME_TYPE ":" UPNP_LIVE_CONTENT_FEATURES
 
+/* Sent with the stream itself, along with UPNP_LIVE_MIME_TYPE */
+#define UPNP_LIVE_RESPONSE_HEADERS                                                                                     \
+  "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: " UPNP_LIVE_CONTENT_FEATURES "\r\n"
+
 #define DIDL_CLASS_CONTAINER "object.container.storageFolder"
 #define DIDL_CLASS_LIVE_ITEM "object.item.videoItem.videoBroadcast"
 

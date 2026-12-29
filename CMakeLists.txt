@@ -72,6 +72,9 @@ set(COMMON_SOURCES
   src/lan_media.c
   src/lan_services.c
   src/ssdp.c
+  src/dms.c
+  src/dms_catalog.c
+  src/dms_events.c
   src/upnp_xml.c
   src/upnp_soap.c
   src/upnp_didl.c

@@ -185,6 +185,9 @@ int connection_queue_file(connection_t *c, int file_fd, off_t file_offset, size_
  * Partial sends retain the entire backing buffer until the entry is removed. */
 static inline size_t connection_queue_bytes(const connection_t *c) { return c->send_queue.memory_bytes; }
 
+/** Bytes that can still be queued under the current queue limit. */
+size_t connection_queue_available(const connection_t *c);
+
 /**
  * Returns true when the client send queue has reached the HWM and upstream
  * reads should be paused.  Refreshes c->queue_limit_bytes from current pool
