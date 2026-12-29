@@ -532,6 +532,8 @@ static void parse_config_stream(FILE *cfile) {
   int bind_msg_done = 0;
   enum section_e section = SEC_NONE;
 
+  /* Preserve services from a preceding -c before starting another file. */
+  inline_m3u_flush();
   /* Reset transformed M3U playlist buffer at start of config parsing */
   m3u_reset_transformed_playlist();
 
@@ -590,10 +592,6 @@ static void parse_config_stream(FILE *cfile) {
       logger(LOG_ERROR, "Unrecognised config line: %s", line);
     }
   }
-
-  /* Services are created last so that they see every option and bind address,
-   * whatever the order of the sections. */
-  inline_m3u_flush();
 }
 
 /* Returns 0 on success, -1 if the file cannot be opened */
@@ -767,6 +765,7 @@ int config_reload(int *out_bind_changed) {
   config_init();
   parse_config_stream(cfile);
   fclose(cfile);
+  inline_m3u_flush();
 
   if (out_bind_changed)
     *out_bind_changed = !bind_from_cli && !bind_addresses_equal(bind_addresses, old_bind_addresses);
@@ -1012,6 +1011,10 @@ void parse_cmd_line(int argc, char *argv[]) {
     logger(LOG_WARN, "No config file found");
     set_string(&config_file_path, NULL);
   }
+
+  /* A LAN feature can be enabled after -c. Wait for the final options
+   * before deciding whether to index the inline playlist. */
+  inline_m3u_flush();
 
   /* External M3U is fetched asynchronously by the workers so that startup does
    * not wait for the network */

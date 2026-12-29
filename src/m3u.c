@@ -4,6 +4,7 @@
 #include "epg.h"
 #include "http.h"
 #include "http_fetch.h"
+#include "lan.h"
 #include "service.h"
 #include "url_template.h"
 #include "utils.h"
@@ -918,9 +919,7 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                     {"tvg-logo", logo, sizeof(logo)},
                     {"tvg-chno", tvg_chno, sizeof(tvg_chno)}};
 
-  /* Nothing else uses the index. Inline entries are always added, because the
-   * command line may still switch a feature on after the file was read. */
-  if (source == SERVICE_SOURCE_EXTERNAL && !config.hdhomerun && !config.dlna_dms && !config.dlna_dmc)
+  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
     return;
 
   for (size_t i = 0; i < ARRAY_SIZE(attributes); i++) {

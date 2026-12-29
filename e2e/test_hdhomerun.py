@@ -251,8 +251,21 @@ rtp://239.1.1.2:5000
         finally:
             process.stop()
 
+    def test_switch_after_config(self, r2h_binary, upstream):
+        port = find_free_port()
+        config = build_config(port, ["hdhomerun = no"], services(upstream))
+        process = R2HProcess(r2h_binary, port, config_content=config, extra_args=["--hdhomerun"])
+        process.start()
+        try:
+            expected = lineup(port)
+            assert expected["5"] == "Two"
+            reload_config(process)
+            wait_for_lineup(port, expected)
+        finally:
+            process.stop()
+
     def test_switched_on_by_reload(self, r2h_binary, upstream, tmp_path: Path):
-        """The external playlist is not indexed until a feature needs it."""
+        """Index both playlists when a feature first needs them."""
         playlist = tmp_path / "list.m3u"
         base = f"http://127.0.0.1:{upstream.port}"
         playlist.write_text(f"#EXTM3U\n#EXTINF:-1,Ext\n{base}/two\n")
@@ -337,6 +350,10 @@ class TestDisabled:
         config = build_config(port, [], services(upstream))
         process = start(r2h_binary, config, port)
         try:
+            # The playlist still works, but the disabled tuner should not
+            # index these channels or assign a new number to the duplicate.
+            assert b"Conflict" in http_get("127.0.0.1", port, "/playlist.m3u")[2]
+            assert "assigning another number" not in process.read_log()
             for path in [*NOT_FOUND_PATHS, live]:
                 assert http_get("127.0.0.1", port, path)[0] == 404, path
         finally:
