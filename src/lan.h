@@ -63,7 +63,7 @@ int lan_request_allowed(const connection_t *c);
 /**
  * Check whether r2h-token is set. Features that would disclose channels or
  * credentials to devices that cannot send it are then disabled, whatever their
- * own switch says: HDHomeRun discovery and the DLNA media server.
+ * own switch says: the DLNA media server.
  */
 int lan_token_required(void);
 

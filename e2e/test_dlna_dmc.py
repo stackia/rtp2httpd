@@ -701,7 +701,7 @@ class TestLifecycle:
         """Casting works with a token, while features that cannot authenticate stay silent."""
         tv = cast.tv()
         cookie = {"Cookie": f"r2h-token={TOKEN}"}
-        cast.start(f"r2h-token = {TOKEN}", "dlna-dms = yes", "hdhomerun = yes", "hdhomerun-discovery = yes")
+        cast.start(f"r2h-token = {TOKEN}", "dlna-dms = yes", "hdhomerun = yes")
         cast.wait_device(cookie)
         assert tv.search_all() == []
         time.sleep(1)

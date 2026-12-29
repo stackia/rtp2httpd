@@ -15,19 +15,16 @@ int lan_services_init(void) {
 }
 
 void lan_services_worker_start(void) {
-  hdhomerun_discovery_update();
   dms_apply_config();
   dlna_dmc_worker_start();
 }
 
 void lan_services_reload(void) {
-  hdhomerun_discovery_update();
   dms_apply_config();
   dlna_dmc_reload();
 }
 
 void lan_services_tick(int64_t now) {
-  hdhomerun_discovery_tick(now);
   dms_tick(now);
   dlna_dmc_tick(now);
   ssdp_tick(now);
@@ -38,7 +35,6 @@ void lan_services_tick(int64_t now) {
 void lan_services_worker_stop(void) {
   dlna_dmc_worker_stop();
   dms_worker_stop();
-  hdhomerun_discovery_stop();
   upnp_client_cleanup();
   ssdp_stop();
 }

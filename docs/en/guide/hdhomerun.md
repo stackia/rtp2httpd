@@ -12,9 +12,6 @@ Set up your channels as described in [M3U Playlist Integration](./m3u-integratio
 ```ini
 [global]
 hdhomerun = yes
-
-# Optional: let software in the LAN discover the device; without it, add the device manually
-hdhomerun-discovery = yes
 ```
 
 It works if `http://server:5140/discover.json` shows the device information in a browser and `/lineup.json` shows the channel list.
@@ -22,7 +19,7 @@ It works if `http://server:5140/discover.json` shows the device information in a
 ## Adding the Device in Plex
 
 1. In Plex, open "Settings → Live TV & DVR" and add a device
-2. If rtp2httpd is not listed automatically, choose to enter an address manually and enter `server:5140`
+2. Choose manual entry and enter `server:5140`. Automatic discovery is not supported.
 3. After the channel scan, choose XMLTV as the program guide and enter `http://server:5140/epg.xml`
 4. Check how channels are matched to the guide, then save
 
@@ -48,21 +45,6 @@ rtp://239.253.64.120:5140
 > We recommend setting `tvg-chno` for every channel. Automatically assigned numbers change when entries are added to or removed from the playlist, which breaks the channel mapping in Plex.
 
 The channel list is updated as soon as the configuration is reloaded or the external M3U is refreshed, but Plex only sees the change after rescanning channels. Until the external M3U has been loaded for the first time, `/lineup.json` returns 503, so that Plex does not mistake it for an emptied channel list.
-
-## LAN Discovery
-
-With `hdhomerun-discovery` enabled, rtp2httpd answers the native HDHomeRun discovery protocol (UDP 65001) and announces the device through SSDP (UDP 1900). Requests are answered only if they come from the subnet of a selected interface.
-
-By default, every interface with a private IPv4 address is used, except those named by the `upstream-interface` options. If the automatic selection does not fit, set the interface yourself:
-
-```ini
-[global]
-lan-interface = br-lan
-```
-
-Discovery relies on broadcast and multicast, so it cannot cross subnets, and it does not support IPv6. Docker needs the host network mode. In all these cases you can still add the device manually.
-
-The control part of the native protocol (TCP 65001) is not implemented. Old software that can only stream through the native protocol does not work.
 
 ## Device Identity
 
@@ -90,7 +72,6 @@ The key is derived from `r2h-token`. It can only read the channel list, play liv
 
 > [!WARNING]
 > - Anyone who has this address can watch all live channels. Keep it as safe as the token, and use a long random token
-> - While `r2h-token` is set, `hdhomerun-discovery` is disabled automatically even if you turned it on, as discovery would disclose the key to the whole LAN. It resumes once you remove `r2h-token` and reload the configuration
 > - HTTP is unencrypted. Do not use this method to let Plex connect over the public internet
 
 If `hostname` is set, LAN devices may use the IP address of the server instead of that hostname to access the device endpoints and live streams, provided that they are in the same subnet as the server. All other addresses still check `hostname` strictly.

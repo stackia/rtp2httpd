@@ -952,18 +952,6 @@ return view.extend({
     o = s.taboption(
       "devices",
       form.Flag,
-      "hdhomerun_discovery",
-      _("HDHomeRun Discovery"),
-      _(
-        "Let software in the LAN discover the HDHomeRun device. Disabled automatically while R2H Token is set."
-      )
-    );
-    o.default = "0";
-    o.depends({ use_config_file: "0", hdhomerun: "1" });
-
-    o = s.taboption(
-      "devices",
-      form.Flag,
       "dlna_dms",
       _("DLNA Media Server"),
       _(

@@ -1,18 +1,11 @@
-"""E2E tests for the live channel index and the HDHomeRun emulation.
-
-Discovery runs on the loopback interface with private ports, so neither real
-devices nor other test workers take part.
-"""
+"""E2E tests for the live channel index and the HDHomeRun HTTP API."""
 
 from __future__ import annotations
 
 import json
 import re
 import signal
-import socket
-import struct
 import time
-import zlib
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -24,7 +17,6 @@ from helpers import (
     R2HProcess,
     build_config,
     find_free_port,
-    find_free_udp_port,
     http_get,
     http_request,
 )
@@ -73,8 +65,8 @@ def services(upstream: MockHTTPUpstream) -> str:
 """
 
 
-def start(binary, config: str, port: int, args: list[str] | None = None, env: dict | None = None) -> R2HProcess:
-    process = R2HProcess(binary, port, config_content=config, extra_args=args, env=env)
+def start(binary, config: str, port: int) -> R2HProcess:
+    process = R2HProcess(binary, port, config_content=config)
     process.start()
     return process
 
@@ -297,14 +289,12 @@ class TestStreaming:
 class TestDisabled:
     def test_no_endpoints(self, r2h_binary, upstream, server):
         port = find_free_port()
-        udp_port = find_free_udp_port()
         live = url_path(get_json(server.port, "/lineup.json")[0]["URL"])
-        config = build_config(port, ["hdhomerun-discovery = yes", f"lan-interface = {LOOPBACK_IF}"], services(upstream))
-        process = start(r2h_binary, config, port, env={"RTP2HTTPD_HDHOMERUN_PORT": str(udp_port)})
+        config = build_config(port, [], services(upstream))
+        process = start(r2h_binary, config, port)
         try:
             for path in [*NOT_FOUND_PATHS, live]:
                 assert http_get("127.0.0.1", port, path)[0] == 404, path
-            assert discover(udp_port, timeout=0.5) is None
         finally:
             process.stop()
 
@@ -402,158 +392,3 @@ class TestHostname:
         for host in ("evil.example.com", "127.0.0.1.evil.example.com", "127.0.0.2"):
             assert http_get("127.0.0.1", port, "/discover.json", headers={"Host": host})[0] == 400, host
         assert http_get("127.0.0.1", port, "/discover.json", headers={"Host": "tv.example.com"})[0] == 200
-
-
-def packet(kind: int, tags: bytes) -> bytes:
-    data = struct.pack(">HH", kind, len(tags)) + tags
-    return data + struct.pack("<I", zlib.crc32(data))
-
-
-def tag(number: int, value: bytes) -> bytes:
-    size = len(value)
-    return bytes([number]) + (bytes([size]) if size < 128 else bytes([size & 0x7F | 0x80, size >> 7])) + value
-
-
-TUNER = struct.pack(">I", 1)
-WILDCARD = b"\xff" * 4
-REQUEST = packet(2, tag(1, TUNER) + tag(2, WILDCARD))
-
-
-def discover(port: int, request: bytes = REQUEST, timeout: float = 3.0) -> dict[int, bytes] | None:
-    """Send a discovery request. Returns the tags of the answer, None without one."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.connect(("127.0.0.1", port))
-        sock.settimeout(0.25)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            try:
-                sock.send(request)
-                data = sock.recv(2048)
-                break
-            except TimeoutError:
-                continue
-            except ConnectionRefusedError:
-                time.sleep(0.05)
-        else:
-            return None
-    kind, length = struct.unpack(">HH", data[:4])
-    assert kind == 3
-    assert length == len(data) - 8
-    assert struct.unpack("<I", data[-4:])[0] == zlib.crc32(data[:-4])
-    tags, pos = {}, 4
-    while pos < len(data) - 4:
-        number, size = data[pos], data[pos + 1]
-        pos += 2
-        if size & 0x80:
-            size = size & 0x7F | data[pos] << 7
-            pos += 1
-        tags[number] = data[pos : pos + size]
-        pos += size
-    return tags
-
-
-@pytest.fixture(scope="class")
-def discovery_server(r2h_binary, upstream):
-    port, udp_port, ssdp_port = find_free_port(), find_free_udp_port(), find_free_udp_port()
-    lines = ["hdhomerun = yes", "hdhomerun-discovery = yes", "workers = 3", f"lan-interface = {LOOPBACK_IF}"]
-    process = start(
-        r2h_binary,
-        build_config(port, lines, services(upstream)),
-        port,
-        env={"RTP2HTTPD_HDHOMERUN_PORT": str(udp_port), "RTP2HTTPD_SSDP_PORT": str(ssdp_port)},
-    )
-    yield process, udp_port, ssdp_port
-    process.stop()
-
-
-class TestDiscovery:
-    def test_native_reply_matches_http(self, discovery_server):
-        process, udp_port, _ = discovery_server
-        tags = discover(udp_port)
-        info = get_json(process.port, "/discover.json")
-        assert tags == {
-            0x01: TUNER,
-            0x02: bytes.fromhex(info["DeviceID"]),
-            0x2A: info["BaseURL"].encode(),
-            0x10: bytes([info["TunerCount"]]),
-            0x27: info["LineupURL"].encode(),
-        }
-
-    def test_request_variants(self, discovery_server):
-        process, udp_port, _ = discovery_server
-        own_id = bytes.fromhex(get_json(process.port, "/discover.json")["DeviceID"])
-        accepted = [
-            packet(2, tag(1, TUNER) + tag(2, own_id)),
-            packet(2, tag(1, WILDCARD) + tag(2, WILDCARD)),
-            packet(2, tag(0x2D, struct.pack(">II", 5, 1))),
-            packet(2, tag(0x77, b"x" * 200) + tag(1, TUNER)),
-        ]
-        ignored = [
-            REQUEST[:-1] + bytes([REQUEST[-1] ^ 1]),
-            packet(3, tag(1, TUNER) + tag(2, WILDCARD)),
-            packet(2, tag(1, struct.pack(">I", 5)) + tag(2, WILDCARD)),
-            packet(2, tag(1, TUNER) + tag(2, b"\x10\x50\x00\x00")),
-            packet(2, b"\x01\x7f\x00"),
-            b"",
-            b"\x00\x02",
-        ]
-        for request in accepted:
-            assert discover(udp_port, request), request
-        for request in ignored:
-            assert discover(udp_port, request, timeout=0.3) is None, request
-
-    def test_ssdp(self, discovery_server):
-        """The tuner answers as a plain root device and not to searches for media servers."""
-        process, _, ssdp_port = discovery_server
-
-        def search(target: str, timeout: float) -> bytes:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
-                sock.bind(("127.0.0.1", 0))
-                sock.settimeout(timeout)
-                sock.sendto(
-                    f'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\n'
-                    f"MX: 1\r\nST: {target}\r\n\r\n".encode(),
-                    ("239.255.255.250", ssdp_port),
-                )
-                try:
-                    return sock.recv(2048)
-                except TimeoutError:
-                    return b""
-
-        assert f"http://127.0.0.1:{process.port}/device.xml".encode() in search("upnp:rootdevice", 4)
-        assert search("urn:schemas-upnp-org:device:MediaServer:1", 1.5) == b""
-
-    def test_reload_and_token(self, r2h_binary, upstream, tmp_path: Path):
-        port, udp_port, ssdp_port = find_free_port(), find_free_udp_port(), find_free_udp_port()
-        path = tmp_path / "r2h.conf"
-
-        def write(*lines: str) -> None:
-            common = ["hdhomerun = yes", f"lan-interface = {LOOPBACK_IF}"]
-            path.write_text(build_config(port, [*common, *lines], services(upstream)))
-
-        write()
-        process = R2HProcess(
-            r2h_binary,
-            port,
-            extra_args=["-c", str(path)],
-            env={"RTP2HTTPD_HDHOMERUN_PORT": str(udp_port), "RTP2HTTPD_SSDP_PORT": str(ssdp_port)},
-        )
-        process.start()
-
-        def wait_for(available: bool) -> None:
-            deadline = time.monotonic() + 5
-            while bool(discover(udp_port, timeout=0.3)) != available:
-                assert time.monotonic() < deadline
-
-        try:
-            wait_for(False)
-            write("hdhomerun-discovery = yes")
-            reload_config(process)
-            wait_for(True)
-            write("hdhomerun-discovery = yes", f"r2h-token = {TOKEN}")
-            reload_config(process)
-            wait_for(False)
-            assert "hdhomerun-discovery is disabled because r2h-token is set" in process.read_log()
-        finally:
-            process.stop()

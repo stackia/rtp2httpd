@@ -34,7 +34,6 @@ enum long_option_e {
   OPT_LOG_FORMAT,
   OPT_PID_FILE,
   OPT_HDHOMERUN,
-  OPT_HDHOMERUN_DISCOVERY,
   OPT_DLNA_DMS,
   OPT_DLNA_DMC,
   OPT_LAN_INTERFACE,
@@ -95,7 +94,6 @@ static const option_def_t options[] = {
     {"log-format", OPT_LOG_FORMAT, OPTION_STRING_OR_NULL, FIELD(log_format), 0, DEFAULT_ACCESS_LOG_FORMAT, 0, 0},
     {"pid-file", OPT_PID_FILE, OPTION_STRING_OR_NULL, FIELD(pid_file), 0, NULL, 0, 0},
     {"hdhomerun", OPT_HDHOMERUN, OPTION_BOOL, FIELD(hdhomerun), 0, "no", 0, 0},
-    {"hdhomerun-discovery", OPT_HDHOMERUN_DISCOVERY, OPTION_BOOL, FIELD(hdhomerun_discovery), 0, "no", 0, 0},
     {"dlna-dms", OPT_DLNA_DMS, OPTION_BOOL, FIELD(dlna_dms), 0, "no", 0, 0},
     {"dlna-dmc", OPT_DLNA_DMC, OPTION_BOOL, FIELD(dlna_dmc), 0, "no", 0, 0},
     {"lan-interface", OPT_LAN_INTERFACE, OPTION_STRING_OR_NULL, FIELD(lan_interface), 0, NULL, 0, 0},
@@ -859,8 +857,6 @@ static void usage(FILE *f, char *progname) {
           "(default: disabled)\n"
           "\t   --hdhomerun         Emulate an HDHomeRun tuner for Plex and similar "
           "(default: off)\n"
-          "\t   --hdhomerun-discovery  Let clients in the LAN discover the tuner "
-          "(default: off; always off with r2h-token)\n"
           "\t   --dlna-dms          Offer the channels as a DLNA media server "
           "(default: off; always off with r2h-token)\n"
           "\t   --dlna-dmc          Cast from the web player to DLNA renderers "
@@ -955,7 +951,6 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
                                     {"hdhomerun", no_argument, 0, OPT_HDHOMERUN},
-                                    {"hdhomerun-discovery", no_argument, 0, OPT_HDHOMERUN_DISCOVERY},
                                     {"dlna-dms", no_argument, 0, OPT_DLNA_DMS},
                                     {"dlna-dmc", no_argument, 0, OPT_DLNA_DMC},
                                     {"lan-interface", required_argument, 0, OPT_LAN_INTERFACE},

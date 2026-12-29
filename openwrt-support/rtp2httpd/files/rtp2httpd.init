@@ -102,8 +102,6 @@ start_instance() {
         # Handle LAN device flags
         config_get_bool aux "$cfg" 'hdhomerun' '0'
         [ "$aux" = 1 ] && procd_append_param command "--hdhomerun"
-        config_get_bool aux "$cfg" 'hdhomerun_discovery' '0'
-        [ "$aux" = 1 ] && procd_append_param command "--hdhomerun-discovery"
         config_get_bool aux "$cfg" 'dlna_dms' '0'
         [ "$aux" = 1 ] && procd_append_param command "--dlna-dms"
         config_get_bool aux "$cfg" 'dlna_dmc' '0'

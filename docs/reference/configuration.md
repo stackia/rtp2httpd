@@ -107,7 +107,6 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 ### 局域网设备
 
 - `--hdhomerun` - 模拟 HDHomeRun 调谐器，供 Plex 等软件接入 (默认: 关闭)，详见 [接入 Plex](../guide/hdhomerun.md)
-- `--hdhomerun-discovery` - 允许局域网内的软件自动发现 HDHomeRun 设备 (默认: 关闭；设置了 r2h-token 时自动停用)
 - `--dlna-dms` - 作为 DLNA 媒体服务器提供频道列表 (默认: 关闭；设置了 r2h-token 时自动停用)，详见 [DLNA 媒体服务器](../guide/dlna-server.md)
 - `--dlna-dmc` - 允许从内置播放器投屏到 DLNA 电视 (默认: 关闭)，详见 [投屏到电视](../guide/dlna-cast.md)
 - `--lan-interface <接口[,接口]>` - 以上功能使用的局域网接口 (默认: 自动选择)
@@ -249,10 +248,6 @@ rtsp-stun-server = stun.miwifi.com
 
 # 模拟 HDHomeRun 调谐器，供 Plex 等软件接入（默认: no）
 hdhomerun = no
-
-# 允许局域网内的软件自动发现 HDHomeRun 设备（默认: no）
-# 设置了 r2h-token 时自动停用，移除后恢复
-hdhomerun-discovery = no
 
 # 作为 DLNA 媒体服务器提供频道列表（默认: no）
 # 设置了 r2h-token 时自动停用，移除后恢复

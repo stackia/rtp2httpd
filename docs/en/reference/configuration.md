@@ -107,7 +107,6 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 ### LAN Devices
 
 - `--hdhomerun` - Emulate an HDHomeRun tuner for Plex and similar software (default: disabled). See [Plex Integration](../guide/hdhomerun.md)
-- `--hdhomerun-discovery` - Let software in the LAN discover the HDHomeRun device (default: disabled; always disabled while r2h-token is set)
 - `--dlna-dms` - Offer the channel list as a DLNA media server (default: disabled; always disabled while r2h-token is set). See [DLNA Media Server](../guide/dlna-server.md)
 - `--dlna-dmc` - Allow casting from the built-in player to DLNA TVs (default: disabled). See [Cast to TV](../guide/dlna-cast.md)
 - `--lan-interface <interface[,interface]>` - LAN interfaces used by the features above (default: automatic)
@@ -251,10 +250,6 @@ rtsp-stun-server = stun.miwifi.com
 
 # Emulate an HDHomeRun tuner for Plex and similar software (default: no)
 hdhomerun = no
-
-# Let software in the LAN discover the HDHomeRun device (default: no)
-# Disabled automatically while r2h-token is set, even if enabled here
-hdhomerun-discovery = no
 
 # Offer the channel list as a DLNA media server (default: no)
 # Disabled automatically while r2h-token is set, even if enabled here

@@ -32,14 +32,13 @@ from helpers import (
     ssdp_search,
     subscribe,
 )
-from test_hdhomerun import discover
 
 pytestmark = pytest.mark.multicast
 
 TOKEN = "s3cret-token"
 COOKIE = {"Cookie": f"r2h-token={TOKEN}"}
 CAST = "/player/api/cast"
-SWITCHES = ("hdhomerun", "hdhomerun-discovery", "dlna-dms", "dlna-dmc")
+SWITCHES = ("hdhomerun", "dlna-dms", "dlna-dmc")
 ALL_ON = [f"{name} = yes" for name in SWITCHES]
 WORKERS = 3
 TS_BODY = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 20
@@ -59,7 +58,6 @@ class Lan:
 
     def __init__(self, binary: Path, directory: Path):
         self.port = find_free_port()
-        self.udp_port = find_free_udp_port()
         self.ssdp_port = find_free_udp_port()
         self.config = directory / "r2h.conf"
         self.binary = binary
@@ -95,7 +93,7 @@ class Lan:
             self.binary,
             self.port,
             extra_args=["-c", str(self.config), *(args or [])],
-            env={"RTP2HTTPD_HDHOMERUN_PORT": str(self.udp_port), "RTP2HTTPD_SSDP_PORT": str(self.ssdp_port)},
+            env={"RTP2HTTPD_SSDP_PORT": str(self.ssdp_port)},
         )
         self.process.start()
 
@@ -146,7 +144,6 @@ class Lan:
     def assert_not_offered(self) -> None:
         """Neither the tuner nor the media server is on the network, and the latter has no endpoints."""
         assert self.answers() == set()
-        assert discover(self.udp_port, timeout=0.5) is None
         assert self.statuses(SERVER_LOCATION, COOKIE) == {404}
         browse = soap_envelope(CONTENT_DIRECTORY, "Browse", {"ObjectID": "0", "BrowseFlag": "BrowseDirectChildren"})
         assert http_exchange("POST", self.url("/dlna/control/ContentDirectory"), browse, COOKIE)[0] == 404
@@ -171,18 +168,14 @@ def test_off_by_default(lan):
     assert lan.tv.searches == 0
 
 
-@pytest.mark.parametrize("enabled", ["hdhomerun", "hdhomerun-discovery", "dlna-dms", "dlna-dmc"])
+@pytest.mark.parametrize("enabled", ["hdhomerun", "dlna-dms", "dlna-dmc"])
 def test_one_at_a_time(lan, enabled):
-    """hdhomerun-discovery does nothing without hdhomerun, so it is tested along with it."""
-    lines = [f"{enabled} = yes"] + (["hdhomerun = yes"] if enabled == "hdhomerun-discovery" else [])
-    lan.start(*lines)
+    lan.start(f"{enabled} = yes")
     tuner = enabled.startswith("hdhomerun")
-    discovery = enabled == "hdhomerun-discovery"
     assert lan.statuses("/lineup.json") == ({200} if tuner else {404})
     assert lan.statuses(SERVER_LOCATION) == ({200} if enabled == "dlna-dms" else {404})
     assert lan.statuses(CAST) == ({200} if enabled == "dlna-dmc" else {404})
-    assert bool(discover(lan.udp_port, timeout=2 if discovery else 0.5)) == discovery
-    expected = {TUNER_LOCATION} if discovery else {SERVER_LOCATION} if enabled == "dlna-dms" else set()
+    expected = {SERVER_LOCATION} if enabled == "dlna-dms" else set()
     if expected:
         wait_until(lambda: lan.announced() == expected)  # SSDP starts after the HTTP server
     assert lan.answers() == expected
@@ -195,10 +188,9 @@ def test_one_at_a_time(lan, enabled):
 def test_all_together(lan):
     """Two devices with an identity of their own offer the same stream, and casting works next to them."""
     lan.start(*ALL_ON)
-    wait_until(lambda: lan.announced() == {TUNER_LOCATION, SERVER_LOCATION})
-    assert lan.answers() == {TUNER_LOCATION, SERVER_LOCATION}
+    wait_until(lambda: lan.announced() == {SERVER_LOCATION})
+    assert lan.answers() == {SERVER_LOCATION}
     assert lan.answers(MEDIA_SERVER) == {SERVER_LOCATION}
-    assert discover(lan.udp_port)
 
     server = UPnPDevice(lan.url(SERVER_LOCATION))
     tuner = UPnPDevice(lan.url(TUNER_LOCATION))
@@ -244,7 +236,6 @@ def test_token_beats_switches(lan, source):
     assert http_exchange("GET", info["LineupURL"])[0] == 200
 
     log = lan.log()
-    assert log.count("hdhomerun-discovery is disabled because r2h-token is set") == 1
     assert log.count("Not starting the DLNA media server") == 1
     assert TOKEN not in log
     assert match[1] not in log
@@ -253,13 +244,11 @@ def test_token_beats_switches(lan, source):
 def test_token_added_and_removed(lan):
     """A reload with r2h-token withdraws what it is incompatible with, and one without brings it back."""
     lan.start(*ALL_ON)
-    wait_until(lambda: lan.announced() == {TUNER_LOCATION, SERVER_LOCATION})
+    wait_until(lambda: lan.announced() == {SERVER_LOCATION})
     wait_until(lan.cast_devices)
     device = lan.cast_devices()[0]["id"]
     server = UPnPDevice(lan.url(SERVER_LOCATION))
-    udns = {server.text("UDN"), UPnPDevice(lan.url(TUNER_LOCATION)).text("UDN")}
-    tuner = discover(lan.udp_port)
-    assert tuner
+    udns = {server.text("UDN")}
     receiver = EventReceiver()
     late_tv = MockDMR(lan.ssdp_port, name="Late TV", udn="uuid:late", answer_search=False)
     try:
@@ -284,10 +273,9 @@ def test_token_added_and_removed(lan):
 
         lan.monitor.clear()
         lan.reload(*ALL_ON)
-        wait_until(lambda: lan.announced() == {TUNER_LOCATION, SERVER_LOCATION})
+        wait_until(lambda: lan.announced() == {SERVER_LOCATION})
         assert {m.headers["usn"].split("::")[0] for m in lan.monitor.notifications("ssdp:alive")} == udns
-        assert lan.answers() == {TUNER_LOCATION, SERVER_LOCATION}
-        assert discover(lan.udp_port) == tuner
+        assert lan.answers() == {SERVER_LOCATION}
         wait_until(lambda: lan.statuses(SERVER_LOCATION) == {200})
         assert UPnPDevice(lan.url(SERVER_LOCATION)).browse().total > 0
         assert device in [d["id"] for d in lan.cast_devices()]
@@ -301,9 +289,9 @@ def test_casting_off_keeps_the_others(lan):
     """And the other way round: SSDP stays up for the devices when casting no longer listens."""
     lan.start(*ALL_ON)
     wait_until(lan.cast_devices)
-    wait_until(lambda: lan.announced() == {TUNER_LOCATION, SERVER_LOCATION})
+    wait_until(lambda: lan.announced() == {SERVER_LOCATION})
     lan.monitor.clear()
     lan.reload(*ALL_ON[:-1])
     wait_until(lambda: lan.statuses(CAST) == {404})
-    assert lan.answers() == {TUNER_LOCATION, SERVER_LOCATION}
+    assert lan.answers() == {SERVER_LOCATION}
     assert lan.monitor.notifications("ssdp:byebye") == []
