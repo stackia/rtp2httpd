@@ -1,6 +1,6 @@
 # DLNA Casting
 
-Use the built-in web player to cast live channels and catch-up programmes to a device on your local network. A phone, tablet, TV, or in-car infotainment system can act as the receiver if the device or an app on it supports receiving DLNA streams. The receiver streams directly from rtp2httpd and keeps playing after you close the page.
+Use the built-in web player to cast live channels and catch-up programmes to a device on your local network. A phone, tablet, or TV can act as the receiver if the device or an app on it supports receiving DLNA streams. The receiver streams directly from rtp2httpd and keeps playing after you close the page.
 
 > [!IMPORTANT]
 > - For catch-up, set `catchup` and a `catchup-source` with time placeholders on the channel’s `#EXTINF` line. The upstream must offer the requested time period.

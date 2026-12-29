@@ -1,6 +1,6 @@
 # DLNA Media Server
 
-rtp2httpd can act as a DLNA media server (DMS) to share live channels from your M3U playlist on the local network. Any player that can browse DLNA media servers can list channels by group and play them directly. You can use a phone, tablet, TV, or in-car infotainment system without importing the playlist on each device.
+rtp2httpd can act as a DLNA media server (DMS) to share live channels from your M3U playlist on the local network. Any player that can browse DLNA media servers can list channels by group and play them directly. You can use a phone, tablet, or TV without importing the playlist on each device.
 
 To choose a channel in the web player and play it on another device, use [DLNA Casting](./dlna-cast.md).
 

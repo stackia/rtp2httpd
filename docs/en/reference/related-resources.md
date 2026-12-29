@@ -66,7 +66,7 @@ Windows IPTV player based on libmpv playback engine and WPF native interface. Su
 - Project: <https://github.com/heavenke/AuroraTV-Public>
 - Website: <https://aurora-tv.com>
 
-Multimedia aggregation player built natively for Android TV, compatible with Android TV, set-top boxes, phones, tablets, and car head units, with remote control, keyboard, and touch support. For live TV it supports M3U/TXT aggregation, multiple source lines, EPG (XMLTV, DIYP, and Super Live formats), and catch-up/time-shift playback, with dedicated optimizations for rtp2httpd HTTP TS / FCC fast channel switching. It can also connect to media servers such as fnOS, Emby, and Jellyfin, cloud drives, and TVBox VOD sources.
+Multimedia aggregation player built natively for Android TV, compatible with Android TV, set-top boxes, phones, and tablets, with remote control, keyboard, and touch support. For live TV it supports M3U/TXT aggregation, multiple source lines, EPG (XMLTV, DIYP, and Super Live formats), and catch-up/time-shift playback, with dedicated optimizations for rtp2httpd HTTP TS / FCC fast channel switching. It can also connect to media servers such as fnOS, Emby, and Jellyfin, cloud drives, and TVBox VOD sources.
 
 #### iptvys
 

@@ -66,7 +66,7 @@ Windows 平台 IPTV 播放器，基于 libmpv 播放内核和 WPF 原生界面�
 - 项目地址：<https://github.com/heavenke/AuroraTV-Public>
 - 官网：<https://aurora-tv.com>
 
-基于原生 Android TV 开发的多媒体聚合播放平台，兼容 Android TV、机顶盒、手机、平板、车机，支持遥控器、键盘与触屏操作。直播支持 M3U/TXT 聚合、多线路切换、EPG 电子节目单（XMLTV、DIYP、超级直播格式）和回放时移，并针对 rtp2httpd 的 HTTP TS / FCC 快速换台做了专项适配。同时可接入飞牛影视、Emby、Jellyfin 等影视服务器、网盘和 TVBox 点播源。
+基于原生 Android TV 开发的多媒体聚合播放平台，兼容 Android TV、机顶盒、手机、平板，支持遥控器、键盘与触屏操作。直播支持 M3U/TXT 聚合、多线路切换、EPG 电子节目单（XMLTV、DIYP、超级直播格式）和回放时移，并针对 rtp2httpd 的 HTTP TS / FCC 快速换台做了专项适配。同时可接入飞牛影视、Emby、Jellyfin 等影视服务器、网盘和 TVBox 点播源。
 
 #### IPTV 影视 iptvys
 
