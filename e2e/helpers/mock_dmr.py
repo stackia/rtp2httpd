@@ -6,6 +6,7 @@ import socket
 import struct
 import threading
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,7 @@ class MockDMR:
         self.port = find_free_port()
 
         self.searches = 0
+        self.foreign_announcements: list[bytes] = []
         self.description_requests: list[str] = []
         self.actions: list[tuple[str, dict[str, str]]] = []
         self.control_paths: list[str] = []
@@ -92,9 +94,10 @@ class MockDMR:
 
     def start_http(self) -> None:
         handler = type("_DMRHandler", (_Handler,), {"dmr": self})
-        self._server = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
-        self._server.daemon_threads = True
-        self._spawn(lambda: self._server.serve_forever(poll_interval=0.05))
+        server = ThreadingHTTPServer(("127.0.0.1", self.port), handler)
+        server.daemon_threads = True
+        self._server = server
+        self._spawn(lambda: server.serve_forever(poll_interval=0.05))
 
     def stop_http(self) -> None:
         """Vanish from the network without saying goodbye."""
@@ -126,6 +129,25 @@ class MockDMR:
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
             sock.sendto(("\r\n".join(lines) + "\r\n\r\n").encode(), (SSDP_GROUP, self.ssdp_port))
 
+    def search_all(self, timeout: float = 2.0) -> list[bytes]:
+        """Search for every kind of device and return the answers, except those of mock renderers."""
+        request = (
+            f'M-SEARCH * HTTP/1.1\r\nHOST: {SSDP_GROUP}:{self.ssdp_port}\r\nMAN: "ssdp:discover"\r\n'
+            "MX: 1\r\nST: ssdp:all\r\n\r\n"
+        )
+        answers = []
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton("127.0.0.1"))
+            sock.sendto(request.encode(), (SSDP_GROUP, self.ssdp_port))
+            deadline = time.monotonic() + timeout
+            while (remaining := deadline - time.monotonic()) > 0:
+                sock.settimeout(remaining)
+                try:
+                    answers.append(sock.recv(4096))
+                except TimeoutError:
+                    break
+        return answers
+
     def action_names(self, polls: bool = False) -> list[str]:
         return [name for name, _ in list(self.actions) if polls or name != "GetTransportInfo"]
 
@@ -151,6 +173,8 @@ class MockDMR:
                 continue
             except OSError:
                 return
+            if data.startswith(b"NOTIFY") and self.udn.encode() not in data:
+                self.foreign_announcements.append(data)
             if not data.startswith(b"M-SEARCH") or RENDERER_TYPE.encode() not in data:
                 continue
             self.searches += 1

@@ -1,5 +1,6 @@
 import { clsx } from "clsx";
 import {
+  Cast,
   History,
   Maximize,
   Minimize,
@@ -69,6 +70,8 @@ interface PlayerControlsProps {
   // Source selector
   activeSourceIndex?: number;
   onSourceChange?: (index: number) => void;
+  /** Open the choice of casting devices; undefined while the server has casting turned off. */
+  onCast?: () => void;
 }
 
 const COMPACT_BUTTON_CLASS = "[@container_video_(max-height:_320px)]:p-1 md:[@container_video_(max-height:_320px)]:p-1";
@@ -419,6 +422,7 @@ function PlayerControlsComponent({
   onToggleSidebar,
   activeSourceIndex = 0,
   onSourceChange,
+  onCast,
 }: PlayerControlsProps) {
   const t = usePlayerTranslation(locale);
   const isEffectivelyMuted = isMuted || volume <= 0;
@@ -603,6 +607,17 @@ function PlayerControlsComponent({
                   ))}
               </div>
             </div>
+          )}
+
+          {onCast && (
+            <button
+              type="button"
+              onClick={onCast}
+              className={clsx(PLAYER_CONTROL_BUTTON_CLASS, "cursor-pointer p-1 md:p-2", COMPACT_BUTTON_CLASS)}
+              title={t("cast")}
+            >
+              <Cast className={clsx("h-4 w-4 md:h-6 md:w-6", COMPACT_ICON_CLASS)} />
+            </button>
           )}
 
           {/* Fullscreen */}

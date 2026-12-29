@@ -96,6 +96,8 @@ interface VideoPlayerProps {
   activeSourceIndex?: number;
   onSourceChange?: (index: number) => void;
   onPlaybackStarted?: () => void;
+  /** Open the choice of casting devices; undefined while the server has casting turned off. */
+  onCast?: () => void;
 }
 
 interface PlaybackErrorDisplay {
@@ -285,6 +287,7 @@ function VideoPlayerComponent({
   activeSourceIndex = 0,
   onSourceChange,
   onPlaybackStarted,
+  onCast,
 }: VideoPlayerProps) {
   const t = usePlayerTranslation(locale);
   const playbackBackendKind = getPlaybackBackendKind();
@@ -2170,6 +2173,7 @@ function VideoPlayerComponent({
             showMediaBadges={!isDocumentPiP}
             activeSourceIndex={activeSourceIndex}
             onSourceChange={onSourceChange}
+            onCast={isDocumentPiP ? undefined : onCast}
           />
         </div>
       )}
