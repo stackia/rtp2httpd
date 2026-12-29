@@ -177,7 +177,7 @@ def http_exchange(
 ) -> tuple[int, http.client.HTTPMessage, bytes]:
     """Like http_request(), but for a complete URL and any method."""
     parts = urlsplit(url)
-    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+    connection = http.client.HTTPConnection(parts.hostname or "", parts.port, timeout=timeout)
     try:
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         connection.request(method, path, body=body, headers=headers or {})

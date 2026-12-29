@@ -112,6 +112,10 @@ def resource(element: ET.Element) -> ET.Element:
     return resources[0]
 
 
+def resource_url(element: ET.Element) -> str:
+    return resource(element).text or ""
+
+
 class TestDescription:
     def test_device(self, dms):
         assert dms.text("deviceType") == MEDIA_SERVER
@@ -229,7 +233,7 @@ class TestStream:
     @pytest.mark.parametrize(("group", "channel"), [("News & <More>", 'First "1"'), ("Sports", "Match")])
     def test_plays_mpegts(self, dms, group, channel):
         """Both a multicast and an HTTP source answer as the item announced."""
-        url = resource(find(dms.browse(group_id(dms, group)).objects, channel)).text
+        url = resource_url(find(dms.browse(group_id(dms, group)).objects, channel))
         status, headers, body = self.fetch(url)
         assert status == 200
         assert headers["content-type"] == "video/mpeg"
@@ -238,7 +242,7 @@ class TestStream:
         assert body[0] == body[188] == 0x47
 
     def test_head(self, dms):
-        url = resource(find(dms.browse().objects, "Ungrouped")).text
+        url = resource_url(find(dms.browse().objects, "Ungrouped"))
         status, headers, body = http_exchange("HEAD", url)
         assert (status, body) == (200, b"")
         assert headers["Content-Type"] == "video/mpeg"
@@ -393,8 +397,8 @@ class TestConfiguration:
             r2h.start()
             device = UPnPDevice(device_url(port, "/a&b"))
             item = device.browse().objects[0]
-            assert resource(item).text.startswith(f"http://127.0.0.1:{port}/a&b/live/")
-            assert http_exchange("HEAD", resource(item).text)[0] == 200
+            assert resource_url(item).startswith(f"http://127.0.0.1:{port}/a&b/live/")
+            assert http_exchange("HEAD", resource_url(item))[0] == 200
             # Pages that are not meant for devices still insist on the name
             assert http_exchange("GET", f"http://127.0.0.1:{port}/a&b/playlist.m3u")[0] == 400
         finally:
@@ -442,6 +446,6 @@ class TestConfiguration:
             connection.request("GET", "/dlna/device.xml")
             connection.close()
             assert UPnPDevice(device_url(port)).browse().total == 1
-            assert r2h.process.poll() is None
+            assert r2h.process is not None and r2h.process.poll() is None
         finally:
             r2h.stop()
