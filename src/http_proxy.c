@@ -838,7 +838,9 @@ static int http_proxy_follow_redirect(http_proxy_session_t *session, const char 
   if (strncasecmp(location, "http://", 7) == 0) {
     location += 7;
   } else if (strstr(location, "://") && strcspn(location, "/?#") > strcspn(location, ":")) {
-    logger(LOG_ERROR, "HTTP Proxy: Cannot follow a redirect of a live channel to %s", location);
+    /* The query may hold credentials of the upstream */
+    logger(LOG_ERROR, "HTTP Proxy: Cannot follow a redirect of a live channel to %.*s", (int)strcspn(location, "?#"),
+           location);
     return -1;
   } else if (strncmp(location, "//", 2) == 0) {
     location += 2;
