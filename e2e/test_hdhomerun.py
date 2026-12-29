@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import signal
 import time
@@ -91,8 +92,10 @@ def token_server(r2h_binary, upstream):
     process.stop()
 
 
-def reload_config(process: R2HProcess) -> None:
-    assert process.process is not None
+def reload_config(process: R2HProcess, config: str | None = None) -> None:
+    assert process.process is not None and process._config_path is not None
+    if config is not None:
+        Path(process._config_path).write_text(config)
     process.process.send_signal(signal.SIGHUP)
 
 
@@ -105,6 +108,21 @@ def get_json(port: int, path: str):
 
 def lineup(port: int) -> dict[str, str]:
     return {entry["GuideNumber"]: entry["GuideName"] for entry in get_json(port, "/lineup.json")}
+
+
+def wait_for_lineup(port: int, expected: dict[str, str]) -> None:
+    """Wait until every worker answers with the expected lineup."""
+    deadline = time.monotonic() + 10
+    streak = 0
+    while streak < 12:
+        try:
+            status, _, body = http_get("127.0.0.1", port, "/lineup.json")
+        except OSError:  # A worker is being replaced
+            status, body = 0, b""
+        found = {e["GuideNumber"]: e["GuideName"] for e in json.loads(body)} if status == 200 else status
+        streak = streak + 1 if found == expected else 0
+        assert time.monotonic() < deadline, found
+        time.sleep(0.02)
 
 
 def url_path(url: str) -> str:
@@ -218,29 +236,55 @@ rtp://239.1.1.2:5000
         inline = f'#EXTM3U\n#EXTINF:-1 group-title="A",Inline\n{base}/one-hd\n'
         process = start(r2h_binary, build_config(port, lines, inline), port)
 
-        def wait_for(expected: dict[str, str]) -> None:
-            """Wait until every worker answers with the expected lineup."""
-            deadline = time.monotonic() + 10
-            streak = 0
-            while streak < 12:
-                status, _, body = http_get("127.0.0.1", port, "/lineup.json")
-                found = {e["GuideNumber"]: e["GuideName"] for e in json.loads(body)} if status == 200 else status
-                streak = streak + 1 if found == expected else 0
-                assert time.monotonic() < deadline, found
-                time.sleep(0.02)
-
         try:
-            wait_for({"1": "Inline", "9": "Ext"})
+            wait_for_lineup(port, {"1": "Inline", "9": "Ext"})
             # The number that the external entry gave the inline channel goes away with it
             playlist.write_text(
                 f'#EXTM3U\n#EXTINF:-1 group-title="A" tvg-chno="4",Inline\n{base}/two\n'
                 f'#EXTINF:-1 group-title="B",New\n{base}/two\n'
             )
             reload_config(process)
-            wait_for({"4": "Inline", "1": "New"})
+            wait_for_lineup(port, {"4": "Inline", "1": "New"})
             playlist.write_text(f'#EXTM3U\n#EXTINF:-1 group-title="B",New\n{base}/two\n')
             reload_config(process)
-            wait_for({"1": "Inline", "2": "New"})
+            wait_for_lineup(port, {"1": "Inline", "2": "New"})
+        finally:
+            process.stop()
+
+    def test_switched_on_by_reload(self, r2h_binary, upstream, tmp_path: Path):
+        """The external playlist is not indexed until a feature needs it."""
+        playlist = tmp_path / "list.m3u"
+        base = f"http://127.0.0.1:{upstream.port}"
+        playlist.write_text(f"#EXTM3U\n#EXTINF:-1,Ext\n{base}/two\n")
+        port = find_free_port()
+        lines = ["workers = 2", f"external-m3u = file://{playlist}"]
+        inline = f"#EXTM3U\n#EXTINF:-1,Inline\n{base}/one-hd\n"
+        process = start(r2h_binary, build_config(port, lines, inline), port)
+        try:
+            assert http_get("127.0.0.1", port, "/lineup.json")[0] == 404
+            reload_config(process, build_config(port, ["hdhomerun = yes", *lines], inline))
+            wait_for_lineup(port, {"1": "Inline", "2": "Ext"})
+        finally:
+            process.stop()
+
+    def test_failed_reload_keeps_channels(self, r2h_binary, upstream, tmp_path: Path):
+        """Workers started after a reload was rolled back still have the old channels."""
+        port = find_free_port()
+        base = f"http://127.0.0.1:{upstream.port}"
+
+        def config(name: str, *lines: str) -> str:
+            return build_config(port, ["hdhomerun = yes", *lines], f"#EXTM3U\n#EXTINF:-1,{name}\n{base}/two\n")
+
+        process = start(r2h_binary, config("Old"), port)
+        try:
+            reload_config(process, config("New", f"pid-file = {tmp_path}/missing/pid"))
+            deadline = time.monotonic() + 5
+            while "Configuration reload failed" not in process.read_log():
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            worker = re.findall(r"Spawned worker \d+ with pid (\d+)", process.read_log())[-1]
+            os.kill(int(worker), signal.SIGKILL)
+            wait_for_lineup(port, {"1": "Old"})
         finally:
             process.stop()
 
