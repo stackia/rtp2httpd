@@ -554,6 +554,6 @@ class TestDiscovery:
             write("hdhomerun-discovery = yes", f"r2h-token = {TOKEN}")
             reload_config(process)
             wait_for(False)
-            assert "discovery is unavailable while r2h-token is set" in process.read_log()
+            assert "hdhomerun-discovery is disabled because r2h-token is set" in process.read_log()
         finally:
             process.stop()

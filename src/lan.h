@@ -61,6 +61,13 @@ int lan_build_base_url(struct in_addr local, char *out, size_t out_size);
 int lan_request_allowed(const connection_t *c);
 
 /**
+ * Check whether r2h-token is set. Features that would disclose channels or
+ * credentials to devices that cannot send it are then disabled, whatever their
+ * own switch says: HDHomeRun discovery and the DLNA media server.
+ */
+int lan_token_required(void);
+
+/**
  * Hash identifying this server and a role such as "hdhomerun" or "dms". Stable
  * across restarts and the same in all workers: derived from lan-device-id, or
  * else from the machine and the first listening port.

@@ -494,9 +494,9 @@ msgstr "HDHomeRun 自动发现"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:958
 msgid ""
-"Let software in the LAN discover the HDHomeRun device. Has no effect if R2H "
-"Token is set."
-msgstr "允许局域网内的软件自动发现 HDHomeRun 设备。设置了 R2H Token 时不生效。"
+"Let software in the LAN discover the HDHomeRun device. Disabled "
+"automatically while R2H Token is set."
+msgstr "允许局域网内的软件自动发现 HDHomeRun 设备。设置了 R2H Token 时自动停用。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:968
 msgid "DLNA Media Server"
@@ -504,9 +504,9 @@ msgstr "DLNA 媒体服务器"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:970
 msgid ""
-"Offer the channels to TVs and players as a DLNA media server. Has no effect "
-"if R2H Token is set."
-msgstr "作为 DLNA 媒体服务器向电视和播放器提供频道。设置了 R2H Token 时不生效。"
+"Offer the channels to TVs and players as a DLNA media server. Disabled "
+"automatically while R2H Token is set."
+msgstr "作为 DLNA 媒体服务器向电视和播放器提供频道。设置了 R2H Token 时自动停用。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:980
 msgid "Cast to DLNA TVs"

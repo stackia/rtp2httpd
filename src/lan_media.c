@@ -13,8 +13,6 @@
 #define LIVE_SUFFIX ".ts"
 #define TICKET_LEN 32
 
-static int token_required(void) { return config.r2h_token && config.r2h_token[0] != '\0'; }
-
 static int make_ticket(const char *id, char ticket[TICKET_LEN + 1]) {
   size_t secret_len;
   const uint8_t *secret = lan_secret(&secret_len);
@@ -36,7 +34,7 @@ int lan_media_build_url(const char *base_url, const char *id, char *out, size_t 
   char ticket[TICKET_LEN + 1] = "";
   int written;
 
-  if (token_required() && make_ticket(id, ticket) != 0)
+  if (lan_token_required() && make_ticket(id, ticket) != 0)
     return -1;
   written = snprintf(out, out_size, "%s" LIVE_PREFIX "%s%s%s" LIVE_SUFFIX, base_url, id, ticket[0] ? "/" : "", ticket);
   return written > 0 && (size_t)written < out_size ? 0 : -1;
@@ -73,11 +71,11 @@ int lan_media_match(const char *path, size_t path_len) {
   char ticket[TICKET_LEN + 1];
   char expected[TICKET_LEN + 1];
 
-  if (!config.hdhomerun && !config.dlna_dms && !config.dlna_dmc)
+  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
     return 0;
   if (!parse_path(path, path_len, id, ticket))
     return 0;
-  if (token_required() && ticket[0] && make_ticket(id, expected) == 0 && constant_time_equal(ticket, expected))
+  if (lan_token_required() && ticket[0] && make_ticket(id, expected) == 0 && constant_time_equal(ticket, expected))
     return LAN_ROUTE_DEVICE | LAN_ROUTE_AUTHORIZED;
   return LAN_ROUTE_DEVICE;
 }

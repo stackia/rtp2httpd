@@ -75,8 +75,6 @@ static uint32_t device_id(void) {
   return id | checksum;
 }
 
-static int token_required(void) { return config.r2h_token && config.r2h_token[0] != '\0'; }
-
 /* Derive the path key from the token. The rounds slow down guessing a weak
  * token from a key that leaked. */
 static const char *access_key(void) {
@@ -146,7 +144,7 @@ static int request_base_url(const connection_t *c, char *out, size_t out_size) {
 
   if (!base)
     return -1;
-  if (token_required())
+  if (lan_token_required())
     written = snprintf(out, out_size, "%s" KEY_PREFIX "%s", base, access_key());
   else
     written = snprintf(out, out_size, "%.*s", (int)strlen(base) - 1, base);
@@ -286,7 +284,7 @@ static int strip_key(const char **path, size_t *path_len) {
   const size_t full_len = strlen(KEY_PREFIX) + KEY_LEN + 1;
   char key[KEY_LEN + 1];
 
-  if (!token_required() || *path_len <= full_len || !starts_with(*path, *path_len, KEY_PREFIX) ||
+  if (!lan_token_required() || *path_len <= full_len || !starts_with(*path, *path_len, KEY_PREFIX) ||
       (*path)[full_len - 1] != '/')
     return -1;
   snprintf(key, sizeof(key), "%.*s", KEY_LEN, *path + strlen(KEY_PREFIX));
@@ -562,9 +560,9 @@ void hdhomerun_discovery_update(void) {
     hdhomerun_discovery_stop();
     return;
   }
-  if (token_required()) {
+  if (lan_token_required()) {
     /* Announcing the key would hand it to everyone in the LAN */
-    logger(LOG_WARN, "HDHomeRun discovery is unavailable while r2h-token is set, add the device manually");
+    logger(LOG_WARN, "hdhomerun-discovery is disabled because r2h-token is set, add the device manually");
     hdhomerun_discovery_stop();
     return;
   }

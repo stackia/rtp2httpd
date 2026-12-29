@@ -955,7 +955,7 @@ return view.extend({
       "hdhomerun_discovery",
       _("HDHomeRun Discovery"),
       _(
-        "Let software in the LAN discover the HDHomeRun device. Has no effect if R2H Token is set."
+        "Let software in the LAN discover the HDHomeRun device. Disabled automatically while R2H Token is set."
       )
     );
     o.default = "0";
@@ -967,7 +967,7 @@ return view.extend({
       "dlna_dms",
       _("DLNA Media Server"),
       _(
-        "Offer the channels to TVs and players as a DLNA media server. Has no effect if R2H Token is set."
+        "Offer the channels to TVs and players as a DLNA media server. Disabled automatically while R2H Token is set."
       )
     );
     o.default = "0";

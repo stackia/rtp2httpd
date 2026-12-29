@@ -90,7 +90,7 @@ The key is derived from `r2h-token`. It can only read the channel list, play liv
 
 > [!WARNING]
 > - Anyone who has this address can watch all live channels. Keep it as safe as the token, and use a long random token
-> - With `r2h-token` set, discovery requests are not answered, as that would disclose the key to the whole LAN
+> - While `r2h-token` is set, `hdhomerun-discovery` is disabled automatically even if you turned it on, as discovery would disclose the key to the whole LAN. It resumes once you remove `r2h-token` and reload the configuration
 > - HTTP is unencrypted. Do not use this method to let Plex connect over the public internet
 
 If `hostname` is set, LAN devices may use the IP address of the server instead of that hostname to access the device endpoints and live streams, provided that they are in the same subnet as the server. All other addresses still check `hostname` strictly.
