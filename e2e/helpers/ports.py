@@ -9,6 +9,10 @@ rtp2httpd binds it.  CI failures such as ``rtp2httpd did not start on port
 Listen ports are therefore taken from a per-xdist-worker range below those
 ephemeral windows.  A short cooldown avoids immediately recycling a port that
 may still be in TIME_WAIT after the previous process exits.
+
+Separate pytest sessions share these ranges, and SO_REUSEPORT lets their servers
+bind the same port unnoticed. To run several at once on one host, give each its
+own window through ``R2H_E2E_PORT_RANGE``, e.g. ``14000-20100``.
 """
 
 from __future__ import annotations
@@ -48,10 +52,14 @@ def worker_port_range() -> tuple[int, int]:
     # fixed non-ephemeral window when needed instead of wrapping worker IDs
     # onto another worker's range (e.g. gw0 and gw8 on a 16-core machine).
     range_count = max(_DEFAULT_RANGES, int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")))
-    range_size = (_RANGE_SIZE * _DEFAULT_RANGES) // range_count
+    base, window = _RANGE_BASE, _RANGE_SIZE * _DEFAULT_RANGES
+    if custom := os.environ.get("R2H_E2E_PORT_RANGE"):
+        first, last = (int(part) for part in custom.split("-"))
+        base, window = first, last - first
+    range_size = window // range_count
     if range_size < _COOLDOWN + 2:
         raise RuntimeError(f"Too many E2E workers for isolated port allocation: {range_count}")
-    start = _RANGE_BASE + (xdist_worker_index() % range_count) * range_size
+    start = base + (xdist_worker_index() % range_count) * range_size
     return start, start + range_size
 
 

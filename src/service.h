@@ -195,6 +195,9 @@ service_t *service_create_with_query_merge(service_t *configured_service, const 
  */
 service_t *service_clone(service_t *service);
 
+/** Set the Unix time range on a private copy of an M3U catch-up service. */
+int service_set_catchup_range(service_t *service, const char *range);
+
 /**
  * Free service structure allocated by service creation functions
  *

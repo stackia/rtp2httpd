@@ -14,6 +14,22 @@
  */
 void fdmap_set(int fd, connection_t *c);
 
+/**
+ * Callback for descriptors that belong neither to a client nor to a stream. The
+ * poller is edge-triggered: read or write until EAGAIN.
+ */
+typedef void (*worker_fd_handler_t)(int fd, uint32_t events, void *user_data);
+
+/**
+ * Watch a descriptor in the event loop of this worker. The descriptor must be
+ * removed with worker_remove_fd() before it is closed; both may happen inside a
+ * callback.
+ * @param events Bitmask of POLLER_* events
+ * @return 0 on success, -1 on error
+ */
+int worker_add_fd(int fd, uint32_t events, worker_fd_handler_t handler, void *user_data);
+void worker_remove_fd(int fd);
+
 /** Install the worker SIGHUP handler before startup signals are unblocked. */
 void worker_install_sighup_handler(void);
 

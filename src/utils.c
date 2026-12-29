@@ -6,6 +6,7 @@
 #include "rtp2httpd.h"
 #include "status.h"
 #include "supervisor.h"
+#include "vendor/md5/md5.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -278,6 +279,18 @@ int logger(loglevel_t level, const char *format, ...) {
 
   /* Clamp on truncation: vsnprintf returns the length it *would* have written. */
   body_len = ((size_t)body_written >= avail) ? avail - 1 : (size_t)body_written;
+
+  /* URLs also occur in proxy diagnostics and error paths. Redact before
+   * the same message goes to stdout and the status log. */
+  if (memchr(message, '=', (size_t)prefix_len + body_len)) {
+    char *value = message;
+    while ((value = strcasestr(value, "r2h-token=")) != NULL) {
+      value += sizeof("r2h-token=") - 1;
+      size_t len = strcspn(value, "& \t\r\n");
+      memset(value, '*', len);
+      value += len;
+    }
+  }
 
   /* Ensure the buffer ends with '\n'. Decision is based on the actual buffer
    * content (not the format string), so a trailing '\n' lost to truncation is
@@ -602,9 +615,7 @@ int sockaddr_format_ip(const struct sockaddr *sa, char *buf, size_t size) {
 }
 
 char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto) {
-  const char *host = NULL;
-  const char *proto = "http";
-  char *base_url = NULL;
+  char *base_url;
 
   if (config.use_relative_path_in_m3u) {
     const char *prefix = (config.app_path_prefix && config.app_path_prefix[0] != '\0') ? config.app_path_prefix : "";
@@ -619,6 +630,14 @@ char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host
     snprintf(base_url, url_len, "%s/", prefix);
     return base_url;
   }
+
+  return build_absolute_base_url(host_header, x_forwarded_host, x_forwarded_proto);
+}
+
+char *build_absolute_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto) {
+  const char *host = NULL;
+  const char *proto = "http";
+  char *base_url = NULL;
 
   /* Extract protocol from config.hostname if configured */
   char config_protocol[16] = {0};
@@ -680,4 +699,46 @@ char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host
   }
 
   return base_url;
+}
+
+void hmac_md5(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[16]) {
+  MD5Context ctx;
+  uint8_t block[64] = {0};
+  uint8_t pad[64];
+
+  if (key_len > sizeof(block)) {
+    md5Init(&ctx);
+    md5Update(&ctx, (uint8_t *)(uintptr_t)key, key_len);
+    md5Finalize(&ctx);
+    memcpy(block, ctx.digest, sizeof(ctx.digest));
+  } else {
+    memcpy(block, key, key_len);
+  }
+
+  for (size_t i = 0; i < sizeof(pad); i++)
+    pad[i] = block[i] ^ 0x36;
+  md5Init(&ctx);
+  md5Update(&ctx, pad, sizeof(pad));
+  md5Update(&ctx, (uint8_t *)(uintptr_t)data, data_len);
+  md5Finalize(&ctx);
+  memcpy(out, ctx.digest, 16);
+
+  for (size_t i = 0; i < sizeof(pad); i++)
+    pad[i] = block[i] ^ 0x5c;
+  md5Init(&ctx);
+  md5Update(&ctx, pad, sizeof(pad));
+  md5Update(&ctx, out, 16);
+  md5Finalize(&ctx);
+  memcpy(out, ctx.digest, 16);
+}
+
+int constant_time_equal(const char *a, const char *b) {
+  size_t len = strlen(a);
+  volatile uint8_t diff = 0;
+
+  if (len != strlen(b))
+    return 0;
+  for (size_t i = 0; i < len; i++)
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
 }

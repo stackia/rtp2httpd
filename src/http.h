@@ -29,7 +29,11 @@ typedef enum {
   STATUS_304,
   STATUS_400,
   STATUS_401,
+  STATUS_403,
   STATUS_404,
+  STATUS_405,
+  STATUS_412,
+  STATUS_415,
   STATUS_429,
   STATUS_500,
   STATUS_503,
@@ -50,6 +54,7 @@ typedef struct {
   char x_forwarded_host[256];
   char x_forwarded_proto[16];
   int x_request_snapshot;
+  int raw_headers_truncated;
   char cookie[HTTP_COOKIE_BUFFER_SIZE];     /* Cookie header value for r2h-token extraction */
   char access_control_request_method[64];   /* CORS preflight method */
   char access_control_request_headers[512]; /* CORS preflight headers */
@@ -86,6 +91,15 @@ void http_request_cleanup(http_request_t *req);
 int http_parse_request(char *inbuf, int *in_len, http_request_t *req);
 
 /**
+ * Look up a request header (case-insensitive) that has no field of its own in
+ * http_request_t. Not available once the request was released, i.e. after a
+ * stream started. Host, Connection, X-Forwarded-* and other headers that are
+ * not passed on to upstream servers cannot be found.
+ * @return 0 if found, -1 if absent, -2 if longer than the buffer
+ */
+int http_request_get_header(const http_request_t *req, const char *name, char *out, size_t out_size);
+
+/**
  * Send HTTP response headers via connection output buffer
  * For SSE (Server-Sent Events), pass "text/event-stream" as content_type which
  * includes Cache-Control and Connection headers automatically.
@@ -116,6 +130,18 @@ int http_send_body(connection_t *c, const uint8_t *body, size_t body_len);
 int http_send_file_body(connection_t *c, int file_fd, size_t file_size);
 
 /**
+ * Send headers with a Content-Length and the body.
+ * @param content_type NULL to skip
+ * @param extra_headers See send_http_headers()
+ * @param body NULL if body_len is 0
+ */
+void http_send_response(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                        const char *body, size_t body_len);
+
+/** @param allow Value of the Allow header */
+void http_send_405(connection_t *c, const char *allow);
+
+/**
  * Decode percent-encoded sequences in-place within a URL component
  * @param str String to decode
  * @return 0 on success, -1 on invalid encoding
@@ -137,6 +163,7 @@ int http_url_decode_text(char *str);
  * @return Newly allocated encoded string (caller must free), or NULL on error
  */
 char *http_url_encode(const char *str);
+char *http_url_encode_component(const char *str); /* Also escape '/' */
 
 /* Max sanitized download filename (excluding NUL), including the .ts suffix. */
 #ifndef HTTP_DOWNLOAD_FILENAME_MAX

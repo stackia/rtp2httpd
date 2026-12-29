@@ -117,6 +117,12 @@ const char *get_upstream_interface_for_http(const char *override);
 char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
 
 /**
+ * Same as build_proxy_base_url(), but never relative: use-relative-path-in-m3u
+ * is meant for playlists only.
+ */
+char *build_absolute_base_url(const char *host_header, const char *x_forwarded_host, const char *x_forwarded_proto);
+
+/**
  * Get local IP address for FCC packets
  * Uses the configured upstream interface for FCC, or falls back to first
  * non-loopback address
@@ -272,5 +278,13 @@ int str_appendf(char *buf, size_t size, size_t *len, const char *format, ...) __
 #define likely(x) (x)
 #define unlikely(x) (x)
 #endif
+
+/**
+ * HMAC-MD5 (RFC 2104). MD5 collisions do not affect its use as a MAC.
+ */
+void hmac_md5(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[16]);
+
+/** Compare two strings in a time that depends only on their lengths. */
+int constant_time_equal(const char *a, const char *b);
 
 #endif /* __UTILS_H__ */

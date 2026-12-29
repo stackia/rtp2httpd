@@ -1,7 +1,19 @@
 import { clsx } from "clsx";
 import { AlertTriangle, ExternalLink, ListChecks, RefreshCw } from "lucide-react";
-import { Activity, StrictMode, startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  StrictMode,
+  startTransition,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
+import { CastPanel } from "../components/player/cast-panel";
+import { CastPicker } from "../components/player/cast-picker";
 import {
   ChannelList,
   nextScrollBehaviorRef as channelListNextScrollBehaviorRef,
@@ -13,12 +25,14 @@ import { SettingsDropdown } from "../components/player/settings-dropdown";
 import { VideoPlayer } from "../components/player/video-player";
 import { Button, buttonVariants } from "../components/ui/button";
 import { Card } from "../components/ui/card";
+import { useCast } from "../hooks/use-cast";
 import { useCurrentVideoProgram } from "../hooks/use-current-video-program";
 import { useLocale } from "../hooks/use-locale";
 import { usePersistedEnum } from "../hooks/use-persisted-enum";
 import { usePlayerAppearance } from "../hooks/use-player-appearance";
 import { usePlayerTranslation } from "../hooks/use-player-translation";
 import { useTheme } from "../hooks/use-theme";
+import { type CastSelection, castRange, findCastChannel, getCastSourcePath } from "../lib/cast";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { isDocumentPictureInPictureSupported } from "../lib/document-picture-in-picture";
 import { loadEPG } from "../lib/epg-loader";
@@ -236,9 +250,11 @@ function PlayerPage() {
     [resetCurrentVideoTime],
   );
 
+  const [castWindow, setCastWindow] = useState("");
   const handleProgramSelect = useCallback(
     (programStart: Date, programEnd: Date) => {
       const goingLive = programEnd.getTime() >= Date.now() - NEAR_LIVE_EDGE_MS;
+      if (!goingLive) setCastWindow(castRange(programStart, programEnd));
       handleVideoSeek(programStart, goingLive);
     },
     [handleVideoSeek],
@@ -312,6 +328,44 @@ function PlayerPage() {
     [resetCurrentVideoTime],
   );
 
+  // Follow the device when another viewer changed its channel
+  const handleRemoteCastSource = useCallback(
+    ({ source: sourcePath, catchup }: CastSelection) => {
+      const match = metadata ? findCastChannel(metadata.channels, sourcePath) : null;
+      if (!match) return false;
+      selectChannel(match.channel);
+      setActiveSourceIndex(match.sourceIndex);
+      setCastWindow(catchup);
+      if (catchup) {
+        setSeekAtLiveEdge(false);
+        setStreamStartTime(new Date(Number(catchup.split("-")[0]) * 1000));
+      }
+      return true;
+    },
+    [metadata, selectChannel],
+  );
+
+  // Programme at the current playback position (stream start + media clock)
+  const currentVideoProgram = useCurrentVideoProgram(playbackClock, currentEpgChannelId, epgData, streamStartTime);
+
+  const cast = useCast({
+    catchup: seekAtLiveEdge ? "" : castWindow,
+    onResume: (position) => handleVideoSeek(position, false),
+    onHandoff: () => {
+      if (seekAtLiveEdge) return "";
+      const position = clampCatchupStartTime(mseToWallClock(playbackClock.get(), streamStartTime));
+      const range = castRange(position, currentVideoProgram?.end);
+      setCastWindow(range);
+      resetCurrentVideoTime();
+      setStreamStartTime(position);
+      return range;
+    },
+    sourcePath: activeSource ? getCastSourcePath(activeSource.url) : null,
+    ready: metadata !== null && currentChannel !== null,
+    onRemoteSource: handleRemoteCastSource,
+  });
+  const isCasting = cast.target !== null;
+
   // Save last played channel when in live mode
   useEffect(() => {
     if (currentChannel && playMode === "live") {
@@ -339,9 +393,6 @@ function PlayerPage() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, [metadata, currentChannel, selectChannel]);
-
-  // Programme at the current playback position (stream start + media clock)
-  const currentVideoProgram = useCurrentVideoProgram(playbackClock, currentEpgChannelId, epgData, streamStartTime);
 
   const handleLocaleChange = useCallback(
     (nextLocale: Locale) => {
@@ -522,6 +573,15 @@ function PlayerPage() {
     }
   }, []);
 
+  // Show the guide while the TV plays, preserving the selected programme.
+  const enterCastMode = useEffectEvent(() => {
+    if (isFullscreen) void handleFullscreenToggle();
+    else setShowSidebar(true);
+  });
+  useEffect(() => {
+    if (isCasting) enterCastMode();
+  }, [isCasting]);
+
   const handleSeamlessSwitchChange = useCallback(
     (enabled: boolean) => {
       if (!supportsSeamlessSwitch) return;
@@ -606,34 +666,57 @@ function PlayerPage() {
         <div className="flex flex-col split:flex-row flex-1 overflow-hidden">
           {/* Video Player - Stacked: fixed aspect ratio at top, Split: fills left side, Fullscreen: fills the page */}
           <div className={clsx("w-full sticky split:static split:flex-1 shrink-0", isFullscreen && "flex-1")}>
-            <VideoPlayer
-              channel={currentChannel}
-              segments={playbackSegments}
-              playMode={playMode}
-              onError={handleVideoError}
-              locale={locale}
-              currentProgram={currentVideoProgram}
-              epgPrograms={catchupPrograms}
-              catchupPrograms={catchupPrograms}
-              onSeek={handleVideoSeek}
-              onStreamStartTimeChange={setStreamStartTime}
-              streamStartTime={streamStartTime}
-              clock={playbackClock}
-              onChannelNavigate={handleChannelNavigate}
-              prevChannel={prevChannel}
-              nextChannel={nextChannel}
-              showSidebar={showSidebar}
-              onToggleSidebar={handleToggleSidebar}
-              isFullscreen={isFullscreen}
-              onFullscreenToggle={handleFullscreenToggle}
-              seamlessSwitch={supportsSeamlessSwitch && seamlessSwitch}
-              autoDeinterlace={autoDeinterlace}
-              pictureEnhancement={pictureEnhancement}
-              pictureInPictureMode={pictureInPictureMode}
-              activeSourceIndex={activeSourceIndex}
-              onSourceChange={handleSourceChange}
-              onPlaybackStarted={handlePlaybackStarted}
-            />
+            {isCasting ? (
+              <CastPanel
+                cast={cast}
+                catchupRange={seekAtLiveEdge ? "" : castWindow}
+                program={currentVideoProgram}
+                onSeek={(range) => {
+                  if (range === castWindow) {
+                    cast.restart();
+                    return;
+                  }
+                  setCastWindow(range);
+                  handleVideoSeek(new Date(Number(range.split("-")[0]) * 1000), false);
+                }}
+                onGoLive={() => handleVideoSeek(new Date(), true)}
+                channel={currentChannel}
+                locale={locale}
+                activeSourceIndex={activeSourceIndex}
+                onSourceChange={handleSourceChange}
+                onChannelNavigate={handleChannelNavigate}
+              />
+            ) : (
+              <VideoPlayer
+                channel={currentChannel}
+                segments={playbackSegments}
+                playMode={playMode}
+                onError={handleVideoError}
+                locale={locale}
+                currentProgram={currentVideoProgram}
+                epgPrograms={catchupPrograms}
+                catchupPrograms={catchupPrograms}
+                onSeek={handleVideoSeek}
+                onStreamStartTimeChange={setStreamStartTime}
+                streamStartTime={streamStartTime}
+                clock={playbackClock}
+                onChannelNavigate={handleChannelNavigate}
+                prevChannel={prevChannel}
+                nextChannel={nextChannel}
+                showSidebar={showSidebar}
+                onToggleSidebar={handleToggleSidebar}
+                isFullscreen={isFullscreen}
+                onFullscreenToggle={handleFullscreenToggle}
+                seamlessSwitch={supportsSeamlessSwitch && seamlessSwitch}
+                autoDeinterlace={autoDeinterlace}
+                pictureEnhancement={pictureEnhancement}
+                pictureInPictureMode={pictureInPictureMode}
+                activeSourceIndex={activeSourceIndex}
+                onSourceChange={handleSourceChange}
+                onPlaybackStarted={handlePlaybackStarted}
+                onCast={cast.enabled ? cast.openPicker : undefined}
+              />
+            )}
           </div>
 
           {/* Sidebar - Stacked: always visible (below video, hidden in fullscreen), Split: toggle-able side panel (visible in fullscreen).
@@ -697,6 +780,8 @@ function PlayerPage() {
             </div>
           </div>
         </div>
+
+        {cast.isPickerOpen && <CastPicker cast={cast} locale={locale} />}
 
         <PlayerToast toast={toast} />
 

@@ -2,6 +2,7 @@
 #include "buffer_pool.h"
 #include "configuration.h"
 #include "connection.h"
+#include "dlna_dmc.h"
 #include "http.h"
 #include "http_headers.h"
 #include "http_proxy_rewrite.h"
@@ -9,6 +10,7 @@
 #include "poller.h"
 #include "service.h"
 #include "status.h"
+#include "upnp_didl.h"
 #include "utils.h"
 #include "worker.h"
 #include <errno.h>
@@ -541,8 +543,10 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     session->rewrite_body_buffer[session->rewrite_body_buffer_used] = '\0';
 
     /* Build base URL and rewrite context */
-    char *base_url = build_proxy_base_url(session->host_header, session->x_forwarded_host, session->x_forwarded_proto);
-    if (!base_url) {
+    char *base_url = session->conn->cast_id ? NULL
+                                            : build_proxy_base_url(session->host_header, session->x_forwarded_host,
+                                                                   session->x_forwarded_proto);
+    if (!session->conn->cast_id && !base_url) {
       logger(LOG_ERROR, "HTTP Proxy: Failed to build base URL for rewriting");
       return -1;
     }
@@ -550,6 +554,7 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
     rewrite_context_t ctx = {.upstream_host = session->target_host,
                              .upstream_port = session->target_port,
                              .upstream_path = session->target_path,
+                             .cast_id = session->conn->cast_id,
                              .base_url = base_url};
 
     int rewrite_result = rewrite_m3u_content(&ctx, session->rewrite_body_buffer, &rewritten, &rewritten_size);
@@ -572,10 +577,13 @@ static int http_proxy_finalize_rewrite(http_proxy_session_t *session) {
   /* Rebuild headers in place; the saved copy is not needed after finalization. */
   for (char *line = strtok(session->saved_response_headers, "\r\n"); line; line = strtok(NULL, "\r\n")) {
     if (strncasecmp(line, "Content-Length:", 15) == 0 || strncasecmp(line, "Transfer-Encoding:", 18) == 0 ||
-        strncasecmp(line, "Trailer:", 8) == 0)
+        strncasecmp(line, "Trailer:", 8) == 0 ||
+        (session->conn->cast_id && strncasecmp(line, "Content-Type:", 13) == 0))
       continue;
     failed |= str_appendf(headers, sizeof(headers), &headers_len, "%s\r\n", line);
   }
+  if (session->conn->cast_id)
+    failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Type: application/vnd.apple.mpegurl\r\n");
   failed |= str_appendf(headers, sizeof(headers), &headers_len, "Content-Length: %zu\r\n", rewritten_size);
 
   if (failed || connection_queue_output(session->conn, (const uint8_t *)headers, headers_len) < 0 ||
@@ -818,6 +826,54 @@ static void http_proxy_mark_redirect_seek_tz(const http_proxy_session_t *session
     logger(LOG_DEBUG, "HTTP Proxy: Marked redirect seek times as UTC");
 }
 
+/**
+ * Request the target of a redirect in place of the current one. Devices using
+ * a lan_media.h URL may play that channel only, while a rewritten Location
+ * carries the r2h-token and is subject to the Host check.
+ * @return 0 if the request is in progress, -1 on failure
+ */
+static int http_proxy_follow_redirect(http_proxy_session_t *session, const char *location) {
+  char resolved[HTTP_PROXY_PATH_SIZE * 2];
+  char url[HTTP_PROXY_PATH_SIZE * 2];
+
+  if (session->redirects_followed >= HTTP_PROXY_MAX_REDIRECTS) {
+    logger(LOG_ERROR, "HTTP Proxy: Too many redirects");
+    return -1;
+  }
+  session->redirects_followed++;
+
+  if (strncasecmp(location, "http://", 7) == 0) {
+    location += 7;
+  } else if (strstr(location, "://") && strcspn(location, "/?#") > strcspn(location, ":")) {
+    /* The query may hold credentials of the upstream */
+    logger(LOG_ERROR, "HTTP Proxy: Cannot follow a redirect of a live channel to %.*s", (int)strcspn(location, "?#"),
+           location);
+    return -1;
+  } else if (strncmp(location, "//", 2) == 0) {
+    location += 2;
+  } else {
+    if (rewrite_resolve_relative_url(location, session->target_host, session->target_port, session->target_path,
+                                     resolved, sizeof(resolved)) < 0)
+      return -1;
+    location = resolved + 7;
+  }
+  snprintf(url, sizeof(url), "http://%.*s", (int)strcspn(location, "#"), location);
+
+  worker_cleanup_socket_from_epoll(session->epoll_fd, session->socket);
+  session->socket = -1;
+  session->response_buffer_pos = 0;
+  session->response_content_type[0] = '\0';
+  session->content_length = -1;
+  session->transfer_encoding_seen = 0;
+  session->response_is_chunked = 0;
+  session->unsupported_transfer_coding = 0;
+
+  logger(LOG_DEBUG, "HTTP Proxy: Following redirect to %s", url);
+  if (http_proxy_parse_url(session, url) < 0)
+    return -1;
+  return http_proxy_connect(session);
+}
+
 static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
   struct phr_header headers[HTTP_HEADERS_MAX];
   size_t num_headers = HTTP_HEADERS_MAX;
@@ -874,6 +930,12 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
     }
   }
 
+  /* https is the one target left to the device: the proxy cannot fetch it, and
+   * the Location is passed on as it is */
+  if (session->conn->lan_media && has_location && http_proxy_is_redirect_status(status) &&
+      strncasecmp(location_header, "https://", 8) != 0)
+    return http_proxy_follow_redirect(session, location_header) < 0 ? -1 : 1;
+
   /* Check if a successful response body needs rewriting (M3U content). URL
    * extension takes precedence; fall back to Content-Type only when the URL
    * is not M3U-like. Non-2xx responses must retain normal HTTP semantics,
@@ -885,6 +947,12 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
 
   if (session->response_status_code >= 200 && session->response_status_code < 300 && is_m3u_response &&
       strcasecmp(session->method, "HEAD") != 0) {
+    if (session->conn->lan_media && !session->conn->cast_id) {
+      /* Its rewritten URLs would hand the r2h-token to the device */
+      logger(LOG_ERROR,
+             "HTTP Proxy: A live channel for LAN devices has to be MPEG-TS, but the upstream sent a playlist");
+      return -1;
+    }
     if (session->transfer_encoding_seen && (!session->response_is_chunked || session->unsupported_transfer_coding)) {
       logger(LOG_ERROR, "HTTP Proxy: Unsupported Transfer-Encoding for M3U rewrite");
       return -1;
@@ -928,6 +996,16 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
      * should_set_r2h_cookie is set.
      */
     int is_redirect = http_proxy_is_redirect_status(session->response_status_code);
+    int is_lan_media = session->conn->lan_media && status >= 200 && status < 300;
+    if (is_lan_media && session->conn->cast_id) {
+      const char *type = session->response_content_type;
+      if (session->conn->cast_resource && !is_m3u_response && strcasecmp(session->method, "HEAD") != 0)
+        dlna_dmc_track_stream(session->conn, session->conn->cast_id);
+      /* Keep the upstream MIME type for arbitrary formats and HLS resources. */
+      is_lan_media = !session->conn->cast_resource && !is_m3u_response && !channel_format(session->target_path) &&
+                     (!*type || !strncasecmp(type, "video/mp2t", 10) || !strncasecmp(type, "video/mpeg", 10) ||
+                      !strncasecmp(type, "application/octet-stream", 24));
+    }
     char rewritten_location[HTTP_PROXY_PATH_SIZE];
     int location_rewritten = 0;
 
@@ -952,9 +1030,10 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
       }
     }
 
-    if (location_rewritten) {
+    if (location_rewritten || is_lan_media) {
       /*
-       * Rebuild headers with modified Location from the structured parse.
+       * Rebuild headers with modified Location or DLNA headers from the
+       * structured parse.
        */
       char rebuilt_headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE];
       size_t rebuilt_len = 0;
@@ -966,13 +1045,18 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
         const struct phr_header *header = &headers[i];
         if (!header->name)
           continue;
-        if (http_header_name_is(header, "Location"))
+        if (is_lan_media && http_header_name_is(header, "Content-Type"))
+          continue;
+        if (location_rewritten && http_header_name_is(header, "Location"))
           failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "Location: %s\r\n",
                                 rewritten_location);
         else
           failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "%.*s: %.*s\r\n",
                                 (int)header->name_len, header->name, (int)header->value_len, header->value);
       }
+      if (is_lan_media)
+        failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "Content-Type: %s\r\n%s",
+                              UPNP_LIVE_MIME_TYPE, UPNP_LIVE_RESPONSE_HEADERS);
       if (failed) {
         logger(LOG_ERROR, "HTTP Proxy: Rebuilt headers too large");
         return -1;
@@ -1101,6 +1185,9 @@ int http_proxy_handle_socket_event(http_proxy_session_t *session, uint32_t event
         break; /* EAGAIN or need more data - wait for next event */
       progress += result;
     }
+    /* A redirect was followed, the events belong to the previous socket */
+    if (session->state == HTTP_PROXY_STATE_CONNECTING)
+      return progress;
   }
 
   /* Check hard socket errors AFTER draining readable data.  Linux may report

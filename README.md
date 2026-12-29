@@ -27,6 +27,12 @@ rtp2httpd 是一个 IPTV 转发服务器，支持将组播 RTP/UDP、RTSP 转换
   - 支持 Reed-Solomon FEC 冗余恢复，可抵抗轻度丢包（需组播上游支持 FEC）
 - **频道快照**：支持通过 HTTP 请求快速获取频道的快照图片，降低播放端解码压力
 
+### 🏠 局域网设备接入
+
+- **HDHomeRun 模拟**：在 Plex、Emby、Jellyfin 等客户端中[手动添加网络调谐器](docs/guide/hdhomerun.md)，收看和录制直播频道
+- **DLNA 媒体服务器**：不支持导入 M3U 的电视和播放器也能[浏览并播放频道](docs/guide/dlna-server.md)
+- **投屏到电视**：在手机浏览器中选择直播频道或回看节目，[投屏到 DLNA 电视](docs/guide/dlna-cast.md)播放
+
 ### ⚡ FCC 快速换台技术
 
 - **支持运营商 FCC 协议**：搭配运营商 FCC 服务器，实现毫秒级换台响应，媲美原生 IPTV 机顶盒

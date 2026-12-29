@@ -182,6 +182,8 @@ http://192.168.1.1:5140/http/iptv.example.com/channel1?r2h-ifname=eth0
 
 如果本次请求已经按 User-Agent 的 `TZ/` 或 `r2h-seek-tz` 把时移时间换算成了 UTC，改写后的 `http://` / `rtsp://` 地址会自动追加 `r2h-seek-tz=UTC`，避免播放器跟随重定向时再被换算一次。详见 [时间处理说明](./time-processing.md#经过-30x-重定向时)。
 
+对于 HDHomeRun 和 DLNA 设备使用的 `/live/`、`/cast/`、`/catchup/` 和 `/hls/` 地址，rtp2httpd 会直接跟随 `http://` 重定向，最多 5 次。
+
 ### 注意事项
 
 - 仅支持 HTTP 上游（不支持 HTTPS）

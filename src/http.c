@@ -23,7 +23,11 @@ static const char *const status_lines[] = {
     [STATUS_304] = "304 Not Modified",
     [STATUS_400] = "400 Bad Request",
     [STATUS_401] = "401 Unauthorized",
+    [STATUS_403] = "403 Forbidden",
     [STATUS_404] = "404 Not Found",
+    [STATUS_405] = "405 Method Not Allowed",
+    [STATUS_412] = "412 Precondition Failed",
+    [STATUS_415] = "415 Unsupported Media Type",
     [STATUS_429] = "429 Too Many Requests",
     [STATUS_500] = "500 Internal Server Error",
     [STATUS_503] = "503 Service Unavailable",
@@ -95,6 +99,22 @@ int http_send_body(connection_t *c, const uint8_t *body, size_t body_len) {
   return connection_queue_output_and_flush(c, body_len ? body : NULL, body_len);
 }
 
+void http_send_response(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                        const char *body, size_t body_len) {
+  char headers[1024];
+
+  snprintf(headers, sizeof(headers), "Content-Length: %zu\r\n%s", body_len, extra_headers ? extra_headers : "");
+  send_http_headers(c, status, content_type, headers);
+  http_send_body(c, (const uint8_t *)body, body_len);
+}
+
+void http_send_405(connection_t *c, const char *allow) {
+  char headers[128];
+
+  snprintf(headers, sizeof(headers), "Allow: %s\r\n", allow);
+  http_send_response(c, STATUS_405, NULL, headers, NULL, 0);
+}
+
 int http_send_file_body(connection_t *c, int file_fd, size_t file_size) {
   int dup_fd;
 
@@ -155,7 +175,7 @@ int http_url_decode_text(char *str) {
   return 0;
 }
 
-char *http_url_encode(const char *str) {
+static char *encode_url(const char *str, int keep_slash) {
   static const char hex_chars[] = "0123456789ABCDEF";
   size_t len;
   size_t encoded_len = 0;
@@ -170,7 +190,7 @@ char *http_url_encode(const char *str) {
   /* Calculate required buffer size */
   for (i = 0; i < len; i++) {
     unsigned char c = (unsigned char)str[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || (keep_slash && c == '/')) {
       encoded_len++;
     } else {
       encoded_len += 3; /* %XX */
@@ -185,7 +205,7 @@ char *http_url_encode(const char *str) {
   /* Encode the string */
   for (i = 0, j = 0; i < len; i++) {
     unsigned char c = (unsigned char)str[i];
-    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') {
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || (keep_slash && c == '/')) {
       encoded[j++] = c;
     } else {
       encoded[j++] = '%';
@@ -197,6 +217,9 @@ char *http_url_encode(const char *str) {
 
   return encoded;
 }
+
+char *http_url_encode(const char *str) { return encode_url(str, 1); }
+char *http_url_encode_component(const char *str) { return encode_url(str, 0); }
 
 static int http_filename_forbidden_char(unsigned char c) {
   return c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
@@ -467,11 +490,33 @@ static void http_request_append_raw_header(http_request_t *req, const struct phr
 
   if (!value || value_len == 0)
     return;
-  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1)
+  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1) {
+    req->raw_headers_truncated = 1;
     return;
+  }
 
   str_appendf(req->raw_headers, sizeof(req->raw_headers), &req->raw_headers_len, "%.*s: %.*s\r\n",
               (int)header->name_len, header->name, (int)value_len, value);
+}
+
+int http_request_get_header(const http_request_t *req, const char *name, char *out, size_t out_size) {
+  size_t name_len = strlen(name);
+  const char *line = req->raw_headers;
+
+  while (*line) {
+    size_t line_len = strcspn(line, "\r\n");
+    if (line_len >= name_len + 2 && strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
+      size_t value_len = line_len - name_len - 2;
+      if (value_len >= out_size)
+        return -2;
+      memcpy(out, line + name_len + 2, value_len);
+      out[value_len] = '\0';
+      return 0;
+    }
+    line += line_len;
+    line += strspn(line, "\r\n");
+  }
+  return -1;
 }
 
 static int http_header_is_forwarded(const struct phr_header *header) {

@@ -1,5 +1,6 @@
 import { clsx } from "clsx";
 import {
+  Cast,
   History,
   Maximize,
   Minimize,
@@ -16,7 +17,7 @@ import {
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { usePlayerTranslation } from "../../hooks/use-player-translation";
 import type { Locale } from "../../lib/locale";
-import { createProgramTimeline, programProgressToWallClock } from "../../lib/program-timeline";
+import { createProgramTimeline, formatPlaybackTime, programProgressToWallClock } from "../../lib/program-timeline";
 import type { PlayerMediaInfo, PlayerRenderState } from "../../playback-engine";
 import { isNearLiveWallClock, type LiveSessionAnchor, mseToWallClock } from "../../playback-engine/timeline/wall-clock";
 import type { Channel, EPGProgram } from "../../types/player";
@@ -69,6 +70,8 @@ interface PlayerControlsProps {
   // Source selector
   activeSourceIndex?: number;
   onSourceChange?: (index: number) => void;
+  /** Open the choice of casting devices; undefined while the server has casting turned off. */
+  onCast?: () => void;
 }
 
 const COMPACT_BUTTON_CLASS = "[@container_video_(max-height:_320px)]:p-1 md:[@container_video_(max-height:_320px)]:p-1";
@@ -84,17 +87,6 @@ function formatTime(date: Date, withSeconds = false) {
     minute: "2-digit",
     second: withSeconds ? "2-digit" : undefined,
   });
-}
-
-function formatDuration(seconds: number) {
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor((seconds % 3600) / 60);
-  const secs = Math.floor(seconds % 60);
-
-  if (hours > 0) {
-    return `${hours}:${minutes.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
-  }
-  return `${minutes}:${secs.toString().padStart(2, "0")}`;
 }
 
 function usePlaybackTimelineState(currentProgram: EPGProgram | null, seekStartTime: Date, currentTime: number) {
@@ -381,7 +373,7 @@ const PlayerTimeDisplay = memo(function PlayerTimeDisplay({
     <div className="hidden whitespace-nowrap text-[11px] leading-none text-blue-50/75 tabular-nums min-[360px]:block md:text-sm md:leading-normal">
       {currentProgram ? (
         <span>
-          {formatDuration(elapsedTime)} / {formatDuration(duration)}
+          {formatPlaybackTime(elapsedTime)} / {formatPlaybackTime(duration)}
         </span>
       ) : (
         <span className="font-medium">{formatTime(new Date(startTime.getTime() + elapsedTime * 1000), true)}</span>
@@ -419,6 +411,7 @@ function PlayerControlsComponent({
   onToggleSidebar,
   activeSourceIndex = 0,
   onSourceChange,
+  onCast,
 }: PlayerControlsProps) {
   const t = usePlayerTranslation(locale);
   const isEffectivelyMuted = isMuted || volume <= 0;
@@ -603,6 +596,17 @@ function PlayerControlsComponent({
                   ))}
               </div>
             </div>
+          )}
+
+          {onCast && (
+            <button
+              type="button"
+              onClick={onCast}
+              className={clsx(PLAYER_CONTROL_BUTTON_CLASS, "cursor-pointer p-1 md:p-2", COMPACT_BUTTON_CLASS)}
+              title={t("cast")}
+            >
+              <Cast className={clsx("h-4 w-4 md:h-6 md:w-6", COMPACT_ICON_CLASS)} />
+            </button>
           )}
 
           {/* Fullscreen */}

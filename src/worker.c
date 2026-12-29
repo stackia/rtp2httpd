@@ -4,6 +4,7 @@
 #include "connection.h"
 #include "epg.h"
 #include "http_fetch.h"
+#include "lan_services.h"
 #include "m3u.h"
 #include "poller.h"
 #include "rtp2httpd.h"
@@ -27,6 +28,16 @@ typedef struct {
 
 /* fd -> connection map (hashmap-based for O(1) lookups) */
 static struct hashmap *fd_map = NULL;
+
+/* Descriptors registered through worker_add_fd() */
+typedef struct {
+  int fd;
+  worker_fd_handler_t handler;
+  void *user_data;
+} fd_handler_t;
+
+static struct hashmap *fd_handlers = NULL;
+static int worker_epfd = -1;
 
 /* Connection list head */
 static connection_t *conn_head = NULL;
@@ -79,6 +90,41 @@ static void fdmap_init(void) {
     logger(LOG_FATAL, "Failed to create fd map hashmap");
     exit(1);
   }
+}
+
+int worker_add_fd(int fd, uint32_t events, worker_fd_handler_t handler, void *user_data) {
+  fd_handler_t entry = {.fd = fd, .handler = handler, .user_data = user_data};
+
+  if (worker_epfd < 0)
+    return -1;
+  /* fd is the first member, so the fd map functions apply */
+  if (!fd_handlers)
+    fd_handlers = hashmap_new(sizeof(fd_handler_t), 0, 0, 0, hash_fd, compare_fds, NULL, NULL);
+  if (!fd_handlers)
+    return -1;
+  hashmap_set(fd_handlers, &entry);
+  if (hashmap_oom(fd_handlers))
+    return -1;
+  if (poller_add(worker_epfd, fd, events) < 0) {
+    hashmap_delete(fd_handlers, &entry);
+    return -1;
+  }
+  return 0;
+}
+
+void worker_remove_fd(int fd) {
+  fd_handler_t key = {.fd = fd};
+
+  if (fd_handlers && hashmap_delete(fd_handlers, &key))
+    poller_del(worker_epfd, fd);
+}
+
+static void dispatch_fd_handler(int fd, uint32_t events) {
+  fd_handler_t key = {.fd = fd};
+  const fd_handler_t *entry = fd_handlers ? hashmap_get(fd_handlers, &key) : NULL;
+
+  if (entry)
+    entry->handler(fd, events, entry->user_data);
 }
 
 /**
@@ -538,6 +584,9 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   signal(SIGPIPE, SIG_IGN);
   worker_install_sighup_handler();
 
+  worker_epfd = epfd;
+  lan_services_apply_config();
+
   int64_t last_tick = get_time_ms();
 
   while (!stop_flag) {
@@ -557,6 +606,8 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
       logger(LOG_INFO, "Received SIGHUP, reloading configuration");
       if (config_reload(NULL) != 0)
         logger(LOG_ERROR, "Configuration reload failed, keeping old config");
+      else
+        lan_services_apply_config();
       access_log_reopen();
     }
 
@@ -580,8 +631,10 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
       }
 
       connection_t *c = fdmap_get(fd);
-      if (!c)
+      if (!c) {
+        dispatch_fd_handler(fd, events[e].events);
         continue;
+      }
       if (fd == c->fd)
         handle_client_event(c, events[e].events);
       else
@@ -597,12 +650,19 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
       buffer_pool_try_shrink();
       tick_connections(now);
       tick_playlist_refresh(epfd, now);
+      lan_services_tick(now);
     }
     worker_drain_writes();
   }
 
   while (conn_head)
     worker_close_and_free_connection(conn_head);
+
+  lan_services_worker_stop();
+  worker_epfd = -1;
+  if (fd_handlers)
+    hashmap_free(fd_handlers);
+  fd_handlers = NULL;
 
   mcast_worker_cleanup();
   fdmap_cleanup();

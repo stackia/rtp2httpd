@@ -257,15 +257,17 @@ static void handle_embedded_html(connection_t *c, const embedded_file_t *file) {
   size_t injection_len = 0;
 
   if (escaped_prefix && escaped_base) {
-    injection_size = strlen(escaped_base) + strlen(escaped_prefix) + 160;
+    injection_size = strlen(escaped_base) + strlen(escaped_prefix) + 192;
     injection = malloc(injection_size);
   }
 
   if (injection &&
       str_appendf(injection, injection_size, &injection_len,
                   "<base href=\"%s/\">\n"
-                  "<script>window.__RTP2HTTPD_CONFIG__={\"appPathPrefix\":\"%s\",\"logLevel\":%d};</script>\n",
-                  escaped_base, escaped_prefix, (int)status_shared->current_log_level) == 0)
+                  "<script>window.__RTP2HTTPD_CONFIG__={\"appPathPrefix\":\"%s\",\"logLevel\":%d,\"castEnabled\":%s};"
+                  "</script>\n",
+                  escaped_base, escaped_prefix, (int)status_shared->current_log_level,
+                  config.dlna_dmc ? "true" : "false") == 0)
     output = malloc(file->size + injection_len);
 
   if (output) {

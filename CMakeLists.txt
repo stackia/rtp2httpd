@@ -57,6 +57,9 @@ set(COMMON_SOURCES
   src/stun.c
   src/resolver.c
   src/upstream_connect.c
+  src/upnp_client.c
+  src/dlna_dmc.c
+  src/dlna_dmc_api.c
   src/snapshot.c
   src/timezone.c
   src/status.c
@@ -66,6 +69,19 @@ set(COMMON_SOURCES
   src/buffer_pool.c
   src/send_queue.c
   src/m3u.c
+  src/channel.c
+  src/lan.c
+  src/lan_media.c
+  src/lan_services.c
+  src/hdhomerun.c
+  src/ssdp.c
+  src/dms.c
+  src/dms_catalog.c
+  src/dms_events.c
+  src/upnp_xml.c
+  src/upnp_soap.c
+  src/upnp_didl.c
+  src/upnp_url.c
   src/epg.c
   src/embedded_web.c
   src/utils.c

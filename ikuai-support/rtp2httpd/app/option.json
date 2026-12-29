@@ -196,6 +196,84 @@
   },
   {
     "default": 0,
+    "attrname": "RTP2HTTPD_HDHOMERUN",
+    "label": {
+      "en": "HDHomeRun tuner (0=off 1=on, manual setup)",
+      "zh": "HDHomeRun 调谐器（0=关闭 1=开启，手动添加）"
+    },
+    "required": true,
+    "scope": "config",
+    "type": "integer",
+    "min": 0,
+    "max": 1
+  },
+  {
+    "default": 0,
+    "attrname": "RTP2HTTPD_DLNA_DMS",
+    "label": {
+      "en": "DLNA media server (0=off 1=on, disabled with r2h-token)",
+      "zh": "DLNA 媒体服务器（0=关闭 1=开启，设置 r2h-token 后自动停用）"
+    },
+    "required": true,
+    "scope": "config",
+    "type": "integer",
+    "min": 0,
+    "max": 1
+  },
+  {
+    "default": 0,
+    "attrname": "RTP2HTTPD_DLNA_DMC",
+    "label": {
+      "en": "DLNA casting from the web player (0=off 1=on, restrict player access)",
+      "zh": "网页播放器 DLNA 投屏（0=关闭 1=开启，注意限制播放器访问）"
+    },
+    "required": true,
+    "scope": "config",
+    "type": "integer",
+    "min": 0,
+    "max": 1
+  },
+  {
+    "default": "",
+    "attrname": "RTP2HTTPD_LAN_INTERFACE",
+    "label": {
+      "en": "DLNA interfaces, e.g. lan1,lan2 (empty = automatic)",
+      "zh": "DLNA 局域网接口（如 lan1,lan2，留空自动选择）"
+    },
+    "required": false,
+    "scope": "config",
+    "type": "text",
+    "min": 0,
+    "max": 128
+  },
+  {
+    "default": "",
+    "attrname": "RTP2HTTPD_LAN_DEVICE_NAME",
+    "label": {
+      "en": "HDHomeRun and DLNA device name (empty = rtp2httpd)",
+      "zh": "HDHomeRun 和 DLNA 设备名称（留空为 rtp2httpd）"
+    },
+    "required": false,
+    "scope": "config",
+    "type": "text",
+    "min": 0,
+    "max": 128
+  },
+  {
+    "default": "",
+    "attrname": "RTP2HTTPD_LAN_DEVICE_ID",
+    "label": {
+      "en": "Device ID seed (empty = derive automatically)",
+      "zh": "设备标识种子（留空自动生成）"
+    },
+    "required": false,
+    "scope": "config",
+    "type": "text",
+    "min": 0,
+    "max": 128
+  },
+  {
+    "default": 0,
     "attrname": "RTP2HTTPD_MCAST_REJOIN_INTERVAL",
     "label": {
       "en": "Multicast rejoin interval in seconds (0 = disabled, use only on stream interruptions)",

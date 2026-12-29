@@ -29,6 +29,9 @@ struct connection_s;
 /* Timeout constant for HTTP proxy state machine */
 #define HTTP_PROXY_TIMEOUT_SEC 3
 
+/* Redirects followed for a request made through a lan_media.h URL */
+#define HTTP_PROXY_MAX_REDIRECTS 5
+
 /* ========== HTTP PROXY STATES ========== */
 
 /* HTTP proxy protocol states - async state machine */
@@ -118,6 +121,8 @@ typedef struct {
 
   /* Per-service upstream interface override (resolved at init, non-owning) */
   const char *upstream_ifname;
+
+  int redirects_followed;
 
   /* Flow control state */
   int upstream_paused; /* 1 = upstream recv currently suspended due to client backpressure */

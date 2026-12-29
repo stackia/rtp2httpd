@@ -674,6 +674,33 @@ void service_parse_seek_value(const seek_config_t *seek, const char *user_agent,
   }
 }
 
+/* The normal player fills the seek parameter before issuing its request.
+ * A TV gets only an opaque media path, so do that step here. Templates in
+ * the upstream path or other parameters are still resolved by stream.c.
+ * Offsets must be applied once, by the regular stream path. */
+int service_set_catchup_range(service_t *service, const char *range) {
+  seek_config_t *seek = &service->seek;
+  char value[256];
+  const char *upstream = service->rtsp_url ? service->rtsp_url : service->http_url;
+
+  if (!upstream)
+    return -1;
+  if (!url_template_has_placeholders(upstream)) {
+    snprintf(value, sizeof(value), "%s", range);
+    seek_config_t input = {.param_value = value};
+    seek_parse_result_t parsed;
+    service_parse_seek_value(&input, NULL, &parsed);
+    if (!parsed.begin_parsed || !parsed.end_parsed || !seek->param_value ||
+        !url_template_has_placeholders(seek->param_value) ||
+        url_template_resolve(seek->param_value, &parsed, value, sizeof(value)) != 0)
+      return -1;
+    range = value;
+  }
+  free(seek->param_value);
+  seek->param_value = strdup(range);
+  return seek->param_value ? 0 : -1;
+}
+
 /* Convert one seek time to UTC, or keep it as is if that is not possible */
 static void convert_seek_time(const char *text, int tz_offset_seconds, int offset_seconds, char *output,
                               size_t output_size) {
@@ -906,7 +933,7 @@ service_t *service_create_from_udpxy_url(const char *url) {
   if (strncmp(url, "/http/", 6) == 0)
     return service_create_from_http_url(url);
 
-  logger(LOG_DEBUG, "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or /http/): %s", url);
+  logger(LOG_DEBUG, "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or /http/)");
   return NULL;
 }
 

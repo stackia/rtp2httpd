@@ -32,7 +32,13 @@ enum long_option_e {
   OPT_USE_RELATIVE_PATH_IN_M3U,
   OPT_ACCESS_LOG,
   OPT_LOG_FORMAT,
-  OPT_PID_FILE
+  OPT_PID_FILE,
+  OPT_HDHOMERUN,
+  OPT_DLNA_DMS,
+  OPT_DLNA_DMC,
+  OPT_LAN_INTERFACE,
+  OPT_LAN_DEVICE_NAME,
+  OPT_LAN_DEVICE_ID
 };
 
 typedef enum {
@@ -87,6 +93,12 @@ static const option_def_t options[] = {
     {"access-log", OPT_ACCESS_LOG, OPTION_STRING_OR_NULL, FIELD(access_log), 0, NULL, 0, 0},
     {"log-format", OPT_LOG_FORMAT, OPTION_STRING_OR_NULL, FIELD(log_format), 0, DEFAULT_ACCESS_LOG_FORMAT, 0, 0},
     {"pid-file", OPT_PID_FILE, OPTION_STRING_OR_NULL, FIELD(pid_file), 0, NULL, 0, 0},
+    {"hdhomerun", OPT_HDHOMERUN, OPTION_BOOL, FIELD(hdhomerun), 0, "no", 0, 0},
+    {"dlna-dms", OPT_DLNA_DMS, OPTION_BOOL, FIELD(dlna_dms), 0, "no", 0, 0},
+    {"dlna-dmc", OPT_DLNA_DMC, OPTION_BOOL, FIELD(dlna_dmc), 0, "no", 0, 0},
+    {"lan-interface", OPT_LAN_INTERFACE, OPTION_STRING_OR_NULL, FIELD(lan_interface), 0, NULL, 0, 0},
+    {"lan-device-name", OPT_LAN_DEVICE_NAME, OPTION_STRING_OR_NULL, FIELD(lan_device_name), 0, NULL, 0, 0},
+    {"lan-device-id", OPT_LAN_DEVICE_ID, OPTION_STRING_OR_NULL, FIELD(lan_device_id), 0, NULL, 0, 0},
     {"upstream-interface", 'i', OPTION_IFNAME, FIELD(upstream_interface), 0, NULL, 0, 0},
     {"upstream-interface-fcc", 'f', OPTION_IFNAME, FIELD(upstream_interface_fcc), 0, NULL, 0, 0},
     {"upstream-interface-rtsp", 't', OPTION_IFNAME, FIELD(upstream_interface_rtsp), 0, NULL, 0, 0},
@@ -520,6 +532,8 @@ static void parse_config_stream(FILE *cfile) {
   int bind_msg_done = 0;
   enum section_e section = SEC_NONE;
 
+  /* Preserve services from a preceding -c before starting another file. */
+  inline_m3u_flush();
   /* Reset transformed M3U playlist buffer at start of config parsing */
   m3u_reset_transformed_playlist();
 
@@ -578,10 +592,6 @@ static void parse_config_stream(FILE *cfile) {
       logger(LOG_ERROR, "Unrecognised config line: %s", line);
     }
   }
-
-  /* Services are created last so that they see every option and bind address,
-   * whatever the order of the sections. */
-  inline_m3u_flush();
 }
 
 /* Returns 0 on success, -1 if the file cannot be opened */
@@ -755,6 +765,7 @@ int config_reload(int *out_bind_changed) {
   config_init();
   parse_config_stream(cfile);
   fclose(cfile);
+  inline_m3u_flush();
 
   if (out_bind_changed)
     *out_bind_changed = !bind_from_cli && !bind_addresses_equal(bind_addresses, old_bind_addresses);
@@ -843,6 +854,17 @@ static void usage(FILE *f, char *progname) {
           "(default: disabled)\n"
           "\t-O --cors-allow-origin <origin>  Set Access-Control-Allow-Origin header "
           "(default: disabled)\n"
+          "\t   --hdhomerun         Emulate an HDHomeRun tuner for Plex and similar "
+          "(default: off)\n"
+          "\t   --dlna-dms          Offer the channels as a DLNA media server "
+          "(default: off; always off with r2h-token)\n"
+          "\t   --dlna-dmc          Cast from the web player to DLNA renderers "
+          "(default: off)\n"
+          "\t   --lan-interface <name[,name]>  LAN interfaces for discovery and "
+          "casting (default: auto)\n"
+          "\t   --lan-device-name <name>  Name shown in device lists (default: rtp2httpd)\n"
+          "\t   --lan-device-id <text>  Seed of the device identifiers (default: "
+          "derived from the machine)\n"
           "\t   --access-log <path>  Write access logs to this file (default: disabled)\n"
           "\t   --log-format <format>  Access log format (nginx-style $variables)\n",
           prog);
@@ -927,6 +949,12 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"access-log", required_argument, 0, OPT_ACCESS_LOG},
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
+                                    {"hdhomerun", no_argument, 0, OPT_HDHOMERUN},
+                                    {"dlna-dms", no_argument, 0, OPT_DLNA_DMS},
+                                    {"dlna-dmc", no_argument, 0, OPT_DLNA_DMC},
+                                    {"lan-interface", required_argument, 0, OPT_LAN_INTERFACE},
+                                    {"lan-device-name", required_argument, 0, OPT_LAN_DEVICE_NAME},
+                                    {"lan-device-id", required_argument, 0, OPT_LAN_DEVICE_ID},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";
@@ -983,6 +1011,10 @@ void parse_cmd_line(int argc, char *argv[]) {
     logger(LOG_WARN, "No config file found");
     set_string(&config_file_path, NULL);
   }
+
+  /* A LAN feature can be enabled after -c. Wait for the final options
+   * before deciding whether to index the inline playlist. */
+  inline_m3u_flush();
 
   /* External M3U is fetched asynchronously by the workers so that startup does
    * not wait for the network */

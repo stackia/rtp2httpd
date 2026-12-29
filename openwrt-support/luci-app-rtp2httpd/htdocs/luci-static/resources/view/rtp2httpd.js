@@ -346,6 +346,7 @@ return view.extend({
     s.tab("basic", _("Basic Settings"));
     s.tab("network", _("Network & Performance"));
     s.tab("player", _("Player & M3U"));
+    s.tab("devices", _("Plex & DLNA"));
     s.tab("advanced", _("Monitoring & Advanced"));
 
     // ===== TAB 1: Basic Settings =====
@@ -935,6 +936,78 @@ return view.extend({
     );
     o.placeholder = "-hwaccel none";
     o.depends({ use_config_file: "0", video_snapshot: "1" });
+
+    o = s.taboption(
+      "devices",
+      form.Flag,
+      "hdhomerun",
+      _("HDHomeRun Emulation"),
+      _(
+        "Emulate an HDHomeRun tuner, so that Plex and similar software can watch and record the channels."
+      )
+    );
+    o.default = "0";
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "devices",
+      form.Flag,
+      "dlna_dms",
+      _("DLNA Media Server"),
+      _(
+        "Offer the channels to TVs and players as a DLNA media server. Disabled automatically while R2H Token is set."
+      )
+    );
+    o.default = "0";
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "devices",
+      form.Flag,
+      "dlna_dmc",
+      _("Cast to DLNA TVs"),
+      _(
+        "Allow casting from the built-in player to DLNA TVs."
+      )
+    );
+    o.default = "0";
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "devices",
+      widgets.DeviceSelect,
+      "lan_interface",
+      _("LAN Interface"),
+      _(
+        "Interfaces used by HDHomeRun and DLNA. Leave empty to select them automatically."
+      )
+    );
+    o.noaliases = true;
+    o.multiple = true;
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "devices",
+      form.Value,
+      "lan_device_name",
+      _("Device Name"),
+      _(
+        "Name shown in the device lists of Plex and TVs."
+      )
+    );
+    o.placeholder = "rtp2httpd";
+    o.depends("use_config_file", "0");
+
+    o = s.taboption(
+      "devices",
+      form.Value,
+      "lan_device_id",
+      _("Device ID Seed"),
+      _(
+        "Any text to derive the device identifiers from. Leave empty to derive them from this machine."
+      )
+    );
+    o.depends("use_config_file", "0");
 
     return m.render();
   },

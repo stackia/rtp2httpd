@@ -1,8 +1,10 @@
 #include "m3u.h"
+#include "channel.h"
 #include "configuration.h"
 #include "epg.h"
 #include "http.h"
 #include "http_fetch.h"
+#include "lan.h"
 #include "service.h"
 #include "url_template.h"
 #include "utils.h"
@@ -25,11 +27,13 @@
 
 /* The #EXTINF entry being parsed */
 typedef struct {
-  char line[MAX_M3U_LINE]; /* Original #EXTINF line */
-  char name[MAX_SERVICE_NAME];
-  char catchup_source[MAX_URL_LENGTH]; /* Empty if absent */
-  int active;                          /* A valid #EXTINF is waiting for URL lines */
-  int url_count;                       /* URL lines consumed so far */
+  char line[MAX_M3U_LINE];     /* Original #EXTINF line */
+  char name[MAX_SERVICE_NAME]; /* Service name: group and channel name */
+  char channel_name[MAX_SERVICE_NAME];
+  char catchup_path[MAX_SERVICE_NAME + 32]; /* Shared by all URL lines of this EXTINF */
+  char catchup_source[MAX_URL_LENGTH];      /* Empty if absent */
+  int active;                               /* A valid #EXTINF is waiting for URL lines */
+  int url_count;                            /* URL lines consumed so far */
 } m3u_entry_t;
 
 /* Global M3U cache for state tracking and transformed playlist */
@@ -828,6 +832,8 @@ static void parse_extinf(const char *line, m3u_entry_t *entry) {
     return;
   }
 
+  snprintf(entry->channel_name, sizeof(entry->channel_name), "%s", base_name);
+
   /* Service name is "group-title/name", shortening the group to make it fit */
   size_t group_room = sizeof(entry->name) - strlen(base_name) - 1;
   if (group_room > 1 && extract_attribute(line, "group-title", group_title, sizeof(group_title)) == 0 &&
@@ -855,8 +861,7 @@ static void parse_extinf(const char *line, m3u_entry_t *entry) {
 
 /* Create the catchup service of an entry and write its #EXTINF line pointing to
  * it. The original line is written if there is nothing to rewrite. */
-static void append_extinf(const m3u_entry_t *entry, const char *url, const char *service_name,
-                          service_source_t source) {
+static void append_extinf(m3u_entry_t *entry, const char *url, const char *service_name, service_source_t source) {
   char appended_url[MAX_URL_LENGTH];
   char name[MAX_SERVICE_NAME + 20];
   char rewritten[MAX_M3U_LINE];
@@ -881,6 +886,9 @@ static void append_extinf(const m3u_entry_t *entry, const char *url, const char 
     return;
   }
 
+  if (url_template_has_placeholders(catchup_url) && strlen(catchup_name) < sizeof(entry->catchup_path))
+    snprintf(entry->catchup_path, sizeof(entry->catchup_path), "%s", catchup_name);
+
   rewrite_catchup_mode_for_proxy(entry->line, rewritten, sizeof(rewritten));
 
   char *query = extract_catchup_template_query(catchup_url);
@@ -897,6 +905,35 @@ static void append_extinf(const m3u_entry_t *entry, const char *url, const char 
 
   free(query);
   free(catchup_name);
+}
+
+/* Add the live service of a URL line to the channel index */
+static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url, const char *label,
+                                 service_source_t source) {
+  char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_chno[64];
+  const struct {
+    const char *name;
+    char *value;
+    size_t size;
+  } attributes[] = {{"group-title", group, sizeof(group)},
+                    {"tvg-logo", logo, sizeof(logo)},
+                    {"tvg-chno", tvg_chno, sizeof(tvg_chno)}};
+
+  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
+    return;
+
+  for (size_t i = 0; i < ARRAY_SIZE(attributes); i++) {
+    if (extract_attribute(entry->line, attributes[i].name, attributes[i].value, attributes[i].size) != 0)
+      attributes[i].value[0] = '\0';
+  }
+
+  channel_entry_t channel = {.name = entry->channel_name,
+                             .group = group,
+                             .logo = logo,
+                             .tvg_chno = tvg_chno,
+                             .label = label[0] ? label + 1 : label,
+                             .catchup_path = entry->catchup_path};
+  channel_index_add(&channel, service_name, url, source == SERVICE_SOURCE_EXTERNAL);
 }
 
 /* Create the service for a URL line and write the line pointing to it. Lines
@@ -934,6 +971,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
+  index_channel_source(entry, service_name, url, label, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);
@@ -1010,6 +1048,8 @@ int m3u_parse_and_create_services(const char *content, const char *source_url) {
 
   if (source == SERVICE_SOURCE_INLINE)
     m3u_cache.transformed_m3u_inline_end = m3u_cache.transformed_m3u_used;
+
+  channel_index_commit();
 
   logger(LOG_INFO, "Parsed %d M3U entries, generated transformed playlist (%zu bytes)", entry_count,
          m3u_cache.transformed_m3u_used);
@@ -1101,7 +1141,10 @@ int m3u_get_etag(const char *base_url, char *etag, size_t etag_size) {
   return 0;
 }
 
-void m3u_reset_transformed_playlist(void) { free_transformed_m3u_buffer(&m3u_cache); }
+void m3u_reset_transformed_playlist(void) {
+  free_transformed_m3u_buffer(&m3u_cache);
+  channel_index_clear();
+}
 
 int m3u_cache_snapshot(m3u_cache_t *snapshot) {
   if (!snapshot)
@@ -1118,6 +1161,7 @@ int m3u_cache_snapshot(m3u_cache_t *snapshot) {
     }
     memcpy(snapshot->transformed_m3u, m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_size);
   }
+  snapshot->channels = channel_index_retain();
 
   return 0;
 }
@@ -1127,6 +1171,7 @@ void m3u_cache_snapshot_free(m3u_cache_t *snapshot) {
     return;
 
   free_transformed_m3u_buffer(snapshot);
+  channel_index_release(snapshot->channels);
   memset(snapshot, 0, sizeof(*snapshot));
 }
 
@@ -1136,11 +1181,14 @@ void m3u_cache_restore_snapshot(m3u_cache_t *snapshot) {
 
   free_transformed_m3u_buffer(&m3u_cache);
   m3u_cache = *snapshot;
+  m3u_cache.channels = NULL;
+  channel_index_restore(snapshot->channels);
   memset(snapshot, 0, sizeof(*snapshot));
 }
 
 /* Truncate the playlist to its inline content before an external reload */
 static void m3u_reset_external_playlist(void) {
+  channel_index_clear_external();
   if (m3u_cache.transformed_m3u && m3u_cache.transformed_m3u_inline_end < m3u_cache.transformed_m3u_used) {
     m3u_cache.transformed_m3u_used = m3u_cache.transformed_m3u_inline_end;
     m3u_cache.transformed_m3u[m3u_cache.transformed_m3u_used] = '\0';
@@ -1152,6 +1200,8 @@ static void m3u_reload_async_callback(char *content, size_t content_size, void *
   int epfd = (int)(intptr_t)user_data;
 
   (void)content_size;
+
+  channel_index_set_external_loaded();
 
   if (!content) {
     int delay_sec = http_fetch_schedule_retry(&m3u_cache.retry_count, &m3u_cache.next_retry_time);

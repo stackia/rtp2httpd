@@ -23,8 +23,17 @@ typedef struct {
                               */
 
   /* Proxy base URL/path for generating playlist URLs */
+  const char *cast_id;  /* Cast playlists issue scoped resource URLs. */
   const char *base_url; /* e.g., "http://router:5140/" or "/app/rtp2httpd/" */
 } rewrite_context_t;
+
+/**
+ * Resolve a relative URL to an absolute http:// URL.
+ * @param base_path Upstream request path, which may carry a query string
+ * @return 0 on success, -1 if the result does not fit
+ */
+int rewrite_resolve_relative_url(const char *relative_url, const char *base_host, int base_port, const char *base_path,
+                                 char *output, size_t output_size);
 
 /* ========== M3U/HLS Rewriting ========== */
 

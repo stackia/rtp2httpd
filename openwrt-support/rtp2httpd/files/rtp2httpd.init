@@ -95,6 +95,18 @@ start_instance() {
         append_arg "$cfg" ffmpeg_path "--ffmpeg-path"
         append_arg "$cfg" ffmpeg_args "--ffmpeg-args"
 
+        append_arg "$cfg" lan_interface "--lan-interface"
+        append_arg "$cfg" lan_device_name "--lan-device-name"
+        append_arg "$cfg" lan_device_id "--lan-device-id"
+
+        # Handle LAN device flags
+        config_get_bool aux "$cfg" 'hdhomerun' '0'
+        [ "$aux" = 1 ] && procd_append_param command "--hdhomerun"
+        config_get_bool aux "$cfg" 'dlna_dms' '0'
+        [ "$aux" = 1 ] && procd_append_param command "--dlna-dms"
+        config_get_bool aux "$cfg" 'dlna_dmc' '0'
+        [ "$aux" = 1 ] && procd_append_param command "--dlna-dmc"
+
         # Handle video_snapshot flag
         config_get_bool aux "$cfg" 'video_snapshot' '0'
         [ "$aux" = 1 ] && procd_append_param command "--video-snapshot"
