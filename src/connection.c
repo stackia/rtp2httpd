@@ -329,6 +329,12 @@ static inline size_t connection_compute_queue_limit(const connection_t *c) {
   return connection_compute_limit_bytes(in.pool, in.fair_bytes, burst_factor);
 }
 
+size_t connection_queue_available(const connection_t *c) {
+  size_t limit = connection_compute_queue_limit(c);
+  size_t queued = connection_queue_bytes(c);
+  return queued < limit ? limit - queued : 0;
+}
+
 static size_t connection_update_queue_limit(connection_t *c, int64_t now_ms) {
   queue_limit_inputs_t in;
   connection_prepare_queue_limit_inputs(&in);

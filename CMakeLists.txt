@@ -57,6 +57,7 @@ set(COMMON_SOURCES
   src/stun.c
   src/resolver.c
   src/upstream_connect.c
+  src/upnp_client.c
   src/snapshot.c
   src/timezone.c
   src/status.c
@@ -72,6 +73,9 @@ set(COMMON_SOURCES
   src/lan_services.c
   src/hdhomerun.c
   src/ssdp.c
+  src/dms.c
+  src/dms_catalog.c
+  src/dms_events.c
   src/upnp_xml.c
   src/upnp_soap.c
   src/upnp_didl.c

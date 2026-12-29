@@ -698,6 +698,9 @@ int ssdp_publish(const ssdp_device_t *device) {
   if (!is_owner())
     return 0;
 
+  /* The listening address or path prefix may have changed along with it */
+  expire_interfaces();
+
   memset(&entry, 0, sizeof(entry));
   entry.used = 1;
   if (copy_string(entry.uuid, sizeof(entry.uuid), device->uuid) < 0 ||
@@ -711,11 +714,8 @@ int ssdp_publish(const ssdp_device_t *device) {
   for (int i = 0; i < SSDP_MAX_DEVICES; i++) {
     if (devices[i].used && strcmp(devices[i].uuid, entry.uuid) == 0) {
       if (strcmp(devices[i].location_path, entry.location_path) == 0 &&
-          memcmp(devices[i].types, entry.types, sizeof(entry.types)) == 0) {
-        /* The listening address or path prefix may have changed */
-        expire_interfaces();
+          memcmp(devices[i].types, entry.types, sizeof(entry.types)) == 0)
         return 0;
-      }
       ssdp_withdraw(entry.uuid);
       slot = &devices[i];
       break;

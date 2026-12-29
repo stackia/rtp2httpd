@@ -9,6 +9,7 @@
 #include "poller.h"
 #include "service.h"
 #include "status.h"
+#include "upnp_didl.h"
 #include "utils.h"
 #include "worker.h"
 #include <errno.h>
@@ -928,6 +929,7 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
      * should_set_r2h_cookie is set.
      */
     int is_redirect = http_proxy_is_redirect_status(session->response_status_code);
+    int is_lan_media = session->conn->lan_media && status >= 200 && status < 300;
     char rewritten_location[HTTP_PROXY_PATH_SIZE];
     int location_rewritten = 0;
 
@@ -952,9 +954,10 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
       }
     }
 
-    if (location_rewritten) {
+    if (location_rewritten || is_lan_media) {
       /*
-       * Rebuild headers with modified Location from the structured parse.
+       * Rebuild headers with modified Location or DLNA headers from the
+       * structured parse.
        */
       char rebuilt_headers[HTTP_PROXY_RESPONSE_BUFFER_SIZE];
       size_t rebuilt_len = 0;
@@ -966,13 +969,18 @@ static int http_proxy_parse_response_headers(http_proxy_session_t *session) {
         const struct phr_header *header = &headers[i];
         if (!header->name)
           continue;
-        if (http_header_name_is(header, "Location"))
+        if (is_lan_media && http_header_name_is(header, "Content-Type"))
+          continue;
+        if (location_rewritten && http_header_name_is(header, "Location"))
           failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "Location: %s\r\n",
                                 rewritten_location);
         else
           failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "%.*s: %.*s\r\n",
                                 (int)header->name_len, header->name, (int)header->value_len, header->value);
       }
+      if (is_lan_media)
+        failed |= str_appendf(rebuilt_headers, sizeof(rebuilt_headers), &rebuilt_len, "Content-Type: %s\r\n%s",
+                              UPNP_LIVE_MIME_TYPE, UPNP_LIVE_RESPONSE_HEADERS);
       if (failed) {
         logger(LOG_ERROR, "HTTP Proxy: Rebuilt headers too large");
         return -1;

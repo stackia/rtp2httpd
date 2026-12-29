@@ -11,6 +11,7 @@
 #include "service.h"
 #include "snapshot.h"
 #include "status.h"
+#include "upnp_didl.h"
 #include "utils.h"
 #include <arpa/inet.h>
 #include <math.h>
@@ -212,6 +213,12 @@ void stream_send_http_headers(connection_t *conn, const char *content_type, cons
 
   metadata = &conn->stream.metadata;
   headers[0] = '\0';
+
+  /* Devices compare the response with the protocolInfo of the item */
+  if (conn->lan_media) {
+    content_type = UPNP_LIVE_MIME_TYPE;
+    extra_headers = UPNP_LIVE_RESPONSE_HEADERS;
+  }
 
   if (extra_headers && extra_headers[0])
     failed |= str_appendf(headers, sizeof(headers), &length, "%s", extra_headers) < 0;
