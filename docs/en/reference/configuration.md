@@ -104,6 +104,16 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
   - Format: `host:port` or `host` (default port: 3478)
   - Example: `stun.miwifi.com` or `stun.miwifi.com:3478`
 
+### LAN Devices
+
+- `--hdhomerun` - Emulate an HDHomeRun tuner for Plex and similar software (default: disabled). See [Plex Integration](../guide/hdhomerun.md)
+- `--hdhomerun-discovery` - Let software in the LAN discover the HDHomeRun device (default: disabled)
+- `--dlna-dms` - Offer the channel list as a DLNA media server (default: disabled). See [DLNA Media Server](../guide/dlna-server.md)
+- `--dlna-dmc` - Allow casting from the built-in player to DLNA TVs (default: disabled). See [Cast to TV](../guide/dlna-cast.md)
+- `--lan-interface <interface[,interface]>` - LAN interfaces used by the features above (default: automatic)
+- `--lan-device-name <name>` - Name shown in device lists (default: rtp2httpd)
+- `--lan-device-id <text>` - Text to derive the device identifiers from (default: derived from the machine)
+
 ### Other Options
 
 - `-S, --video-snapshot` - Enable video snapshot feature (default: disabled)
@@ -238,6 +248,33 @@ rtsp-user-agent = rtp2httpd/custom
 # When an RTSP server only supports UDP transport and the client is behind NAT, STUN can be used to attempt NAT traversal (not guaranteed to succeed)
 # Format: host:port or host (default port: 3478)
 rtsp-stun-server = stun.miwifi.com
+
+# Emulate an HDHomeRun tuner for Plex and similar software (default: no)
+hdhomerun = no
+
+# Let software in the LAN discover the HDHomeRun device (default: no)
+# Has no effect if r2h-token is set
+hdhomerun-discovery = no
+
+# Offer the channel list as a DLNA media server (default: no)
+# Has no effect if r2h-token is set
+dlna-dms = no
+
+# Allow casting from the built-in player to DLNA TVs (default: no)
+dlna-dmc = no
+
+# LAN interfaces used by HDHomeRun and DLNA, separated by commas (default: automatic)
+# Automatic selection uses every interface with a private IPv4 address, except those
+# named by the upstream-interface options
+;lan-interface = br-lan
+
+# Name shown in the device lists of Plex, TVs, etc. (default: rtp2httpd)
+;lan-device-name = Living room IPTV
+
+# Any text to derive the device identifiers from (default: derived from the machine
+# and the listening port). Set it if the identifiers change along with the environment,
+# e.g. in Docker containers with a bridge network
+;lan-device-id = living-room
 
 # CORS cross-origin request configuration (default: disabled)
 # When set, CORS is enabled
