@@ -54,11 +54,12 @@ def cast(r2h_binary, sender):
             self.port = find_free_port()
             self.r2h: R2HProcess | None = None
 
-        def config(self, *global_lines: str, enabled: bool = True) -> str:
+        def config(self, *global_lines: str, enabled: bool | None = True) -> str:
+            """*enabled* = None leaves the option out."""
             return build_config(
                 self.port,
                 [
-                    f"dlna-dmc = {'yes' if enabled else 'no'}",
+                    *([] if enabled is None else [f"dlna-dmc = {'yes' if enabled else 'no'}"]),
                     f"lan-interface = {LOOPBACK_IF}",
                     f"upstream-interface = {LOOPBACK_IF}",
                     *global_lines,
@@ -76,15 +77,28 @@ def cast(r2h_binary, sender):
                 ),
             )
 
-        def start(self, *global_lines: str, enabled: bool = True) -> None:
+        def start(self, *global_lines: str, enabled: bool | None = True, args: list[str] | None = None) -> None:
             self.r2h = R2HProcess(
                 r2h_binary,
                 self.port,
+                extra_args=args,
                 config_content=self.config(*global_lines, enabled=enabled),
                 env={"RTP2HTTPD_SSDP_PORT": str(self.ssdp_port)},
             )
             created.append(self.r2h)
             self.r2h.start()
+
+        def reload(self, *global_lines: str, enabled: bool | None = True) -> None:
+            assert self.r2h and self.r2h.process and self.r2h._config_path
+            with open(self.r2h._config_path, "w") as file:
+                file.write(self.config(*global_lines, enabled=enabled))
+            self.r2h.process.send_signal(signal.SIGHUP)
+
+        def wait_status(self, status: int, headers: dict | None = None) -> None:
+            deadline = time.monotonic() + 5
+            while http_get("127.0.0.1", self.port, API, headers=headers)[0] != status:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
 
         def tv(self, **kwargs) -> MockDMR:
             tv = MockDMR(self.ssdp_port, **kwargs)
@@ -533,21 +547,29 @@ class TestAccess:
 
 
 class TestLifecycle:
-    def test_disabled(self, cast):
+    @pytest.mark.parametrize(
+        ("enabled", "lines"),
+        [(None, []), (False, []), (None, [f"r2h-token = {TOKEN}"])],
+        ids=["default", "no", "token"],
+    )
+    def test_disabled(self, cast, enabled, lines):
         tv = cast.tv()
-        cast.start(enabled=False)
+        cast.start(*lines, enabled=enabled)
+        cookie = {"Cookie": f"r2h-token={TOKEN}"}
         for method, path in (("GET", API), ("POST", f"{API}/play")):
-            assert http_request("127.0.0.1", cast.port, method, path, headers=COMMAND_HEADERS)[0] == 404
+            assert http_request("127.0.0.1", cast.port, method, path, headers=COMMAND_HEADERS | cookie)[0] == 404
         tv.notify()
         time.sleep(1)
         assert tv.searches == 0
         assert tv.description_requests == []
-        assert b'"castEnabled":false' in http_get("127.0.0.1", cast.port, "/player")[2]
-        if sys.platform in ("darwin", "linux"):
-            lsof = subprocess.run(
-                ["lsof", "-nP", f"-iUDP:{cast.ssdp_port}"], capture_output=True, text=True, check=False
-            ).stdout
-            assert "rtp2httpd" not in lsof and "rtp2http" not in lsof
+        assert b'"castEnabled":false' in http_get("127.0.0.1", cast.port, "/player", headers=cookie)[2]
+        if sys.platform == "linux":
+            # The mock TV is the only one on the port
+            with open("/proc/net/udp") as table:
+                assert table.read().count(f":{cast.ssdp_port:04X} ") == 1
+        elif sys.platform == "darwin":
+            command = ["lsof", "-nP", f"-iUDP:{cast.ssdp_port}"]
+            assert "rtp2http" not in subprocess.run(command, capture_output=True, text=True, check=False).stdout
 
     def test_enabled_in_page(self, cast):
         cast.start()
@@ -592,20 +614,53 @@ class TestLifecycle:
         tv = cast.tv()
         cast.start(enabled=False)
 
-        def reload(enabled: bool, status: int) -> None:
-            with open(cast.r2h._config_path, "w") as file:
-                file.write(cast.config(enabled=enabled))
-            cast.r2h.process.send_signal(signal.SIGHUP)
-            deadline = time.monotonic() + 5
-            while http_get("127.0.0.1", cast.port, API)[0] != status:
-                assert time.monotonic() < deadline
-                time.sleep(0.05)
-
-        reload(True, 200)
+        cast.reload(enabled=True)
+        cast.wait_status(200)
         device = cast.wait_device()
-        reload(False, 404)
+        cast.reload(enabled=False)
+        cast.wait_status(404)
         searches = tv.searches
         time.sleep(0.7)
         assert tv.searches == searches
-        reload(True, 200)
+        cast.reload(enabled=True)
+        cast.wait_status(200)
         assert cast.wait_device() == device
+
+    def test_command_line_switch(self, cast):
+        cast.tv()
+        cast.start(enabled=None, args=["--dlna-dmc"])
+        cast.wait_device()
+
+    def test_token_set_and_removed_by_reload(self, cast):
+        tv = cast.tv()
+        cookie = {"Cookie": f"r2h-token={TOKEN}"}
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        open_url = urlsplit(tv.uri).path
+
+        cast.reload(f"r2h-token = {TOKEN}")
+        cast.wait_status(401)
+        assert http_request("127.0.0.1", cast.port, "POST", f"{API}/play", headers=COMMAND_HEADERS)[0] == 401
+        assert http_get("127.0.0.1", cast.port, open_url)[0] == 401
+        cast.play(device, SPORT, headers=cookie)
+        cast.wait(lambda d: d and d[0]["state"] == "playing" and d[0]["source"] == SPORT, headers=cookie)
+        assert tv.play_status == 200
+        assert TOKEN not in str(tv.actions)
+
+        cast.reload()
+        cast.wait_status(200)
+        cast.play(cast.wait_device())
+        cast.wait(lambda d: d and d[0]["state"] == "playing" and d[0]["source"] == NEWS)
+
+    def test_token_leaves_nothing_announced(self, cast):
+        """Casting works with a token, while features that cannot authenticate stay silent."""
+        tv = cast.tv()
+        cookie = {"Cookie": f"r2h-token={TOKEN}"}
+        cast.start(f"r2h-token = {TOKEN}", "dlna-dms = yes", "hdhomerun = yes", "hdhomerun-discovery = yes")
+        cast.wait_device(cookie)
+        assert tv.search_all() == []
+        time.sleep(1)
+        assert tv.searches > 0
+        assert tv.foreign_announcements == []
