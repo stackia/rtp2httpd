@@ -58,12 +58,8 @@ int rewrite_is_m3u_content_type(const char *content_type) {
 
 /* ========== URL Resolution Helpers ========== */
 
-/**
- * Resolve a relative URL to an absolute http:// URL.
- * base_path is the upstream request path, which may carry a query string.
- */
-static int rewrite_resolve_relative_url(const char *relative_url, const char *base_host, int base_port,
-                                        const char *base_path, char *output, size_t output_size) {
+int rewrite_resolve_relative_url(const char *relative_url, const char *base_host, int base_port, const char *base_path,
+                                 char *output, size_t output_size) {
   int result;
   char authority[HTTP_PROXY_HOST_SIZE + 16];
 
