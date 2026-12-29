@@ -1,0 +1,611 @@
+"""E2E tests for casting to DLNA renderers (dlna-dmc), against a mock TV on loopback."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+from urllib.parse import quote, urlsplit
+
+import pytest
+from helpers import (
+    LOOPBACK_IF,
+    MCAST_ADDR,
+    MockDMR,
+    MulticastSender,
+    R2HProcess,
+    build_config,
+    find_free_port,
+    find_free_udp_port,
+    http_get,
+    http_request,
+    wait_for_status_payload,
+)
+
+pytestmark = pytest.mark.multicast
+
+API = "/player/api/cast"
+COMMAND_HEADERS = {"X-R2H-Cast": "1", "Content-Type": "application/x-www-form-urlencoded"}
+NEWS = "TV/News & Co"
+SPORT = "TV/体育"
+TOKEN = "s3cret-token"
+
+
+@pytest.fixture(scope="module")
+def sender():
+    sender = MulticastSender()
+    sender.start()
+    yield sender
+    sender.stop()
+
+
+@pytest.fixture
+def cast(r2h_binary, sender):
+    """Factory for a daemon and the renderers around it."""
+    created: list = []
+
+    class Cast:
+        def __init__(self) -> None:
+            self.ssdp_port = find_free_udp_port()
+            self.port = find_free_port()
+            self.r2h: R2HProcess | None = None
+
+        def config(self, *global_lines: str, enabled: bool = True) -> str:
+            return build_config(
+                self.port,
+                [
+                    f"dlna-dmc = {'yes' if enabled else 'no'}",
+                    f"lan-interface = {LOOPBACK_IF}",
+                    f"upstream-interface = {LOOPBACK_IF}",
+                    *global_lines,
+                ],
+                "\n".join(
+                    [
+                        "#EXTM3U",
+                        '#EXTINF:-1 group-title="TV",News & Co',
+                        f"rtp://{MCAST_ADDR}:{sender.port}",
+                        '#EXTINF:-1 group-title="TV",体育',
+                        f"rtp://{MCAST_ADDR}:{sender.port}?second=1",
+                        '#EXTINF:-1 group-title="TV",Playlist',
+                        "http://127.0.0.1:9/live.m3u8",
+                    ]
+                ),
+            )
+
+        def start(self, *global_lines: str, enabled: bool = True) -> None:
+            self.r2h = R2HProcess(
+                r2h_binary,
+                self.port,
+                config_content=self.config(*global_lines, enabled=enabled),
+                env={"RTP2HTTPD_SSDP_PORT": str(self.ssdp_port)},
+            )
+            created.append(self.r2h)
+            self.r2h.start()
+
+        def tv(self, **kwargs) -> MockDMR:
+            tv = MockDMR(self.ssdp_port, **kwargs)
+            created.append(tv)
+            tv.start()
+            return tv
+
+        def list(self, headers: dict | None = None) -> dict:
+            status, _, body = http_get("127.0.0.1", self.port, API, headers=headers)
+            assert status == 200, body
+            return json.loads(body)
+
+        def post(self, name: str, headers: dict | None = None, **params: str) -> tuple[int, dict]:
+            body = "&".join(f"{key}={quote(value, safe='')}" for key, value in params.items()).encode()
+            status, _, data = http_request(
+                "127.0.0.1",
+                self.port,
+                "POST",
+                f"{API}/{name}",
+                headers={**COMMAND_HEADERS, **(headers or {})},
+                body=body,
+            )
+            return status, json.loads(data)
+
+        def wait(self, predicate, timeout: float = 10.0, headers: dict | None = None) -> list[dict]:
+            deadline = time.monotonic() + timeout
+            while True:
+                devices = self.list(headers)["devices"]
+                if predicate(devices):
+                    return devices
+                assert time.monotonic() < deadline, devices
+                time.sleep(0.05)
+
+        def wait_device(self, headers: dict | None = None) -> str:
+            return self.wait(lambda devices: devices, headers=headers)[0]["id"]
+
+        def wait_state(self, state: str, timeout: float = 10.0, headers: dict | None = None) -> dict:
+            return self.wait(lambda devices: devices and devices[0]["state"] == state, timeout, headers)[0]
+
+        def play(self, device: str, source: str = NEWS, headers: dict | None = None) -> None:
+            assert self.post("play", headers, device=device, source=source) == (200, {"success": True})
+
+    try:
+        yield Cast()
+    finally:
+        for item in reversed(created):
+            item.stop()
+
+
+class TestDiscovery:
+    def test_finds_renderer_with_media_server_off(self, cast):
+        tv = cast.tv(name='Living <"Room"> 电视')
+        cast.start()
+        device = cast.wait(lambda devices: devices)[0]
+        assert device["name"] == 'Living <"Room"> 电视'
+        assert device["model"] == "Model & One"
+        assert device["state"] == "idle"
+        assert device["source"] == device["title"] == device["error"] == ""
+        assert tv.description_requests == ["/dev/description.xml"]
+
+    def test_search_finds_renderer_switched_on_later(self, cast):
+        cast.start()
+        assert cast.list()["devices"] == []
+        cast.tv()
+        assert cast.post("search") == (200, {"success": True})
+        assert cast.list()["searching"] is True
+        cast.wait_device()
+
+    def test_repeated_announcements_give_one_device(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        for _ in range(5):
+            tv.notify()
+        time.sleep(0.5)
+        assert [item["id"] for item in cast.list()["devices"]] == [device]
+        assert len(tv.description_requests) == 1
+
+    def test_lists_several_renderers(self, cast):
+        cast.tv(name="One")
+        cast.tv(name="Two", udn="uuid:two")
+        cast.start()
+        devices = cast.wait(lambda devices: len(devices) == 2)
+        assert {item["name"] for item in devices} == {"One", "Two"}
+        assert devices[0]["id"] != devices[1]["id"]
+
+    def test_byebye_removes_device(self, cast):
+        tv = cast.tv()
+        cast.start()
+        cast.wait_device()
+        tv.answer_search = False
+        tv.notify("ssdp:byebye")
+        cast.wait(lambda devices: not devices)
+
+    def test_device_silent_during_search_is_dropped(self, cast):
+        tv = cast.tv()
+        cast.start()
+        cast.wait_device()
+        tv.answer_search = False
+        time.sleep(3)
+        cast.post("search")
+        cast.wait(lambda devices: not devices, timeout=12)
+
+    @pytest.mark.parametrize(
+        ("control_url", "url_base", "expected"),
+        [
+            ("control?id=1", None, "/dev/control?id=1"),
+            ("../ctl", None, "/ctl"),
+            ("ctl", "http://127.0.0.1:{port}/base/", "/base/ctl"),
+            ("http://127.0.0.1:{port}/abs", None, "/abs"),
+        ],
+    )
+    def test_resolves_control_url(self, cast, control_url, url_base, expected):
+        tv = cast.tv(answer_search=False)
+        tv.control_url = control_url.format(port=tv.port)
+        tv.url_base = url_base.format(port=tv.port) if url_base else None
+        tv.answer_search = True
+        cast.start()
+        cast.play(cast.wait_device())
+        tv.wait_for(lambda tv: tv.control_paths)
+        assert tv.control_paths[0] == expected
+
+
+class TestUntrustedDevices:
+    @pytest.mark.parametrize(
+        ("control_url", "url_base"),
+        [
+            ("http://192.0.2.1/control", None),
+            ("http://127.0.0.2/control", None),
+            ("http://tv.example/control", None),
+            ("https://127.0.0.1/control", None),
+            ("/control", "http://192.0.2.1/"),
+        ],
+    )
+    def test_control_url_on_another_host(self, cast, control_url, url_base):
+        tv = cast.tv(control_url=control_url, url_base=url_base)
+        cast.start()
+        tv.wait_for(lambda tv: tv.description_requests)
+        time.sleep(0.5)
+        assert cast.list()["devices"] == []
+
+    def test_redirect_is_not_followed(self, cast):
+        other = cast.tv(answer_search=False)
+        tv = cast.tv(description_redirect=other.location)
+        cast.start()
+        tv.wait_for(lambda tv: tv.description_requests)
+        time.sleep(0.5)
+        assert other.description_requests == []
+        assert cast.list()["devices"] == []
+
+    @pytest.mark.parametrize(
+        "description",
+        [
+            b"<root" + b" " * 300_000 + b"/>",
+            b"not xml",
+            b'<!DOCTYPE r [<!ENTITY a "b">]><root xmlns="urn:schemas-upnp-org:device-1-0">&a;</root>',
+            b"",
+        ],
+        ids=["oversized", "malformed", "doctype", "empty"],
+    )
+    def test_unusable_description(self, cast, description):
+        tv = cast.tv(description=description)
+        cast.start()
+        tv.wait_for(lambda tv: tv.description_requests)
+        time.sleep(0.5)
+        assert cast.list()["devices"] == []
+
+    @pytest.mark.parametrize("location", ["http://192.0.2.1/d.xml", "http://127.0.0.2/d.xml", "file:///etc/passwd"])
+    def test_announced_location_on_another_host(self, cast, location):
+        tv = cast.tv(answer_search=False)
+        cast.start()
+        tv.wait_for(lambda tv: tv.searches)
+        tv.notify(location=location)
+        time.sleep(0.5)
+        assert cast.list()["devices"] == []
+
+
+class TestCasting:
+    def test_renderer_pulls_the_stream(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        assert cast.list()["devices"][0]["state"] != "idle"
+        state = cast.wait_state("playing")
+        assert state["source"] == NEWS
+        assert state["title"] == "News & Co"
+        tv.wait_for(lambda tv: tv.bytes_played > 100_000)
+        assert tv.play_status == 200
+
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"]
+        arguments = tv.actions[1][1]
+        assert arguments["InstanceID"] == "0"
+        uri = urlsplit(arguments["CurrentURI"])
+        assert (uri.scheme, uri.netloc) == ("http", f"127.0.0.1:{cast.port}")
+        didl = ET.fromstring(arguments["CurrentURIMetaData"])
+        resource = didl.find(".//{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}res")
+        assert resource is not None
+        assert resource.text == arguments["CurrentURI"]
+        assert resource.attrib["protocolInfo"].startswith("http-get:*:video/mpeg:")
+        assert didl.findtext(".//{http://purl.org/dc/elements/1.1/}title") == "News & Co"
+        assert tv.actions[2][1] == {"InstanceID": "0", "Speed": "1"}
+
+        # No client but the renderer is connected, as after closing the page
+        payload = wait_for_status_payload("127.0.0.1", cast.port, lambda p: len(p["clients"]) == 1)
+        assert "/live/" not in json.dumps(cast.list())
+        assert payload["clients"]
+
+    def test_change_channel(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        first = tv.uri
+        cast.play(device, SPORT)
+        state = cast.wait(lambda d: d[0]["state"] == "playing" and d[0]["source"] == SPORT)[0]
+        assert state["title"] == "体育"
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"] * 2
+        assert tv.uri != first
+        wait_for_status_payload("127.0.0.1", cast.port, lambda p: len(p["clients"]) == 1)
+
+    def test_only_the_latest_command_counts(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        for source in (NEWS, SPORT, NEWS, SPORT):
+            cast.play(device, source)
+        assert cast.wait_state("playing")["source"] == SPORT
+        assert tv.action_names().count("Play") == 1
+
+    def test_stop(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        assert cast.post("stop", device=device) == (200, {"success": True})
+        state = cast.wait_state("idle")
+        assert state["source"] == state["error"] == ""
+        assert tv.state == "STOPPED"
+        wait_for_status_payload("127.0.0.1", cast.port, lambda p: not p["clients"])
+        polls = len(tv.actions)
+        time.sleep(1.5)
+        assert len(tv.actions) == polls
+
+    def test_stopped_at_the_renderer(self, cast):
+        tv = cast.tv()
+        cast.start()
+        cast.play(cast.wait_device())
+        cast.wait_state("playing")
+        tv.stop_playback()
+        cast.wait_state("stopped", timeout=12)
+
+    def test_paused_at_the_renderer(self, cast):
+        tv = cast.tv()
+        cast.start()
+        cast.play(cast.wait_device())
+        cast.wait_state("playing")
+        tv.forced_state = "PAUSED_PLAYBACK"
+        cast.wait_state("paused", timeout=8)
+
+    def test_metadata_refused(self, cast):
+        tv = cast.tv(faults={"SetAVTransportURI": [402]})
+        cast.start()
+        cast.play(cast.wait_device())
+        cast.wait_state("playing")
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "SetAVTransportURI", "Play"]
+        assert tv.actions[2][1]["CurrentURIMetaData"] == ""
+
+    def test_play_while_transitioning(self, cast):
+        tv = cast.tv(faults={"Play": [701, 701]})
+        cast.start()
+        cast.play(cast.wait_device())
+        cast.wait_state("playing")
+        assert tv.action_names().count("Play") == 3
+
+    def test_playlist_and_mpegts_only(self, cast):
+        cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        assert cast.post("play", device=device, source="TV/Playlist") == (
+            400,
+            {"success": False, "error": "unsupported_source"},
+        )
+
+
+class TestFailures:
+    @pytest.mark.parametrize(
+        ("faults", "error", "code"),
+        [
+            ({"SetAVTransportURI": [714, 714]}, "format", 714),
+            ({"SetAVTransportURI": [716, 716]}, "rejected", 716),
+            ({"Play": [705]}, "rejected", 705),
+        ],
+    )
+    def test_refused(self, cast, faults, error, code):
+        cast.tv(faults=faults)
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        state = cast.wait_state("error")
+        assert (state["error"], state["upnpError"]) == (error, code)
+        # The device stays usable
+        cast.play(device)
+        cast.wait_state("playing")
+
+    def test_unreachable(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        tv.stop_http()
+        cast.play(device)
+        assert cast.wait_state("error")["error"] == "unreachable"
+
+    def test_command_times_out(self, cast):
+        cast.tv(hang={"SetAVTransportURI"})
+        cast.start()
+        cast.play(cast.wait_device())
+        assert cast.wait_state("error", timeout=15)["error"] == "timeout"
+
+    def test_command_during_a_hanging_one(self, cast):
+        """A stuck renderer delays the next command but does not block the server."""
+        tv = cast.tv(hang={"SetAVTransportURI"})
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        tv.wait_for(lambda tv: "SetAVTransportURI" in tv.action_names())
+        started = time.monotonic()
+        assert cast.post("stop", device=device)[0] == 200
+        assert time.monotonic() - started < 1
+        cast.wait_state("idle", timeout=15)
+
+    def test_lost_during_playback(self, cast):
+        tv = cast.tv()
+        cast.start()
+        cast.play(cast.wait_device())
+        cast.wait_state("playing")
+        tv.stop_http()
+        assert cast.wait_state("error", timeout=15)["error"] == "lost"
+
+    def test_playback_never_starts(self, cast):
+        tv = cast.tv()
+        cast.start()
+        tv.forced_state = "STOPPED"
+        cast.play(cast.wait_device())
+        assert cast.wait_state("error", timeout=15)["error"] == "playback_failed"
+        tv.wait_for(lambda tv: tv.action_names()[-1] == "Stop")
+
+    def test_stop_not_confirmed(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        tv.faults["Stop"] = [501]
+        cast.post("stop", device=device)
+        state = cast.wait_state("error")
+        assert (state["error"], state["upnpError"]) == ("stop_failed", 501)
+
+
+class TestAccess:
+    def test_token(self, cast):
+        tv = cast.tv()
+        cast.start(f"r2h-token = {TOKEN}")
+        for method, path in (("GET", API), ("POST", f"{API}/play"), ("POST", f"{API}/stop"), ("POST", f"{API}/search")):
+            assert http_request("127.0.0.1", cast.port, method, path, headers=COMMAND_HEADERS)[0] == 401
+        cookie = {"Cookie": f"r2h-token={TOKEN}"}
+        cast.play(cast.wait_device(cookie), headers=cookie)
+        cast.wait_state("playing", headers=cookie)
+        assert tv.play_status == 200
+        assert TOKEN not in str(tv.actions)
+
+        # The ticket opens nothing but its own stream, and is not shown to browsers
+        ticket_url = urlsplit(tv.uri).path
+        ticket = ticket_url.rsplit("/", 1)[1].removesuffix(".ts")
+        assert ticket not in json.dumps(cast.list(cookie))
+        assert ticket not in cast.r2h.read_log()
+        assert http_get("127.0.0.1", cast.port, ticket_url.replace(ticket, "0" * len(ticket)))[0] == 401
+        assert http_get("127.0.0.1", cast.port, f"{API}?r2h-token={ticket}")[0] == 401
+
+    @pytest.mark.parametrize(
+        ("headers", "allowed"),
+        [
+            ({"Sec-Fetch-Site": "same-origin"}, True),
+            ({"Sec-Fetch-Site": "same-site"}, False),
+            ({"Sec-Fetch-Site": "cross-site"}, False),
+            ({"Origin": "http://127.0.0.1:{port}"}, True),
+            ({"Origin": "http://127.0.0.1:1"}, False),
+            ({"Origin": "http://evil.example"}, False),
+            ({"Origin": "null"}, False),
+        ],
+    )
+    def test_other_websites(self, cast, headers, allowed):
+        tv = cast.tv()
+        cast.start("cors-allow-origin = *")
+        device = cast.wait_device()
+        headers = {key: value.format(port=cast.port) for key, value in headers.items()}
+        status, _ = cast.post("play", headers, device=device, source=NEWS)
+        assert status == (200 if allowed else 403)
+        assert http_get("127.0.0.1", cast.port, API, headers=headers)[0] == (200 if allowed else 403)
+        if not allowed:
+            time.sleep(0.3)
+            assert tv.actions == []
+
+    def test_commands_need_post_and_header(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        body = f"device={device}&source={quote(NEWS)}"
+        form = {"Content-Type": "application/x-www-form-urlencoded"}
+        status, _, _ = http_request("127.0.0.1", cast.port, "POST", f"{API}/play", headers=form, body=body.encode())
+        assert status == 403
+        assert http_get("127.0.0.1", cast.port, f"{API}/play?{body}", headers=COMMAND_HEADERS)[0] == 405
+        assert http_request("127.0.0.1", cast.port, "POST", API, headers=COMMAND_HEADERS)[0] == 405
+        time.sleep(0.3)
+        assert tv.actions == []
+
+    def test_invalid_input(self, cast):
+        tv = cast.tv()
+        cast.start()
+        device = cast.wait_device()
+        cases = [
+            ("play", {}, 400, "invalid_request"),
+            ("play", {"device": device}, 400, "invalid_request"),
+            ("play", {"device": "../etc", "source": NEWS}, 400, "invalid_request"),
+            ("play", {"device": tv.location, "source": NEWS}, 400, "invalid_request"),
+            ("play", {"device": "0" * 16, "source": NEWS}, 404, "unknown_device"),
+            ("play", {"device": device, "source": "Nope"}, 404, "unknown_source"),
+            ("play", {"device": device, "source": "http://192.0.2.1/x.ts"}, 404, "unknown_source"),
+            ("play", {"device": device, "source": f"rtp/{MCAST_ADDR}:1234"}, 404, "unknown_source"),
+            ("play", {"device": device, "source": "x" * 5000}, 400, "invalid_request"),
+            ("stop", {}, 400, "invalid_request"),
+            ("stop", {"device": "0" * 16}, 404, "unknown_device"),
+            ("SetVolume", {"device": device}, 404, "not_found"),
+        ]
+        for name, params, status, error in cases:
+            assert cast.post(name, **params) == (status, {"success": False, "error": error}), (name, params)
+        time.sleep(0.3)
+        assert tv.actions == []
+
+    def test_custom_player_path(self, cast):
+        cast.start("player-page-path = /tv/watch")
+        assert http_get("127.0.0.1", cast.port, "/tv/watch/api/cast")[0] == 200
+        assert http_get("127.0.0.1", cast.port, API)[0] == 404
+
+
+class TestLifecycle:
+    def test_disabled(self, cast):
+        tv = cast.tv()
+        cast.start(enabled=False)
+        for method, path in (("GET", API), ("POST", f"{API}/play")):
+            assert http_request("127.0.0.1", cast.port, method, path, headers=COMMAND_HEADERS)[0] == 404
+        tv.notify()
+        time.sleep(1)
+        assert tv.searches == 0
+        assert tv.description_requests == []
+        assert b'"castEnabled":false' in http_get("127.0.0.1", cast.port, "/player")[2]
+        if sys.platform in ("darwin", "linux"):
+            lsof = subprocess.run(
+                ["lsof", "-nP", f"-iUDP:{cast.ssdp_port}"], capture_output=True, text=True, check=False
+            ).stdout
+            assert "rtp2httpd" not in lsof and "rtp2http" not in lsof
+
+    def test_enabled_in_page(self, cast):
+        cast.start()
+        assert b'"castEnabled":true' in http_get("127.0.0.1", cast.port, "/player")[2]
+
+    def test_workers_agree(self, cast):
+        tv = cast.tv()
+        cast.start("workers = 4")
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        tv.forced_state = "PLAYING"
+        for _ in range(30):
+            [item] = cast.list()["devices"]
+            assert (item["id"], item["state"], item["source"]) == (device, "playing", NEWS)
+        for source in (SPORT, NEWS, SPORT):
+            cast.play(device, source)
+            for _ in range(10):
+                assert cast.list()["devices"][0]["source"] == source
+        cast.wait_state("playing")
+        assert tv.uri.count("/live/") == 1
+
+    def test_restarted_worker_resumes(self, cast):
+        tv = cast.tv()
+        cast.start("workers = 2")
+        device = cast.wait_device()
+        cast.play(device)
+        cast.wait_state("playing")
+        # The stream may be served by the worker that dies, so the mock TV pretends to reconnect
+        tv.forced_state = "PLAYING"
+        payload = wait_for_status_payload("127.0.0.1", cast.port, lambda p: len(p["workers"]) == 2)
+        pid = next(worker["pid"] for worker in payload["workers"] if worker["id"] == 0)
+        os.kill(pid, signal.SIGKILL)
+        polls = len(tv.actions)
+        tv.wait_for(lambda tv: len(tv.actions) > polls, timeout=15)
+        assert cast.list()["devices"][0]["state"] == "playing"
+        assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"]
+        assert cast.post("stop", device=device)[0] == 200
+        cast.wait_state("idle")
+
+    def test_reload_switches_the_feature(self, cast):
+        tv = cast.tv()
+        cast.start(enabled=False)
+
+        def reload(enabled: bool, status: int) -> None:
+            with open(cast.r2h._config_path, "w") as file:
+                file.write(cast.config(enabled=enabled))
+            cast.r2h.process.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 5
+            while http_get("127.0.0.1", cast.port, API)[0] != status:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+
+        reload(True, 200)
+        device = cast.wait_device()
+        reload(False, 404)
+        searches = tv.searches
+        time.sleep(0.7)
+        assert tv.searches == searches
+        reload(True, 200)
+        assert cast.wait_device() == device

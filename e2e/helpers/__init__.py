@@ -14,6 +14,7 @@ Sub-modules:
     mock_rtsp   - MockRTSPServer / MockRTSPServerUDP
     mock_http   - MockHTTPUpstream
     upnp        - UPnP control point: SSDP, SOAP and events
+    mock_dmr    - MockDMR, a DLNA renderer that plays from the server
 """
 
 # Re-export everything so ``from helpers import X`` keeps working.
@@ -42,6 +43,7 @@ from .http import (
     wait_for_http_body,
     wait_for_status_payload,
 )
+from .mock_dmr import MockDMR
 from .mock_fcc import MockFCCServer
 from .mock_http import MockHTTPUpstream, MockHTTPUpstreamSilent
 from .mock_rtsp import (
@@ -102,6 +104,7 @@ __all__ = [
     "ZX_HEADER",
     "BrowseResult",
     "EventReceiver",
+    "MockDMR",
     "MockFCCServer",
     "MockHTTPUpstream",
     "MockHTTPUpstreamSilent",
