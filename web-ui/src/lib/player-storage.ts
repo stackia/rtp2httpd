@@ -56,6 +56,11 @@ export const [getPictureEnhancement, savePictureEnhancement] = createStore("rtp2
 );
 export const [getVolume, saveVolume] = createStore("rtp2httpd-player-volume", 1);
 export const [getMuted, saveMuted] = createStore("rtp2httpd-player-muted", false);
+/** Device this browser casts to, kept so that a reloaded page does not play next to it. */
+export const [getCastTarget, saveCastTarget] = createStore<{ id: string; name: string } | null>(
+  "rtp2httpd-player-cast-target",
+  null,
+);
 
 // Per-channel source index uses a JSON object map, so it needs custom logic
 const [getSourceIndexMap, saveSourceIndexMap] = createStore<Record<string, number>>(
