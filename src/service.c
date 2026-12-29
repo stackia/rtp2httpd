@@ -933,7 +933,7 @@ service_t *service_create_from_udpxy_url(const char *url) {
   if (strncmp(url, "/http/", 6) == 0)
     return service_create_from_http_url(url);
 
-  logger(LOG_DEBUG, "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or /http/): %s", url);
+  logger(LOG_DEBUG, "Invalid URL format (must start with /rtp/, /udp/, /rtsp/, or /http/)");
   return NULL;
 }
 

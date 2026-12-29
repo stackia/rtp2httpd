@@ -289,6 +289,14 @@ def test_token_added_and_removed(lan):
         late_tv.stop()
 
 
+def test_token_not_logged_on_fallback(lan):
+    lan.start("udpxy = yes", "dlna-dms = yes", f"r2h-token = {TOKEN}")
+    assert http_get("127.0.0.1", lan.port, f"{SERVER_LOCATION}?r2h-token={TOKEN}")[0] == 404
+    path = f"/rtp/239.1.1.1:1234?x=1&r2h-token={TOKEN}&y=2"
+    assert http_request("127.0.0.1", lan.port, "HEAD", path)[0] == 200
+    assert TOKEN not in lan.log()
+
+
 def test_casting_off_keeps_the_others(lan):
     """And the other way round: SSDP stays up for the devices when casting no longer listens."""
     lan.start(*ALL_ON)

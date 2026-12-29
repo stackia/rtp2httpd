@@ -1271,11 +1271,6 @@ static void route_request(connection_t *c) {
     path_len--;
   lan_route = lan_services_match(path, path_len);
 
-  /* Route from url above, never log a query containing the global credential. */
-  char *log_query = strchr(labelless_url, '?');
-  if (log_query && strcasestr(log_query, "r2h-token="))
-    *log_query = '\0';
-
   /* A valid ticket can also appear on a stale or mistyped media URL. */
   if (strncmp(path, "hls/", 4) == 0) {
     logger(LOG_INFO, "New client %s requested a cast resource (method: %s)", client_addr, req->method);

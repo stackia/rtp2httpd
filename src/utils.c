@@ -280,6 +280,18 @@ int logger(loglevel_t level, const char *format, ...) {
   /* Clamp on truncation: vsnprintf returns the length it *would* have written. */
   body_len = ((size_t)body_written >= avail) ? avail - 1 : (size_t)body_written;
 
+  /* URLs also occur in proxy diagnostics and error paths. Redact before
+   * the same message goes to stdout and the status log. */
+  if (memchr(message, '=', (size_t)prefix_len + body_len)) {
+    char *value = message;
+    while ((value = strcasestr(value, "r2h-token=")) != NULL) {
+      value += sizeof("r2h-token=") - 1;
+      size_t len = strcspn(value, "& \t\r\n");
+      memset(value, '*', len);
+      value += len;
+    }
+  }
+
   /* Ensure the buffer ends with '\n'. Decision is based on the actual buffer
    * content (not the format string), so a trailing '\n' lost to truncation is
    * still appended back, while a '\n' already present is not duplicated. */
