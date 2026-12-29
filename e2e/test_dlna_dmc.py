@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlsplit
@@ -22,8 +23,10 @@ from helpers import (
     build_config,
     find_free_port,
     find_free_udp_port,
+    get_header,
     http_get,
     http_request,
+    unix_http_request,
     wait_for_status_payload,
 )
 
@@ -673,32 +676,53 @@ class TestAccess:
         cast.wait_status(404, cookie)
         assert http_request("127.0.0.1", cast.port, "HEAD", ticket_url)[0] == 401
 
-    @pytest.mark.parametrize(
-        ("headers", "allowed"),
-        [
-            ({"Sec-Fetch-Site": "same-origin"}, True),
-            ({"Sec-Fetch-Site": "same-site"}, False),
-            ({"Sec-Fetch-Site": "cross-site"}, False),
-            ({"Origin": "http://127.0.0.1:{port}"}, True),
-            ({"Origin": "http://127.0.0.1:1"}, False),
-            ({"Origin": "http://evil.example"}, False),
-            ({"Origin": "null"}, False),
-            ({"Origin": "http://" + "a" * 512}, False),
-            ({"Sec-Fetch-Site": "a" * 32}, False),
-            ({"X-Padding": "a" * 4100, "Origin": "http://other.example"}, False),
-        ],
-    )
-    def test_other_websites(self, cast, headers, allowed):
+    @pytest.mark.parametrize("allow", ["", "https://controller.example", "*"])
+    def test_cast_uses_global_cors(self, cast, allow):
+        cast.start(*([f"cors-allow-origin = {allow}"] if allow else []))
+        origin = {"Origin": "https://controller.example", "Sec-Fetch-Site": "cross-site"}
+        preflight = {
+            **origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "x-r2h-cast",
+        }
+        path = f"{API}/search"
+        status, headers, _ = http_request("127.0.0.1", cast.port, "OPTIONS", path, headers=preflight)
+        assert get_header(headers, "Access-Control-Allow-Origin") == allow
+        if allow:
+            assert status == 204
+            assert get_header(headers, "Access-Control-Allow-Methods") == "POST"
+            assert get_header(headers, "Access-Control-Allow-Headers") == "x-r2h-cast"
+            status, headers, _ = http_request(
+                "127.0.0.1", cast.port, "POST", path, headers={**COMMAND_HEADERS, **origin}
+            )
+            assert status == 200
+            assert get_header(headers, "Access-Control-Allow-Origin") == allow
+        else:
+            assert status == 405
+        # A browser enforces the returned origin, including for simple GETs.
+        other = {"Origin": "https://another.example", "Sec-Fetch-Site": "cross-site"}
+        status, headers, _ = http_get("127.0.0.1", cast.port, API, headers=other)
+        assert status == 200
+        assert get_header(headers, "Access-Control-Allow-Origin") == allow
+
+    def test_gateway_strips_host_port(self, cast):
+        # fnOS forwards Host without the port over a Unix socket.
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = os.path.join(tmp, "app.sock")
+            cast.prefix = "/app/rtp2httpd"
+            cast.start(f"app-path-prefix = {cast.prefix}", args=["-l", sock])
+            path = f"{cast.prefix}{API}/search"
+            origin = {"Origin": "http://localhost:5880"}
+            assert unix_http_request(sock, "POST", path, headers={**origin, **COMMAND_HEADERS})[0] == 200
+            assert unix_http_request(sock, "POST", path, headers=origin)[0] == 403
+
+    def test_reverse_proxy_cast(self, cast):
         tv = cast.tv()
-        cast.start("cors-allow-origin = *")
-        device = cast.wait_device()
-        headers = {key: value.format(port=cast.port) for key, value in headers.items()}
-        status, _ = cast.post("play", headers, device=device, source=NEWS)
-        assert status == (200 if allowed else 403)
-        assert http_get("127.0.0.1", cast.port, API, headers=headers)[0] == (200 if allowed else 403)
-        if not allowed:
-            time.sleep(0.3)
-            assert tv.actions == []
+        cast.start("xff = yes", "cors-allow-origin = *")
+        proxy = {"Host": "backend:5140", "X-Forwarded-Host": "tv.example", "Origin": "http://tv.example:8080"}
+        cast.play(cast.wait_device(), headers=proxy)
+        cast.wait_state("playing")
+        assert tv.play_status == 200
 
     def test_commands_need_post_and_header(self, cast):
         tv = cast.tv()

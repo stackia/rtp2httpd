@@ -490,10 +490,8 @@ static void http_request_append_raw_header(http_request_t *req, const struct phr
 
   if (!value || value_len == 0)
     return;
-  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1) {
-    req->raw_headers_truncated = 1;
+  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1)
     return;
-  }
 
   str_appendf(req->raw_headers, sizeof(req->raw_headers), &req->raw_headers_len, "%.*s: %.*s\r\n",
               (int)header->name_len, header->name, (int)value_len, value);
