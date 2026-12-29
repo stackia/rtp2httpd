@@ -274,13 +274,13 @@ class TestStreaming:
         assert http_get("127.0.0.1", server.port, "/auto/v1")[2] == TS_BODY
         assert http_get("127.0.0.1", server.port, entries["5"])[2] == OTHER_BODY
         status, headers, body = http_get("127.0.0.1", server.port, "/auto/v7.1?transcode=none")
-        assert (status, headers["Content-Type"], body) == (200, "video/mp2t", OTHER_BODY)
+        assert (status, headers["Content-Type"], body) == (200, "video/mpeg", OTHER_BODY)
 
     def test_head_does_not_reach_upstream(self, server, upstream):
         path = url_path(get_json(server.port, "/lineup.json")[0]["URL"])
         upstream.requests_log.clear()
         status, headers, _ = http_request("127.0.0.1", server.port, "HEAD", path)
-        assert (status, headers["Content-Type"]) == (200, "video/mp2t")
+        assert (status, headers["Content-Type"]) == (200, "video/mpeg")
         assert upstream.requests_log == []
 
     def test_query_is_not_passed_on(self, server, upstream):
