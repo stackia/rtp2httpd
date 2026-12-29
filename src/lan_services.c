@@ -2,6 +2,7 @@
 #include "lan.h"
 #include "lan_media.h"
 #include "ssdp.h"
+#include "upnp_client.h"
 
 int lan_services_init(void) {
   lan_init();
@@ -14,9 +15,15 @@ void lan_services_worker_start(void) {}
 
 void lan_services_reload(void) {}
 
-void lan_services_tick(int64_t now) { ssdp_tick(now); }
+void lan_services_tick(int64_t now) {
+  ssdp_tick(now);
+  upnp_client_tick(now);
+}
 
-void lan_services_worker_stop(void) { ssdp_stop(); }
+void lan_services_worker_stop(void) {
+  upnp_client_cleanup();
+  ssdp_stop();
+}
 
 void lan_services_reap_worker(pid_t pid, int worker_index) {
   (void)pid;

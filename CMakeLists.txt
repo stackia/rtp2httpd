@@ -57,6 +57,7 @@ set(COMMON_SOURCES
   src/stun.c
   src/resolver.c
   src/upstream_connect.c
+  src/upnp_client.c
   src/snapshot.c
   src/timezone.c
   src/status.c
