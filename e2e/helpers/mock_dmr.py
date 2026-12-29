@@ -8,11 +8,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape
 
 from .ports import find_free_port
+from .upnp import read_upnp_request
 
 SSDP_GROUP = "239.255.255.250"
 RENDERER_TYPE = "urn:schemas-upnp-org:device:MediaRenderer:1"
@@ -275,9 +275,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._reply(200, self.dmr.build_description())
 
     def do_POST(self) -> None:
-        body = self.rfile.read(int(self.headers["Content-Length"]))
+        root = read_upnp_request(self)
+        if root is None:
+            return
         self.dmr.control_paths.append(self.path)
-        request = ET.fromstring(body).find(f"{{{SOAP_ENV}}}Body")
+        request = root.find(f"{{{SOAP_ENV}}}Body")
         assert request is not None
         action = request[0].tag.removeprefix(f"{{{AV_TRANSPORT}}}")
         assert self.headers["SOAPACTION"] == f'"{AV_TRANSPORT}#{action}"'

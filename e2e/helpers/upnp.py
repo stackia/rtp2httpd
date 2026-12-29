@@ -58,7 +58,7 @@ class SSDPMonitor:
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         if hasattr(socket, "SO_REUSEPORT"):
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-        self._sock.bind(("", port))
+        self._sock.bind((SSDP_ADDRESS, port))
         self._sock.setsockopt(
             socket.IPPROTO_IP,
             socket.IP_ADD_MEMBERSHIP,
@@ -255,6 +255,26 @@ class UPnPDevice:
             assert page.returned > 0
 
 
+class _UPnPBuilder(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ET.ParseError("UPnP messages must not declare a DTD")
+
+
+def read_upnp_request(handler: BaseHTTPRequestHandler) -> ET.Element | None:
+    """Read a bounded SOAP or GENA request and reject DTDs before entity expansion."""
+    try:
+        size = int(handler.headers.get("Content-Length", "0"))
+        if not 0 < size <= 65536:
+            handler.send_error(400, "Invalid UPnP request size")
+            return None
+        parser = ET.XMLParser(target=_UPnPBuilder())
+        parser.feed(handler.rfile.read(size))
+        return parser.close()
+    except ValueError, LookupError, ET.ParseError:
+        handler.send_error(400, "Invalid UPnP request")
+        return None
+
+
 class EventReceiver:
     """HTTP server receiving GENA notifications."""
 
@@ -266,9 +286,11 @@ class EventReceiver:
 
         class Handler(BaseHTTPRequestHandler):
             def do_NOTIFY(self) -> None:
-                body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                root = read_upnp_request(self)
+                if root is None:
+                    return
                 properties = {}
-                for prop in ET.fromstring(body).iterfind("e:property", NAMESPACES):
+                for prop in root.iterfind("e:property", NAMESPACES):
                     for child in prop:
                         properties[child.tag] = child.text or ""
                 receiver.events.append(
