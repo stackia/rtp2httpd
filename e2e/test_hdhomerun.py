@@ -99,6 +99,11 @@ def token_server(r2h_binary, upstream):
     process.stop()
 
 
+def reload_config(process: R2HProcess) -> None:
+    assert process.process is not None
+    process.process.send_signal(signal.SIGHUP)
+
+
 def get_json(port: int, path: str):
     status, headers, body = http_get("127.0.0.1", port, path)
     assert status == 200, (path, status, body)
@@ -239,10 +244,10 @@ rtp://239.1.1.2:5000
                 f'#EXTM3U\n#EXTINF:-1 group-title="A" tvg-chno="4",Inline\n{base}/two\n'
                 f'#EXTINF:-1 group-title="B",New\n{base}/two\n'
             )
-            process.process.send_signal(signal.SIGHUP)
+            reload_config(process)
             wait_for({"4": "Inline", "1": "New"})
             playlist.write_text(f'#EXTM3U\n#EXTINF:-1 group-title="B",New\n{base}/two\n')
-            process.process.send_signal(signal.SIGHUP)
+            reload_config(process)
             wait_for({"1": "Inline", "2": "New"})
         finally:
             process.stop()
@@ -544,10 +549,10 @@ class TestDiscovery:
         try:
             wait_for(False)
             write("hdhomerun-discovery = yes")
-            process.process.send_signal(signal.SIGHUP)
+            reload_config(process)
             wait_for(True)
             write("hdhomerun-discovery = yes", f"r2h-token = {TOKEN}")
-            process.process.send_signal(signal.SIGHUP)
+            reload_config(process)
             wait_for(False)
             assert "discovery is unavailable while r2h-token is set" in process.read_log()
         finally:
