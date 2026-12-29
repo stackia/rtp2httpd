@@ -44,6 +44,9 @@ def upstream():
     silent = MockHTTPUpstreamSilent()
     second.start()
     silent.start()
+    # Keep the port bound without listening so another test cannot serve the redirect.
+    refused = socket.socket()
+    refused.bind(("127.0.0.1", 0))
     other = f"127.0.0.1:{second.port}"
     first = MockHTTPUpstream(
         routes={
@@ -58,7 +61,7 @@ def upstream():
             "/to-playlist": redirect("/playlist"),
             "/to-extension": redirect("/list.m3u8?a=1"),
             "/list.m3u8": {"body": PLAYLIST, "headers": {"Content-Type": "text/plain"}},
-            "/refused": redirect(f"http://127.0.0.1:{find_free_port()}/"),
+            "/refused": redirect(f"http://127.0.0.1:{refused.getsockname()[1]}/"),
             "/silent": redirect(f"http://127.0.0.1:{silent.port}/"),
         }
     )
@@ -67,6 +70,7 @@ def upstream():
     first.stop()
     second.stop()
     silent.stop()
+    refused.close()
 
 
 @dataclass
