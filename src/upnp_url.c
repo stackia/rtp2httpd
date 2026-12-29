@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 
 /* Copy path and query up to a fragment */
 static int copy_path(char *out, size_t out_size, const char *path) {
