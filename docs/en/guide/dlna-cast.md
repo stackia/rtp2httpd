@@ -38,7 +38,9 @@ Several web pages can control the same TV. The latest action wins, and the other
 
 Select a past programme in the guide, then choose a TV. Playback starts at the position you reached in the web player. While casting, you can also choose another past programme directly from the guide. Click **Go Live** to resume live TV on the device.
 
-Each cast requests one time range. The web player does not queue the next programme or track playback progress on the TV. **Play here** resumes from the point where you started the cast. Live TV and catch-up can use different sources. When switching sources during catch-up, you can only choose sources configured for catch-up.
+Drag the progress bar in the Cast panel to skip ahead or go back. When you release it, the TV requests a new stream starting at the selected time and may buffer briefly. The player uses the position reported by the TV when available. Otherwise, rtp2httpd estimates the position from elapsed playback time, which may be a few seconds off. **Play here** resumes in the browser at the position shown.
+
+Each cast requests one time range. The web player does not queue the next programme. Live TV and catch-up can use different sources. When switching sources during catch-up, you can only choose sources configured for catch-up.
 
 The web player reads the guide and the TV fetches the stream from rtp2httpd. This works independently of `dlna-dms`. The DLNA media server still lists only live channels.
 

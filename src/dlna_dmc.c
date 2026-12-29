@@ -35,6 +35,7 @@
 /* Some devices open the stream before they answer SetAVTransportURI */
 #define ACTION_TIMEOUT_MS 10000
 #define POLL_TIMEOUT_MS 5000
+#define POSITION_TIMEOUT_MS 1000
 
 #define SEARCH_MIN_INTERVAL_MS 3000
 #define SEARCH_WINDOW_MS 4000 /* Devices that did not answer by then are gone */
@@ -92,6 +93,7 @@ typedef enum {
   STEP_SET_URI,
   STEP_PLAY,
   STEP_MONITOR,
+  STEP_POSITION, /* Optional clock correction for catch-up */
   STEP_STOP,
 } dmc_step_t;
 
@@ -109,6 +111,8 @@ typedef struct {
   int unconfirmed_start;
   int has_played;
   int stopped_polls;
+  int position_unavailable;
+  int64_t last_position;
 } dmc_control_t;
 
 /* A description being fetched, or recently fetched without success */
@@ -174,6 +178,12 @@ static int state_is_active(dmc_state_t state) { return state >= DMC_STATE_CONNEC
 
 /* ── Shared interface ──────────────────────────────────────────────── */
 
+/* Under the table lock. Renderers that omit RelTime still get a shared
+ * playback clock, including across page reloads and worker changes. */
+static int64_t elapsed_ms(const dmc_device_t *device, int64_t now) {
+  return device->info.elapsed_ms + (device->info.state == DMC_STATE_PLAYING ? now - device->state_changed_at : 0);
+}
+
 int dlna_dmc_list(dmc_device_info_t devices[DMC_MAX_DEVICES], int *searching) {
   int count = 0;
 
@@ -181,8 +191,11 @@ int dlna_dmc_list(dmc_device_info_t devices[DMC_MAX_DEVICES], int *searching) {
   *searching = atomic_load(&shared->search_requested) != 0 ||
                (shared->searched_at != 0 && get_time_ms() - shared->searched_at < SEARCH_WINDOW_MS);
   for (int i = 0; i < DMC_MAX_DEVICES; i++) {
-    if (shared->devices[i].used)
-      devices[count++] = shared->devices[i].info;
+    const dmc_device_t *device = &shared->devices[i];
+    if (device->used) {
+      devices[count] = device->info;
+      devices[count++].elapsed_ms = elapsed_ms(device, get_time_ms());
+    }
   }
   unlock_table();
   return count;
@@ -205,7 +218,9 @@ static int post_command(const char *device_id, dmc_command_t command, const char
     device->command = command;
     device->command_seq++;
     device->stream_generation = 0;
-    device->state_changed_at = get_time_ms();
+    int64_t now = get_time_ms();
+    device->info.elapsed_ms = command == COMMAND_PLAY ? 0 : elapsed_ms(device, now);
+    device->state_changed_at = now;
     device->info.state = command == COMMAND_PLAY ? DMC_STATE_CONNECTING : DMC_STATE_STOPPING;
     device->info.error = DMC_ERROR_NONE;
     device->info.upnp_error = 0;
@@ -261,8 +276,11 @@ static void set_state(int index, dmc_state_t state, dmc_error_t error, int upnp_
 
   lock_table();
   if (device->command_seq == controls[index].handled_seq) {
-    if (device->info.state != state)
-      device->state_changed_at = get_time_ms();
+    if (device->info.state != state) {
+      int64_t now = get_time_ms();
+      device->info.elapsed_ms = state == DMC_STATE_IDLE ? 0 : elapsed_ms(device, now);
+      device->state_changed_at = now;
+    }
     device->info.state = state;
     device->info.error = error;
     device->info.upnp_error = upnp_error;
@@ -315,10 +333,49 @@ static void begin_command(int index) {
   control->failures = 0;
   control->unconfirmed_start = 0;
   control->has_played = 0;
+  control->position_unavailable = 0;
+  control->last_position = 0;
   control->stopped_polls = 0;
   logger(LOG_INFO, "DMC: %s \"%s\"%s%s", command == COMMAND_PLAY ? "Casting to" : "Stopping", device->info.name,
          command == COMMAND_PLAY ? ": " : "", command == COMMAND_PLAY ? device->info.source_path : "");
   go_to(index, command == COMMAND_PLAY ? STEP_HALT : STEP_STOP, 0);
+}
+
+static void schedule_playback_poll(int index) {
+  if (!controls[index].position_unavailable && strchr(shared->devices[index].info.media_id, '/'))
+    go_to(index, STEP_POSITION, 0);
+  else
+    go_to(index, STEP_MONITOR, POLL_PLAYING_MS);
+}
+
+/* RelTime refers to the current URI, which starts at the last seek point.
+ * Ignore unsupported values, zero clocks and times outside the requested range. */
+static void sync_position(int index, const char *value) {
+  unsigned hours, minutes, seconds;
+  int used = 0;
+  if (!value || sscanf(value, "%5u:%2u:%2u%n", &hours, &minutes, &seconds, &used) != 3 ||
+      (value[used] &&
+       (value[used] != '.' || !value[used + 1] || value[used + 1 + strspn(value + used + 1, "0123456789")])) ||
+      hours > 99999 || minutes >= 60 || seconds >= 60)
+    return;
+  int64_t position = hours * 3600 + minutes * 60 + seconds;
+  /* Some renderers return a fixed clock while the video keeps moving. */
+  if (!position || position == controls[index].last_position)
+    return;
+
+  dmc_device_t *device = &shared->devices[index];
+  lock_table();
+  const char *range = strchr(device->info.media_id, '/');
+  if (device->command_seq == controls[index].handled_seq && range) {
+    char *end;
+    long long start = strtoll(range + 1, &end, 10);
+    if (*end == '-' && position < strtoll(end + 1, NULL, 10) - start) {
+      controls[index].last_position = position;
+      device->info.elapsed_ms = position * 1000;
+      device->state_changed_at = get_time_ms();
+    }
+  }
+  unlock_table();
 }
 
 static void monitor_result(int index, const char *state, const char *status) {
@@ -326,9 +383,9 @@ static void monitor_result(int index, const char *state, const char *status) {
   int64_t elapsed = get_time_ms() - control->started_at;
 
   /* Some LG renderers never finish Play and keep reporting a transition
-   * while receiving live TV. Only infer playback for this command's stream. */
+   * while receiving media. Only infer playback for this command's stream. */
   int transitioning = strcmp(state, "TRANSITIONING") == 0 || strcmp(state, "LG_TRANSITIONING") == 0;
-  int receiving = control->unconfirmed_start && transitioning && renderer_receiving(index);
+  int receiving = transitioning && renderer_receiving(index);
   if (strcmp(state, "PLAYING") == 0 || receiving) {
     if (receiving && !control->has_played)
       logger(LOG_INFO, "DMC: Renderer is receiving the requested stream while reporting %s", state);
@@ -336,7 +393,7 @@ static void monitor_result(int index, const char *state, const char *status) {
     control->has_played = 1;
     control->stopped_polls = 0;
     set_state(index, DMC_STATE_PLAYING, DMC_ERROR_NONE, 0);
-    go_to(index, STEP_MONITOR, POLL_PLAYING_MS);
+    schedule_playback_poll(index);
     return;
   }
 
@@ -344,7 +401,7 @@ static void monitor_result(int index, const char *state, const char *status) {
     control->unconfirmed_start = 0;
     control->stopped_polls = 0;
     set_state(index, DMC_STATE_PAUSED, DMC_ERROR_NONE, 0);
-    go_to(index, STEP_MONITOR, POLL_PLAYING_MS);
+    schedule_playback_poll(index);
     return;
   }
 
@@ -396,7 +453,8 @@ static void handle_action_result(int index, const upnp_response_t *response, con
            response->result == UPNP_RESULT_TIMEOUT ? "timed out" : "incomplete");
     control->unconfirmed_start = 1;
     control->started_at = get_time_ms();
-    set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
+    if (!control->has_played)
+      set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
     go_to(index, STEP_MONITOR, POLL_STARTING_MS / 2);
     return;
   }
@@ -439,9 +497,18 @@ static void handle_action_result(int index, const upnp_response_t *response, con
       fail_start(index, fault_error(upnp_error), upnp_error);
     } else {
       control->started_at = get_time_ms();
-      set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
+      if (!control->has_played)
+        set_state(index, DMC_STATE_BUFFERING, DMC_ERROR_NONE, 0);
       go_to(index, STEP_MONITOR, POLL_STARTING_MS / 2);
     }
+    break;
+
+  case STEP_POSITION:
+    if (fault || failed)
+      control->position_unavailable = 1;
+    else
+      sync_position(index, soap_arg(message, "RelTime"));
+    go_to(index, STEP_MONITOR, POLL_PLAYING_MS);
     break;
 
   case STEP_MONITOR: {
@@ -519,7 +586,9 @@ static int send_action(int index, const char *action, const soap_param_t *params
         .headers = headers,
         .body = body.data,
         .max_body = MAX_SOAP_SIZE,
-        .timeout_ms = control->step == STEP_MONITOR ? POLL_TIMEOUT_MS : ACTION_TIMEOUT_MS,
+        .timeout_ms = control->step == STEP_POSITION  ? POSITION_TIMEOUT_MS
+                      : control->step == STEP_MONITOR ? POLL_TIMEOUT_MS
+                                                      : ACTION_TIMEOUT_MS,
     };
     control->request = upnp_request_start(&request, on_action_response, (void *)(intptr_t)index);
   }
@@ -574,6 +643,9 @@ static void run_step(int index) {
     break;
   case STEP_PLAY:
     result = send_action(index, "Play", params, 2);
+    break;
+  case STEP_POSITION:
+    result = send_action(index, "GetPositionInfo", params, 1);
     break;
   case STEP_MONITOR:
     result = send_action(index, "GetTransportInfo", params, 1);
@@ -1010,10 +1082,24 @@ void dlna_dmc_tick(int64_t now) {
 
   for (int i = 0; i < DMC_MAX_DEVICES; i++) {
     dmc_control_t *control = &controls[i];
-    if (!shared->devices[i].used || control->request)
+    if (!shared->devices[i].used)
       continue;
-    if (shared->devices[i].command_seq != control->handled_seq)
+    if (shared->devices[i].command_seq != control->handled_seq) {
+      /* A seek, channel change or Stop must not wait for a stale SOAP reply. */
+      upnp_request_cancel(control->request);
+      control->request = NULL;
       begin_command(i);
+    }
+    if (control->request) {
+      /* LG can start streaming without ever answering Play. Leave the request
+       * open for a late reply but publish playback as soon as data is flowing. */
+      if (control->step == STEP_PLAY && !control->has_played && renderer_receiving(i)) {
+        control->has_played = 1;
+        control->unconfirmed_start = 1;
+        set_state(i, DMC_STATE_PLAYING, DMC_ERROR_NONE, 0);
+      }
+      continue;
+    }
     if (control->next_at != 0 && now >= control->next_at)
       run_step(i);
   }

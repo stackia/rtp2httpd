@@ -136,9 +136,9 @@ static void handle_list(connection_t *c) {
     json_escape_string_to_buffer(device->source_path, source, sizeof(source));
     str_appendf(json, size, &len,
                 "%s{\"id\":\"%s\",\"name\":\"%s\",\"model\":\"%s\",\"state\":\"%s\",\"source\":\"%s\","
-                "\"title\":\"%s\",\"catchup\":\"%s\",\"error\":\"%s\",\"upnpError\":%d}",
+                "\"title\":\"%s\",\"catchup\":\"%s\",\"elapsedMs\":%lld,\"error\":\"%s\",\"upnpError\":%d}",
                 i ? "," : "", device->id, name, model, state_name(device->state), source, title, range ? range + 1 : "",
-                error_name(device->error), device->upnp_error);
+                (long long)device->elapsed_ms, error_name(device->error), device->upnp_error);
   }
   str_appendf(json, size, &len, "]}");
   send_json(c, STATUS_200, json);

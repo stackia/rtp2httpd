@@ -350,6 +350,7 @@ function PlayerPage() {
 
   const cast = useCast({
     catchup: seekAtLiveEdge ? "" : castWindow,
+    onResume: (position) => handleVideoSeek(position, false),
     onHandoff: () => {
       if (seekAtLiveEdge) return "";
       const position = clampCatchupStartTime(mseToWallClock(playbackClock.get(), streamStartTime));
@@ -668,7 +669,16 @@ function PlayerPage() {
             {isCasting ? (
               <CastPanel
                 cast={cast}
-                catchupTitle={seekAtLiveEdge ? null : currentVideoProgram?.title || t("catchup")}
+                catchupRange={seekAtLiveEdge ? "" : castWindow}
+                program={currentVideoProgram}
+                onSeek={(range) => {
+                  if (range === castWindow) {
+                    cast.restart();
+                    return;
+                  }
+                  setCastWindow(range);
+                  handleVideoSeek(new Date(Number(range.split("-")[0]) * 1000), false);
+                }}
                 onGoLive={() => handleVideoSeek(new Date(), true)}
                 channel={currentChannel}
                 locale={locale}

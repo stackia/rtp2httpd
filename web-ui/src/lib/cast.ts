@@ -37,7 +37,22 @@ export function castRange(start: Date, end?: Date, now = Date.now()): string {
   return `${begin}-${Math.max(begin + 1, Math.floor(until / 1000))}`;
 }
 
+/** The renderer reports time relative to its current URI. Keep the full
+ * programme seekable after a handoff or seek partway through it. */
+export function castTimeline(range: string, elapsedMs: number, programStart?: Date) {
+  const [origin, end] = range.split("-").map(Number);
+  if (!(origin > 0 && end > origin)) return null;
+  const start = programStart ? Math.min(origin, Math.floor(programStart.getTime() / 1000)) : origin;
+  const position = Math.min(end, origin + Math.max(0, Math.floor(elapsedMs / 1000)));
+  return { start, end, position };
+}
+
+export function seekCastRange(start: number, end: number, position: number): string {
+  return `${Math.max(start, Math.min(end - 1, Math.floor(position)))}-${end}`;
+}
+
 export interface CastDevice extends CastSelection {
+  elapsedMs: number;
   id: string;
   name: string;
   model: string;

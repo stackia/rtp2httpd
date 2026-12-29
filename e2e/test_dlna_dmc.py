@@ -288,11 +288,11 @@ class TestCasting:
         cast.start("workers = 2")
         device = cast.wait_device()
         cast.play(device)
-        cast.wait_state("playing", timeout=16)
+        cast.wait_state("playing", timeout=4)
         assert tv.bytes_played > 0
         tv.forced_state = "LG_TRANSITIONING"
         polls = len(tv.actions)
-        tv.wait_for(lambda tv: len(tv.actions) > polls)
+        tv.wait_for(lambda tv: len(tv.actions) > polls, timeout=14)
         assert cast.list()["devices"][0]["state"] == "playing"
         assert tv.action_names() == ["Stop", "SetAVTransportURI", "Play"]
         tv.stop_playback()
@@ -421,6 +421,31 @@ class TestCasting:
 
 
 class TestCatchup:
+    def test_position_and_seek(self, cast):
+        cast.extra_channels = [
+            '#EXTINF:-1 catchup="default" catchup-source="http://127.0.0.1:9/archive?playseek={utc}-{utcend}",Replay',
+            "http://127.0.0.1:9/live.ts",
+        ]
+        tv = cast.tv()
+        tv.forced_state = "PLAYING"
+        tv.rel_time = "0:03:20.500"
+        cast.start("workers = 3")
+        device = cast.wait_device()
+        first = "1704110400-1704114000"
+        assert cast.post("play", device=device, source="Replay", catchup=first)[0] == 200
+        cast.wait(lambda devices: 200000 <= devices[0]["elapsedMs"] < 205000)
+        tv.rel_time = "NOT_IMPLEMENTED"
+        second = "1704111000-1704114000"
+        assert cast.post("play", device=device, source="Replay", catchup=second)[0] == 200
+        assert cast.list()["devices"][0]["elapsedMs"] < 2000
+        assert cast.wait_state("playing")["catchup"] == second
+        assert second in tv.uri
+        cast.wait(lambda devices: 500 <= devices[0]["elapsedMs"] < 5000)
+        tv.forced_state = "PAUSED_PLAYBACK"
+        paused = cast.wait_state("paused")["elapsedMs"]
+        time.sleep(0.25)
+        assert cast.list()["devices"][0]["elapsedMs"] == paused
+
     @pytest.mark.parametrize("token", [False, True])
     def test_cast_programme(self, cast, token):
         data = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 50
@@ -531,7 +556,7 @@ class TestFailures:
         assert cast.wait_state("error", timeout=15)["error"] == "timeout"
 
     def test_command_during_a_hanging_one(self, cast):
-        """A stuck renderer delays the next command but does not block the server."""
+        """Stop supersedes an action even when the renderer never answers it."""
         tv = cast.tv(hang={"SetAVTransportURI"})
         cast.start()
         device = cast.wait_device()
@@ -540,7 +565,7 @@ class TestFailures:
         started = time.monotonic()
         assert cast.post("stop", device=device)[0] == 200
         assert time.monotonic() - started < 1
-        cast.wait_state("idle", timeout=15)
+        cast.wait_state("idle", timeout=3)
 
     def test_lost_during_playback(self, cast):
         tv = cast.tv()

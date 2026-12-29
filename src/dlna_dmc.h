@@ -48,7 +48,8 @@ typedef struct {
   char model[96];
   dmc_state_t state;
   dmc_error_t error;
-  int upnp_error; /* Error code reported by the device, 0 if none */
+  int64_t elapsed_ms; /* Since start of this media range, excluding pauses */
+  int upnp_error;     /* Error code reported by the device, 0 if none */
   char source_path[DMC_SOURCE_PATH_SIZE];
   char media_id[LAN_MEDIA_ID_SIZE]; /* source ID and optional catch-up range */
   char title[DMC_TITLE_SIZE];

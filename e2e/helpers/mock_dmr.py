@@ -67,6 +67,7 @@ class MockDMR:
         self.control_paths: list[str] = []
         self.state = "NO_MEDIA_PRESENT"
         self.forced_state: str | None = None
+        self.rel_time: str | None = None
         self.uri = ""
         self.play_status: int | None = None
         self.bytes_played = 0
@@ -225,6 +226,8 @@ class MockDMR:
             stop = self._playback
             uri = self.uri
             self._spawn(lambda: self._play(uri, stop))
+        elif name == "GetPositionInfo" and self.rel_time is not None:
+            return 0, {"RelTime": self.rel_time}
         elif name == "GetTransportInfo":
             return 0, {
                 "CurrentTransportState": self.forced_state or self.state,
