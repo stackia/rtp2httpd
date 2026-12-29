@@ -176,6 +176,47 @@ class TestAnnouncements:
         wait_until(lambda: {http_exchange("GET", server.location)[0] for _ in range(6)} == {404})
         assert ssdp_search(server.ssdp_port, "ssdp:all") == []
 
+    @pytest.mark.parametrize("command_line", [False, True])
+    def test_token_overrides_the_switch(self, server, receiver, command_line):
+        """Setting r2h-token at runtime turns everything off, removing it restores the switch."""
+        if command_line:
+            server.process.extra_args.append("--dlna-dms")
+
+        def write(*lines: str, services: str = "") -> None:
+            server.write(*lines, services=services, enabled=not command_line)
+
+        write()
+        server.start()
+        server.monitor.wait_for("ssdp:alive", 2 * TARGET_COUNT)
+        device = server.device()
+        stream = device.browse().objects[0].findtext("{*}res")
+        event_url = device.services[CONTENT_DIRECTORY]["eventSubURL"]
+        _, sid, _ = subscribe(event_url, receiver.url())
+        receiver.wait_for(1)
+        urls = [server.location, device.services[CONTENT_DIRECTORY]["controlURL"], event_url, stream]
+        assert stream is not None
+
+        server.monitor.clear()
+        write("r2h-token = secret", services=playlist("One", "Two"))
+        server.reload()
+        server.monitor.wait_for("ssdp:byebye", TARGET_COUNT)
+        for url in urls:
+            wait_until(lambda url=url: {http_exchange("GET", url)[0] for _ in range(6)} == {401})
+        for url in urls[:-1]:
+            assert {http_exchange("GET", f"{url}?r2h-token=secret")[0] for _ in range(6)} == {404}
+        assert subscribe(event_url, receiver.url())[0] == 401
+        assert ssdp_search(server.ssdp_port, "ssdp:all") == []
+        time.sleep(3)  # Longer than a changed playlist takes to cause an event
+        assert len(receiver.events) == 1
+        assert server.monitor.notifications("ssdp:alive") == []
+
+        write(services=playlist("One", "Two"))
+        server.reload()
+        server.monitor.wait_for("ssdp:alive", 2 * TARGET_COUNT)
+        wait_until(lambda: {http_exchange("GET", server.location)[0] for _ in range(6)} == {200})
+        assert server.device().browse().titles == ["One", "Two"]
+        assert http_exchange("SUBSCRIBE", event_url, headers={"SID": sid})[0] == 412
+
     def test_owner_restart(self, server):
         """A replacement of the worker that owns SSDP takes over."""
         server.start()

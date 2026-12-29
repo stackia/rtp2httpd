@@ -536,6 +536,7 @@ void dms_apply_config(void) {
                           .types = {DEVICE_TYPE, CONTENT_DIRECTORY_TYPE, CONNECTION_MANAGER_TYPE}};
   char uuid[LAN_UUID_SIZE] = "";
 
+  /* A configured token wins over dlna-dms, which takes effect again without it */
   enabled = config.dlna_dms && !has_token;
   if (config.dlna_dms && has_token && is_owner)
     logger(LOG_WARN, "DMS: Not starting the DLNA media server, because devices cannot send the configured r2h-token");
@@ -562,6 +563,9 @@ void dms_apply_config(void) {
 void dms_tick(int64_t now) {
   if (enabled)
     dms_events_tick(now);
+  else if (worker_id == LAN_OWNER_WORKER_ID)
+    /* A worker that reloads later may still have accepted a subscription */
+    dms_events_clear();
 }
 
 void dms_worker_stop(void) {
