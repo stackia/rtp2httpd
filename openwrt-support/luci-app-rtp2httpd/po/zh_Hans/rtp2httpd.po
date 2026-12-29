@@ -473,3 +473,73 @@ msgid ""
 "rtp2httpd converts RTP/UDP/RTSP media into http stream. Here you can "
 "configure the settings."
 msgstr "rtp2httpd 用于将 RTP/UDP/RTSP 媒体流转换为 HTTP 流。在这里进行配置。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:349
+msgid "Plex & DLNA"
+msgstr "Plex 与 DLNA"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:944
+msgid "HDHomeRun Emulation"
+msgstr "模拟 HDHomeRun"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:946
+msgid ""
+"Emulate an HDHomeRun tuner, so that Plex and similar software can watch and "
+"record the channels."
+msgstr "模拟 HDHomeRun 调谐器，供 Plex 等软件观看和录制频道。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:956
+msgid "HDHomeRun Discovery"
+msgstr "HDHomeRun 自动发现"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:958
+msgid ""
+"Let software in the LAN discover the HDHomeRun device. Has no effect if R2H "
+"Token is set."
+msgstr "允许局域网内的软件自动发现 HDHomeRun 设备。设置了 R2H Token 时不生效。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:968
+msgid "DLNA Media Server"
+msgstr "DLNA 媒体服务器"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:970
+msgid ""
+"Offer the channels to TVs and players as a DLNA media server. Has no effect "
+"if R2H Token is set."
+msgstr "作为 DLNA 媒体服务器向电视和播放器提供频道。设置了 R2H Token 时不生效。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:980
+msgid "Cast to DLNA TVs"
+msgstr "投屏到 DLNA 电视"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:982
+msgid "Allow casting from the built-in player to DLNA TVs."
+msgstr "允许从内置播放器投屏到 DLNA 电视。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:992
+msgid "LAN Interface"
+msgstr "局域网接口"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:994
+msgid ""
+"Interfaces used by HDHomeRun and DLNA. Leave empty to select them "
+"automatically."
+msgstr "HDHomeRun 和 DLNA 使用的接口。留空则自动选择。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:1005
+msgid "Device Name"
+msgstr "设备名称"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:1007
+msgid "Name shown in the device lists of Plex and TVs."
+msgstr "在 Plex 和电视的设备列表中显示的名称。"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:1017
+msgid "Device ID Seed"
+msgstr "设备标识种子"
+
+#: htdocs/luci-static/resources/view/rtp2httpd.js:1019
+msgid ""
+"Any text to derive the device identifiers from. Leave empty to derive them "
+"from this machine."
+msgstr "用于派生设备标识的任意文本。留空则根据本机信息派生。"
