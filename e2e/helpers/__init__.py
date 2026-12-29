@@ -13,6 +13,7 @@ Sub-modules:
     r2h_process - R2HProcess server wrapper
     mock_rtsp   - MockRTSPServer / MockRTSPServerUDP
     mock_http   - MockHTTPUpstream
+    mock_dmr    - MockDMR, a DLNA renderer that plays from the server
 """
 
 # Re-export everything so ``from helpers import X`` keeps working.
@@ -41,6 +42,7 @@ from .http import (
     wait_for_http_body,
     wait_for_status_payload,
 )
+from .mock_dmr import MockDMR
 from .mock_fcc import MockFCCServer
 from .mock_http import MockHTTPUpstream, MockHTTPUpstreamSilent
 from .mock_rtsp import (
@@ -74,6 +76,7 @@ __all__ = [
     "PROJECT_ROOT",
     "TS_NULL_PACKET",
     "ZX_HEADER",
+    "MockDMR",
     "MockFCCServer",
     "MockHTTPUpstream",
     "MockHTTPUpstreamSilent",

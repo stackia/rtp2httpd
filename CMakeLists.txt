@@ -58,6 +58,8 @@ set(COMMON_SOURCES
   src/resolver.c
   src/upstream_connect.c
   src/upnp_client.c
+  src/dlna_dmc.c
+  src/dlna_dmc_api.c
   src/snapshot.c
   src/timezone.c
   src/status.c
