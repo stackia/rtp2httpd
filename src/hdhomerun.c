@@ -72,7 +72,7 @@ static const char *access_key(void) {
 }
 
 static void send_text(connection_t *c, upnp_buf_t *text, const char *content_type) {
-  lan_send_text(c, STATUS_200, content_type, "Cache-Control: no-cache\r\n", text);
+  lan_send_text(c, STATUS_200, content_type, "Cache-Control: no-store\r\n", text);
 }
 
 /* ---------- HTTP API ---------- */

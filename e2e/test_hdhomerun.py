@@ -368,6 +368,7 @@ class TestAuthentication:
         base = self.key_base(port)
         status, headers, body = http_get("127.0.0.1", port, f"{base}/discover.json")
         assert status == 200
+        assert "no-store" in headers["Cache-Control"]
         assert TOKEN.encode() not in body
         assert "Set-Cookie" not in headers
 
@@ -399,6 +400,7 @@ class TestAuthentication:
         log = token_server.read_log()
         assert "/hdhomerun/***/lineup.json" in log
         assert base not in log
+        assert TOKEN not in log
 
     def test_key_survives_restart_and_follows_token(self, r2h_binary, upstream):
         bases = []

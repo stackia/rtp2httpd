@@ -667,6 +667,11 @@ class TestAccess:
         assert ticket not in cast.r2h.read_log()
         assert http_get("127.0.0.1", cast.port, ticket_url.replace(ticket, "0" * len(ticket)))[0] == 401
         assert http_get("127.0.0.1", cast.port, f"{API}?r2h-token={ticket}")[0] == 401
+        assert ticket not in cast.r2h.read_log()
+
+        cast.reload(f"r2h-token = {TOKEN}", "hdhomerun = yes", enabled=False)
+        cast.wait_status(404, cookie)
+        assert http_request("127.0.0.1", cast.port, "HEAD", ticket_url)[0] == 401
 
     @pytest.mark.parametrize(
         ("headers", "allowed"),
@@ -678,6 +683,9 @@ class TestAccess:
             ({"Origin": "http://127.0.0.1:1"}, False),
             ({"Origin": "http://evil.example"}, False),
             ({"Origin": "null"}, False),
+            ({"Origin": "http://" + "a" * 512}, False),
+            ({"Sec-Fetch-Site": "a" * 32}, False),
+            ({"X-Padding": "a" * 4100, "Origin": "http://other.example"}, False),
         ],
     )
     def test_other_websites(self, cast, headers, allowed):
@@ -849,8 +857,10 @@ class TestLifecycle:
         assert tv.play_status == 200
         assert TOKEN not in str(tv.actions)
 
+        old_ticket = urlsplit(tv.uri).path
         cast.reload()
         cast.wait_status(200)
+        assert http_request("127.0.0.1", cast.port, "HEAD", old_ticket)[0] == 404
         cast.play(cast.wait_device())
         cast.wait(lambda d: d and d[0]["state"] == "playing" and d[0]["source"] == NEWS)
 

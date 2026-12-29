@@ -490,8 +490,10 @@ static void http_request_append_raw_header(http_request_t *req, const struct phr
 
   if (!value || value_len == 0)
     return;
-  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1)
+  if (req->raw_headers_len + header_line_len >= sizeof(req->raw_headers) - 1) {
+    req->raw_headers_truncated = 1;
     return;
+  }
 
   str_appendf(req->raw_headers, sizeof(req->raw_headers), &req->raw_headers_len, "%.*s: %.*s\r\n",
               (int)header->name_len, header->name, (int)value_len, value);
@@ -506,7 +508,7 @@ int http_request_get_header(const http_request_t *req, const char *name, char *o
     if (line_len >= name_len + 2 && strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
       size_t value_len = line_len - name_len - 2;
       if (value_len >= out_size)
-        return -1;
+        return -2;
       memcpy(out, line + name_len + 2, value_len);
       out[value_len] = '\0';
       return 0;

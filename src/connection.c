@@ -1095,15 +1095,15 @@ static int detect_snapshot_request(const connection_t *c, const char *query) {
     return 0;
 
   if (req->x_request_snapshot) {
-    logger(LOG_INFO, "Snapshot request detected via X-Request-Snapshot header for URL: %s", req->url);
+    logger(LOG_INFO, "Snapshot request detected via X-Request-Snapshot header");
     return 2;
   }
   if (strstr(req->accept, "image/jpeg") != NULL) {
-    logger(LOG_INFO, "Snapshot request detected via Accept header for URL: %s", req->url);
+    logger(LOG_INFO, "Snapshot request detected via Accept header");
     return 2;
   }
   if (query && http_parse_query_param(query + 1, "snapshot", value, sizeof(value)) == 0 && strcmp(value, "1") == 0) {
-    logger(LOG_INFO, "Snapshot request detected via query parameter for URL: %s", req->url);
+    logger(LOG_INFO, "Snapshot request detected via query parameter");
     return 1;
   }
   return 0;
@@ -1271,6 +1271,11 @@ static void route_request(connection_t *c) {
     path_len--;
   lan_route = lan_services_match(path, path_len);
 
+  /* Route from url above, never log a query containing the global credential. */
+  char *log_query = strchr(labelless_url, '?');
+  if (log_query && strcasestr(log_query, "r2h-token="))
+    *log_query = '\0';
+
   /* A valid ticket can also appear on a stale or mistyped media URL. */
   if (strncmp(path, "hls/", 4) == 0) {
     logger(LOG_INFO, "New client %s requested a cast resource (method: %s)", client_addr, req->method);
@@ -1322,7 +1327,15 @@ static void route_request(connection_t *c) {
     return;
   }
 
-  if (config.r2h_token && config.r2h_token[0] != '\0' && !(lan_route & LAN_ROUTE_AUTHORIZED)) {
+  /* A device key or ticket must never authorize a built-in page or service,
+   * even when a custom page path overlaps the device URL. */
+  if (lan_route & LAN_ROUTE_AUTHORIZED) {
+    if (!lan_services_route(c, path, path_len, query, client_addr))
+      http_send_404(c);
+    return;
+  }
+
+  if (lan_token_required()) {
     token_source_t source = validate_r2h_token(c, query, strchr(req->url, '?'));
     if (source == TOKEN_SOURCE_NONE) {
       http_send_401(c);

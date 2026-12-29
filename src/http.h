@@ -54,6 +54,7 @@ typedef struct {
   char x_forwarded_host[256];
   char x_forwarded_proto[16];
   int x_request_snapshot;
+  int raw_headers_truncated;
   char cookie[HTTP_COOKIE_BUFFER_SIZE];     /* Cookie header value for r2h-token extraction */
   char access_control_request_method[64];   /* CORS preflight method */
   char access_control_request_headers[512]; /* CORS preflight headers */
@@ -94,7 +95,7 @@ int http_parse_request(char *inbuf, int *in_len, http_request_t *req);
  * http_request_t. Not available once the request was released, i.e. after a
  * stream started. Host, Connection, X-Forwarded-* and other headers that are
  * not passed on to upstream servers cannot be found.
- * @return 0 if found, -1 if absent or longer than the buffer
+ * @return 0 if found, -1 if absent, -2 if longer than the buffer
  */
 int http_request_get_header(const http_request_t *req, const char *name, char *out, size_t out_size);
 

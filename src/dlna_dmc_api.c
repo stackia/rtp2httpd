@@ -58,7 +58,7 @@ static int same_host(const char *origin, const char *host) {
   int is_https = strncasecmp(origin, "https://", 8) == 0;
   size_t len = strlen(host);
 
-  if (!authority || host[0] == '\0')
+  if ((!is_https && strncasecmp(origin, "http://", 7) != 0) || !authority || host[0] == '\0')
     return 0;
   authority += 3;
   if (strcasecmp(authority, host) == 0)
@@ -77,10 +77,15 @@ static int is_same_origin(const connection_t *c) {
   char fetch_site[32];
   char origin[512];
 
-  if (http_request_get_header(req, "Sec-Fetch-Site", fetch_site, sizeof(fetch_site)) == 0)
-    return strcasecmp(fetch_site, "same-origin") == 0 || strcasecmp(fetch_site, "none") == 0;
-  if (http_request_get_header(req, "Origin", origin, sizeof(origin)) != 0)
-    return 1;
+  /* An unreadable browser header is not evidence that the header was absent. */
+  if (req->raw_headers_truncated)
+    return 0;
+  int site = http_request_get_header(req, "Sec-Fetch-Site", fetch_site, sizeof(fetch_site));
+  if (site != -1)
+    return site == 0 && (strcasecmp(fetch_site, "same-origin") == 0 || strcasecmp(fetch_site, "none") == 0);
+  int result = http_request_get_header(req, "Origin", origin, sizeof(origin));
+  if (result != 0)
+    return result == -1;
   return same_host(origin, req->hostname) || (config.xff && same_host(origin, req->x_forwarded_host));
 }
 

@@ -163,6 +163,10 @@ def test_off_by_default(lan):
     lan.start()
     for path in ("/discover.json", "/lineup.json", TUNER_LOCATION, SERVER_LOCATION, CAST):
         assert lan.statuses(path) == {404}, path
+    for command in ("play", "stop", "search"):
+        assert lan.cast(command) == 404
+    for path in ("/cast/0123456789abcdef.m3u8", "/catchup/0123456789abcdef/1-2.ts", "/live/0123456789abcdef.ts"):
+        assert lan.statuses(path) == {404}
     lan.assert_not_offered()
     assert lan.monitor.notifications("ssdp:alive") == []
     assert lan.tv.searches == 0

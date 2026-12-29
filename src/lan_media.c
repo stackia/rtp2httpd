@@ -134,6 +134,10 @@ static int parse_path(const char *path, size_t path_len, media_request_t *reques
   size_t len = path_len - prefix_len - suffix_len;
   request->ticket[0] = '\0';
   if (len >= CHANNEL_ID_LEN + 1 + TICKET_LEN && path[len - TICKET_LEN - 1] == '/') {
+    /* Only authenticated casts issue tickets. A shared /live/ route may
+     * outlast casting when the tuner stays enabled across a reload. */
+    if (!config.dlna_dmc || !lan_token_required())
+      return -1;
     len -= TICKET_LEN + 1;
     snprintf(request->ticket, sizeof(request->ticket), "%.*s", TICKET_LEN, path + len + 1);
   }
@@ -166,8 +170,7 @@ int lan_media_match(const char *path, size_t path_len) {
     return LAN_ROUTE_DEVICE | LAN_ROUTE_AUTHORIZED;
   if (parse_path(path, path_len, &request) != 0)
     return 0;
-  if (lan_token_required() && request.ticket[0] && make_ticket("", request.id, expected) == 0 &&
-      constant_time_equal(request.ticket, expected))
+  if (request.ticket[0] && make_ticket("", request.id, expected) == 0 && constant_time_equal(request.ticket, expected))
     return LAN_ROUTE_DEVICE | LAN_ROUTE_AUTHORIZED;
   return LAN_ROUTE_DEVICE;
 }

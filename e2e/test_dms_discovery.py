@@ -323,6 +323,14 @@ class TestSearch:
 
 
 class TestEvents:
+    def test_receiver_rejects_dtd(self, receiver):
+        # The shared SOAP/GENA mock must reject the declaration even when
+        # a byte-level search for the ASCII DOCTYPE marker would miss it.
+        doc = '<!DOCTYPE root [<!ENTITY label "test">]><root>&label;</root>'
+        for encoding in ("utf-8", "utf-16"):
+            assert http_exchange("NOTIFY", receiver.url(), doc.encode(encoding), {"SEQ": "0"})[0] == 400
+        assert not receiver.events
+
     def event_url(self, server: Server, service: str = CONTENT_DIRECTORY) -> str:
         return server.device().services[service]["eventSubURL"]
 
