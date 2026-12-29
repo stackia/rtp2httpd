@@ -1,6 +1,8 @@
-import { getAppPathPrefix } from "./runtime-config";
+import { getAppPathPrefix, getStatusPath } from "./runtime-config";
 
-export { getAppPathPrefix } from "./runtime-config";
+export { getAppPathPrefix, getStatusPath } from "./runtime-config";
+
+export const NO_EXTERNAL_M3U_OR_EPG_ERROR = "No external M3U or EPG URL configured";
 
 export function buildAppPath(path: string): string {
   const prefix = getAppPathPrefix();
@@ -25,6 +27,22 @@ export function buildStatusPath(suffix: string): string {
   }
 
   return `${basePath}${normalizedSuffix}`;
+}
+
+export function buildStatusApiPath(endpoint: string): string {
+  const normalizedStatusPath = (getStatusPath() ?? "/status").replace(/\/+$/, "");
+  const normalizedEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  return buildAppPath(`${normalizedStatusPath}/api${normalizedEndpoint}`);
+}
+
+export async function requestReloadM3u(url = buildStatusApiPath("/reload-m3u")): Promise<void> {
+  const response = await fetch(url, {
+    method: "POST",
+  });
+  const data = (await response.json().catch(() => undefined)) as { error?: string } | undefined;
+  if (!response.ok) {
+    throw new Error(data?.error ?? `Request failed with status ${response.status}`);
+  }
 }
 
 /**

@@ -10,7 +10,8 @@ export interface PlayerToastState {
   variant: PlayerToastVariant;
 }
 
-const TOAST_DURATION_MS = 2500;
+const SUCCESS_TOAST_DURATION_MS = 2500;
+const ERROR_TOAST_DURATION_MS = 4000;
 
 export function usePlayerToast() {
   const [toast, setToast] = useState<PlayerToastState | null>(null);
@@ -18,8 +19,9 @@ export function usePlayerToast() {
 
   const showToast = useCallback((message: string, variant: PlayerToastVariant = "success") => {
     window.clearTimeout(timerRef.current);
+    const durationMs = variant === "error" ? ERROR_TOAST_DURATION_MS : SUCCESS_TOAST_DURATION_MS;
     setToast({ id: Date.now(), message, variant });
-    timerRef.current = window.setTimeout(() => setToast(null), TOAST_DURATION_MS);
+    timerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
 
   useEffect(() => () => window.clearTimeout(timerRef.current), []);
@@ -27,7 +29,13 @@ export function usePlayerToast() {
   return { toast, showToast };
 }
 
-export function PlayerToast({ toast }: { toast: PlayerToastState | null }) {
+export function PlayerToast({
+  toast,
+  position = "absolute",
+}: {
+  toast: PlayerToastState | null;
+  position?: "absolute" | "fixed";
+}) {
   if (!toast) return null;
 
   const isSuccess = toast.variant === "success";
@@ -38,7 +46,10 @@ export function PlayerToast({ toast }: { toast: PlayerToastState | null }) {
       key={toast.id}
       role="status"
       aria-live="polite"
-      className="pointer-events-none absolute inset-x-0 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[80] flex justify-center px-4"
+      className={clsx(
+        "pointer-events-none inset-x-0 bottom-[max(1.25rem,env(safe-area-inset-bottom))] z-[80] flex justify-center px-4",
+        position,
+      )}
     >
       <div
         className={clsx(

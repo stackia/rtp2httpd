@@ -6,7 +6,9 @@ URL rewriting, ETag caching, and edge cases.
 """
 
 import gzip
+import json
 import os
+import signal
 import tempfile
 import time
 from urllib.parse import unquote
@@ -1534,3 +1536,225 @@ def test_fetch_that_cannot_start_is_retried(r2h_binary, monkeypatch, source):
         assert "will retry in 2 seconds (retry 1/8)" in r2h.read_log()
     finally:
         r2h.stop()
+
+
+# ---------------------------------------------------------------------------
+# Immediate M3U / EPG reload (POST <status-path>/api/reload-m3u and SIGUSR2)
+# ---------------------------------------------------------------------------
+
+
+class TestReloadM3U:
+    """Manual M3U/EPG reload refreshes all workers without reloading config."""
+
+    def test_reload_m3u_api_refreshes_external_m3u_and_epg_across_workers(self, r2h_binary):
+        port = find_free_port()
+        upstream = MockHTTPUpstream(routes={})
+        upstream.start()
+        config = f"""\
+[global]
+verbosity = 4
+workers = 2
+app-path-prefix = /app
+status-page-path = /admin
+r2h-token = secret
+external-m3u = http://127.0.0.1:{upstream.port}/list.m3u
+external-m3u-update-interval = 0
+
+[bind]
+* {port}
+"""
+        r2h = R2HProcess(r2h_binary, port, config_content=config, capture_log=True)
+        try:
+            r2h.start()
+            # Initial fetch fails (404), leaving /playlist.m3u unavailable.
+            assert http_get("127.0.0.1", port, "/app/playlist.m3u?r2h-token=secret")[0] == 404
+
+            # Token and POST method are enforced on the custom status path.
+            assert http_request("127.0.0.1", port, "POST", "/app/admin/api/reload-m3u")[0] == 401
+            assert http_get("127.0.0.1", port, "/app/admin/api/reload-m3u?r2h-token=secret")[0] == 400
+
+            # Player HTML receives the custom statusPath so the error page can reach the API.
+            _, _, player_html = http_get("127.0.0.1", port, "/app/player?r2h-token=secret")
+            assert b'"statusPath":"/admin"' in player_html
+
+            upstream.routes["/epg.xml"] = {
+                "body": b'<?xml version="1.0" encoding="UTF-8"?><tv><programme title="Prog V1"/></tv>',
+                "headers": {"Content-Type": "application/xml"},
+            }
+            upstream.routes["/list.m3u"] = {
+                "body": (
+                    f'#EXTM3U x-tvg-url="http://127.0.0.1:{upstream.port}/epg.xml"\n'
+                    "#EXTINF:-1,Channel V1\n"
+                    "rtp://239.10.0.1:5000\n"
+                ).encode(),
+            }
+
+            status, _, body = http_request("127.0.0.1", port, "POST", "/app/admin/api/reload-m3u?r2h-token=secret")
+            assert status == 200
+            assert json.loads(body)["success"] is True
+
+            wait_for_http_body(port, "/app/playlist.m3u?r2h-token=secret", b"Channel V1")
+            wait_for_http_body(port, "/app/epg.xml?r2h-token=secret", b"Prog V1")
+
+            # Edit config on disk and update upstream again: reload-m3u must pick up V2
+            # across all workers without reloading the unapplied config file edit.
+            assert r2h._config_path is not None
+            with open(r2h._config_path, "a") as cfg_file:
+                cfg_file.write("\n[services]\n#EXTM3U\n#EXTINF:-1,Unreloaded Inline\nrtp://239.10.0.9:5000\n")
+
+            upstream.routes["/epg.xml"] = {
+                "body": b'<?xml version="1.0" encoding="UTF-8"?><tv><programme title="Prog V2"/></tv>',
+                "headers": {"Content-Type": "application/xml"},
+            }
+            upstream.routes["/list.m3u"] = {
+                "body": (
+                    f'#EXTM3U x-tvg-url="http://127.0.0.1:{upstream.port}/epg.xml"\n'
+                    "#EXTINF:-1,Channel V2\n"
+                    "rtp://239.10.0.2:5000\n"
+                ).encode(),
+            }
+
+            status, _, _ = http_request("127.0.0.1", port, "POST", "/app/admin/api/reload-m3u?r2h-token=secret")
+            assert status == 200
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                samples = [http_get("127.0.0.1", port, "/app/playlist.m3u?r2h-token=secret")[2] for _ in range(8)]
+                epg_samples = [http_get("127.0.0.1", port, "/app/epg.xml?r2h-token=secret")[2] for _ in range(8)]
+                if all(b"Channel V2" in s for s in samples) and all(b"Prog V2" in e for e in epg_samples):
+                    assert all(b"Channel V1" not in s and b"Unreloaded Inline" not in s for s in samples)
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("Not all workers refreshed external M3U and EPG to V2")
+        finally:
+            r2h.stop()
+            upstream.stop()
+
+    def test_reload_m3u_api_refreshes_inline_epg(self, r2h_binary):
+        port = find_free_port()
+        upstream = MockHTTPUpstream(
+            routes={
+                "/epg.xml": {
+                    "body": b'<?xml version="1.0" encoding="UTF-8"?><tv><programme title="Inline EPG 1"/></tv>',
+                    "headers": {"Content-Type": "application/xml"},
+                }
+            }
+        )
+        upstream.start()
+        config = f"""\
+[global]
+verbosity = 4
+external-m3u-update-interval = 0
+
+[bind]
+* {port}
+
+[services]
+#EXTM3U x-tvg-url="http://127.0.0.1:{upstream.port}/epg.xml"
+#EXTINF:-1,Inline Channel
+rtp://239.10.0.1:5000
+"""
+        r2h = R2HProcess(r2h_binary, port, config_content=config)
+        try:
+            r2h.start()
+            wait_for_http_body(port, "/epg.xml", b"Inline EPG 1")
+
+            upstream.routes["/epg.xml"] = {
+                "body": b'<?xml version="1.0" encoding="UTF-8"?><tv><programme title="Inline EPG 2"/></tv>',
+                "headers": {"Content-Type": "application/xml"},
+            }
+            status, _, body = http_request("127.0.0.1", port, "POST", "/status/api/reload-m3u")
+            assert status == 200
+            assert json.loads(body)["success"] is True
+
+            wait_for_http_body(port, "/epg.xml", b"Inline EPG 2")
+        finally:
+            r2h.stop()
+            upstream.stop()
+
+    def test_reload_m3u_api_rejects_when_unconfigured(self, r2h_binary):
+        port = find_free_port()
+        r2h = R2HProcess(r2h_binary, port, extra_args=["-v", "4"])
+        try:
+            r2h.start()
+            status, _, body = http_request("127.0.0.1", port, "POST", "/status/api/reload-m3u")
+            assert status == 400
+            payload = json.loads(body)
+            assert payload["success"] is False
+            assert payload["error"] == "No external M3U or EPG URL configured"
+        finally:
+            r2h.stop()
+
+    def test_sigusr2_keeps_cached_playlist_when_upstream_fails(self, r2h_binary):
+        port = find_free_port()
+        upstream = MockHTTPUpstream(
+            routes={
+                "/list.m3u": {
+                    "body": b"#EXTM3U\n#EXTINF:-1,Cached Channel\nrtp://239.10.0.1:5000\n",
+                }
+            }
+        )
+        upstream.start()
+        r2h = R2HProcess(
+            r2h_binary,
+            port,
+            extra_args=["-v", "4", "-I", "0", "-M", f"http://127.0.0.1:{upstream.port}/list.m3u"],
+            capture_log=True,
+        )
+        try:
+            r2h.start()
+            assert r2h.process is not None
+            wait_for_http_body(port, "/playlist.m3u", b"Cached Channel")
+
+            upstream.routes["/list.m3u"] = {"status": 500, "body": b"upstream error"}
+            before_reqs = len(upstream.requests_log)
+            os.kill(r2h.process.pid, signal.SIGUSR2)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if len(upstream.requests_log) > before_reqs and "Async external M3U fetch failed" in r2h.read_log():
+                    break
+                time.sleep(0.05)
+            else:
+                pytest.fail("SIGUSR2 did not trigger a failed upstream fetch")
+
+            status, _, body = http_get("127.0.0.1", port, "/playlist.m3u")
+            assert status == 200
+            assert b"Cached Channel" in body
+        finally:
+            r2h.stop()
+            upstream.stop()
+
+    def test_rapid_reload_m3u_burst_converges_to_latest_playlist(self, r2h_binary):
+        port = find_free_port()
+        upstream = MockHTTPUpstream(
+            routes={
+                "/list.m3u": {
+                    "body": b"#EXTM3U\n#EXTINF:-1,Burst Initial\nrtp://239.10.0.1:5000\n",
+                    "delay": 0.15,
+                }
+            }
+        )
+        upstream.start()
+        r2h = R2HProcess(
+            r2h_binary,
+            port,
+            extra_args=["-v", "4", "-I", "0", "-M", f"http://127.0.0.1:{upstream.port}/list.m3u"],
+        )
+        try:
+            r2h.start()
+            wait_for_http_body(port, "/playlist.m3u", b"Burst Initial")
+
+            for idx in range(6):
+                upstream.routes["/list.m3u"] = {
+                    "body": f"#EXTM3U\n#EXTINF:-1,Burst {idx}\nrtp://239.10.0.1:5000\n".encode(),
+                    "delay": 0.1,
+                }
+                status, _, _ = http_request("127.0.0.1", port, "POST", "/status/api/reload-m3u")
+                assert status == 200
+
+            wait_for_http_body(port, "/playlist.m3u", b"Burst 5")
+        finally:
+            r2h.stop()
+            upstream.stop()

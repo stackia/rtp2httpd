@@ -272,16 +272,17 @@ http://192.168.1.1:5140/status
 - 每个连接的 IP、状态、带宽使用、传输数据量
 - 系统日志查看
 - 远程管理功能（强制断开连接、调整日志级别等）
-- 服务控制：重载配置、重启工作进程
+- 服务控制：立即重新加载 M3U / EPG、重载配置、重启工作进程
 
 强制断开某个客户端时，rtp2httpd 会立即关闭该连接，并在随后 5 秒内拒绝该客户端 IP 的所有新连接（返回 `HTTP 429 Too Many Requests`，并带有 `Retry-After`），避免播放器立刻重连。
 
 **服务控制**（等效于向 supervisor 发送 Unix 信号）：
 
-| 操作         | 等效信号  | API                                |
-| ------------ | --------- | ---------------------------------- |
-| 重载配置     | `SIGHUP`  | `POST /status/api/reload-config`   |
-| 重启工作进程 | `SIGUSR1` | `POST /status/api/restart-workers` |
+| 操作                   | 等效信号  | API                                |
+| ---------------------- | --------- | ---------------------------------- |
+| 立即重新加载 M3U / EPG | `SIGUSR2` | `POST /status/api/reload-m3u`      |
+| 重载配置               | `SIGHUP`  | `POST /status/api/reload-config`   |
+| 重启工作进程           | `SIGUSR1` | `POST /status/api/restart-workers` |
 
 将 `/status` 替换为实际的 `status-page-path` 配置值。详见 [配置参数详解 — 运行时配置管理](../reference/configuration.md#运行时配置管理)。
 

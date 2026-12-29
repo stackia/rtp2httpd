@@ -34,6 +34,10 @@ typedef struct {
 
 /* Global M3U cache for state tracking and transformed playlist */
 static m3u_cache_t m3u_cache = {0};
+static int m3u_fetch_in_flight = 0;
+static int m3u_reload_pending = 0;
+static uintptr_t m3u_generation = 0;
+static int m3u_last_epfd = -1;
 
 static int append_path_with_trailing_slash(char *base, size_t base_size, const char *path) {
   size_t len;
@@ -1101,7 +1105,11 @@ int m3u_get_etag(const char *base_url, char *etag, size_t etag_size) {
   return 0;
 }
 
-void m3u_reset_transformed_playlist(void) { free_transformed_m3u_buffer(&m3u_cache); }
+void m3u_reset_transformed_playlist(void) {
+  m3u_generation++;
+  m3u_reload_pending = 0;
+  free_transformed_m3u_buffer(&m3u_cache);
+}
 
 int m3u_cache_snapshot(m3u_cache_t *snapshot) {
   if (!snapshot)
@@ -1134,6 +1142,8 @@ void m3u_cache_restore_snapshot(m3u_cache_t *snapshot) {
   if (!snapshot)
     return;
 
+  m3u_generation++;
+  m3u_reload_pending = 0;
   free_transformed_m3u_buffer(&m3u_cache);
   m3u_cache = *snapshot;
   memset(snapshot, 0, sizeof(*snapshot));
@@ -1149,9 +1159,24 @@ static void m3u_reset_external_playlist(void) {
 }
 
 static void m3u_reload_async_callback(char *content, size_t content_size, void *user_data) {
-  int epfd = (int)(intptr_t)user_data;
+  uintptr_t generation = (uintptr_t)user_data;
 
   (void)content_size;
+  m3u_fetch_in_flight = 0;
+
+  if (m3u_reload_pending || generation != m3u_generation || !config.external_m3u_url ||
+      config.external_m3u_url[0] == '\0') {
+    int should_reload =
+        m3u_reload_pending && config.external_m3u_url && config.external_m3u_url[0] != '\0' && m3u_last_epfd >= 0;
+    m3u_reload_pending = 0;
+    free(content);
+    if (should_reload) {
+      m3u_cache.retry_count = 0;
+      m3u_cache.next_retry_time = 0;
+      m3u_reload_external_async(m3u_last_epfd);
+    }
+    return;
+  }
 
   if (!content) {
     int delay_sec = http_fetch_schedule_retry(&m3u_cache.retry_count, &m3u_cache.next_retry_time);
@@ -1173,7 +1198,7 @@ static void m3u_reload_async_callback(char *content, size_t content_size, void *
   free(content);
 
   if (epg_get_cache()->url)
-    epg_fetch_async(epfd);
+    epg_fetch_async(m3u_last_epfd);
 
   m3u_cache.retry_count = 0;
   m3u_cache.next_retry_time = 0;
@@ -1182,13 +1207,21 @@ static void m3u_reload_async_callback(char *content, size_t content_size, void *
 }
 
 int m3u_reload_external_async(int epfd) {
-  if (!config.external_m3u_url) {
+  if (!config.external_m3u_url || config.external_m3u_url[0] == '\0') {
     logger(LOG_DEBUG, "No external M3U URL configured, skipping async reload");
     return -1;
   }
 
+  m3u_last_epfd = epfd;
+  if (m3u_fetch_in_flight) {
+    logger(LOG_DEBUG, "External M3U fetch already in progress, queuing reload");
+    m3u_reload_pending = 1;
+    return 0;
+  }
+
   logger(LOG_DEBUG, "Starting async reload of external M3U: %s", config.external_m3u_url);
-  http_fetch_start_async(config.external_m3u_url, m3u_reload_async_callback, (void *)(intptr_t)epfd, epfd);
+  m3u_fetch_in_flight = 1;
+  http_fetch_start_async(config.external_m3u_url, m3u_reload_async_callback, (void *)m3u_generation, epfd);
   return 0;
 }
 

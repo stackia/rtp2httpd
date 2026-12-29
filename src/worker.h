@@ -14,8 +14,8 @@
  */
 void fdmap_set(int fd, connection_t *c);
 
-/** Install the worker SIGHUP handler before startup signals are unblocked. */
-void worker_install_sighup_handler(void);
+/** Install the worker SIGHUP and SIGUSR2 handlers before startup signals are unblocked. */
+void worker_install_signal_handlers(void);
 
 /**
  * Run the worker event loop

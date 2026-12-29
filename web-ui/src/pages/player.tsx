@@ -43,7 +43,7 @@ import {
   saveSeamlessSwitch,
   saveSidebarVisible,
 } from "../lib/player-storage";
-import { buildAppPath } from "../lib/url";
+import { buildAppPath, NO_EXTERNAL_M3U_OR_EPG_ERROR, requestReloadM3u } from "../lib/url";
 import { getPlaybackBackendKind, type PlayerSegment } from "../playback-engine";
 import { mseToWallClock, NEAR_LIVE_EDGE_MS } from "../playback-engine/timeline/wall-clock";
 import type { Channel, EPGProgram, M3UMetadata } from "../types/player";
@@ -53,6 +53,25 @@ function getM3UIntegrationGuideUrl(locale: Locale) {
   return locale === "en"
     ? "https://rtp2httpd.com/en/guide/m3u-integration"
     : "https://rtp2httpd.com/guide/m3u-integration";
+}
+
+const RELOAD_M3U_POLL_DELAYS_MS = [100, 200, 250, 300, 350, 400, 400, 500, 500, 500, 500, 500, 500];
+
+async function fetchParsedPlaylist(): Promise<
+  { ok: true; parsed: M3UMetadata } | { ok: false; errorKey: "failedToLoadPlaylist" | "emptyPlaylist" }
+> {
+  const response = await fetch(buildAppPath("/playlist.m3u"), { cache: "no-store" });
+  if (!response.ok) {
+    return { ok: false, errorKey: "failedToLoadPlaylist" };
+  }
+
+  const content = await response.text();
+  const parsed = parseM3U(content);
+  if (parsed.channels.length === 0) {
+    return { ok: false, errorKey: "emptyPlaylist" };
+  }
+
+  return { ok: true, parsed };
 }
 
 type LockableScreenOrientation = ScreenOrientation & {
@@ -102,6 +121,7 @@ function PlayerPage() {
   const [playbackSegments, setPlaybackSegments] = useState<PlayerSegment[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isReloadingM3u, setIsReloadingM3u] = useState(false);
   const [isRevealing, setIsRevealing] = useState(false);
   const [showSidebar, setShowSidebar] = useState(() => getSidebarVisible());
   const [selectedSidebarView, setSelectedSidebarView] = useState<"channels" | "epg">("channels");
@@ -117,6 +137,14 @@ function PlayerPage() {
   );
   const pageContainerRef = useRef<HTMLDivElement>(null);
   const isSimulatedFullscreenRef = useRef(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Track stream start time - the absolute time position when current stream started
   // For live mode: null (no seeking)
@@ -410,24 +438,10 @@ function PlayerPage() {
     ];
   }, [metadata, currentChannel]);
 
-  const loadPlaylist = useCallback(async () => {
-    try {
-      setIsLoading(true);
-      setError(null);
-
-      const response = await fetch(buildAppPath("/playlist.m3u"));
-      if (!response.ok) {
-        throw new Error("failedToLoadPlaylist");
-      }
-
-      const content = await response.text();
-      const parsed = parseM3U(content);
-
-      if (parsed.channels.length === 0) {
-        throw new Error("emptyPlaylist");
-      }
-
+  const applyLoadedPlaylist = useCallback(
+    (parsed: M3UMetadata) => {
       setMetadata(parsed);
+      setError(null);
 
       const deepLinkChannel = findDeepLinkChannel(parsed.channels);
       const lastChannelId = getLastChannelId();
@@ -458,11 +472,77 @@ function PlayerPage() {
       window.setTimeout(() => {
         setIsLoading(false);
       }, 500); // Match animate-zoom-fade-out duration
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "failedToLoadPlaylist");
+    },
+    [selectChannel],
+  );
+
+  const loadPlaylist = useCallback(async () => {
+    try {
+      setIsLoading(true);
+      setError(null);
+
+      const result = await fetchParsedPlaylist();
+      if (!result.ok) {
+        setError(result.errorKey);
+        setIsLoading(false);
+        return;
+      }
+
+      applyLoadedPlaylist(result.parsed);
+    } catch {
+      setError("failedToLoadPlaylist");
       setIsLoading(false);
     }
-  }, [selectChannel]);
+  }, [applyLoadedPlaylist]);
+
+  const handleReloadM3u = useCallback(async () => {
+    if (isReloadingM3u || isLoading) return;
+    const startedAt = Date.now();
+    setIsReloadingM3u(true);
+
+    try {
+      await requestReloadM3u();
+    } catch (err) {
+      const remaining = 400 - (Date.now() - startedAt);
+      if (remaining > 0) {
+        await new Promise((resolve) => window.setTimeout(resolve, remaining));
+      }
+      if (!isMountedRef.current) return;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message =
+        rawMessage === NO_EXTERNAL_M3U_OR_EPG_ERROR
+          ? t("noExternalM3uOrEpg")
+          : `${t("reloadM3uFailed")}: ${rawMessage}`;
+      showToast(message, "error");
+      setIsReloadingM3u(false);
+      return;
+    }
+
+    let latestError: "failedToLoadPlaylist" | "emptyPlaylist" = "failedToLoadPlaylist";
+    for (const delayMs of RELOAD_M3U_POLL_DELAYS_MS) {
+      await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+      if (!isMountedRef.current) return;
+
+      try {
+        const result = await fetchParsedPlaylist();
+        if (!isMountedRef.current) return;
+        if (result.ok) {
+          setIsReloadingM3u(false);
+          setIsLoading(true);
+          applyLoadedPlaylist(result.parsed);
+          return;
+        }
+        latestError = result.errorKey;
+      } catch {
+        latestError = "failedToLoadPlaylist";
+      }
+    }
+
+    if (!isMountedRef.current) return;
+    setError(latestError);
+    setIsReloadingM3u(false);
+    showToast(t("reloadM3uPending"), "error");
+  }, [applyLoadedPlaylist, isLoading, isReloadingM3u, showToast, t]);
 
   // Load playlist on mount
   useEffect(() => {
@@ -758,15 +838,26 @@ function PlayerPage() {
                 </ul>
               </div>
 
-              <div className="mt-6 flex flex-col items-stretch gap-3 sm:flex-row sm:items-center">
+              <div className="mt-6 flex flex-col items-stretch gap-3 sm:flex-row sm:flex-wrap sm:items-center">
                 <Button
                   type="button"
                   variant="outline"
                   onClick={loadPlaylist}
+                  disabled={isLoading || isReloadingM3u}
                   className="w-full gap-2 rounded-xl border-primary/20 bg-blue-700 bg-[linear-gradient(135deg,#0e7490,#4338ca)] text-white shadow-[0_10px_28px_rgba(37,99,235,0.24)] transition-[color,background-color,border-color] hover:border-primary/30 hover:bg-blue-700 hover:bg-[linear-gradient(135deg,#0e7490,#4338ca)] hover:text-white sm:w-auto"
                 >
-                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  <RefreshCw className={clsx("h-4 w-4", isLoading && "animate-spin")} aria-hidden="true" />
                   {t("retry")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleReloadM3u}
+                  disabled={isLoading || isReloadingM3u}
+                  className="w-full gap-2 rounded-xl border-blue-500/25 bg-blue-500/10 text-blue-800 shadow-sm hover:border-blue-500/40 hover:bg-blue-500/16 hover:text-blue-900 dark:border-blue-300/20 dark:bg-blue-400/12 dark:text-blue-100 dark:hover:border-blue-300/35 dark:hover:bg-blue-400/18 dark:hover:text-white sm:w-auto"
+                >
+                  <RefreshCw className={clsx("h-4 w-4", isReloadingM3u && "animate-spin")} aria-hidden="true" />
+                  {isReloadingM3u ? t("reloadingM3u") : t("reloadM3u")}
                 </Button>
                 <a
                   href={getM3UIntegrationGuideUrl(locale)}
@@ -795,6 +886,7 @@ function PlayerPage() {
           </div>
         </Card>
       </div>
+      <PlayerToast toast={toast} position="fixed" />
     </div>
   );
 }

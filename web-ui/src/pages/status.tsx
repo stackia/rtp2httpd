@@ -1,6 +1,16 @@
 import { Activity, Gauge, Layers, Users } from "lucide-react";
-import { StrictMode, startTransition, useCallback, useDeferredValue, useMemo, useState } from "react";
+import {
+  StrictMode,
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createRoot } from "react-dom/client";
+import { PlayerToast, usePlayerToast } from "../components/player/player-toast";
 import { ConnectionsSection } from "../components/status/connections-section";
 import { LogsSection } from "../components/status/logs-section";
 import { ServiceControlSection } from "../components/status/service-control-section";
@@ -16,6 +26,7 @@ import { useTheme } from "../hooks/use-theme";
 import { formatBandwidth, formatBytes, formatDuration } from "../lib/format";
 import type { Locale } from "../lib/locale";
 import { mergeClients } from "../lib/status";
+import { buildAppPath, NO_EXTERNAL_M3U_OR_EPG_ERROR } from "../lib/url";
 import type { ClientRow, LogEntry, StatusPayload } from "../types";
 import type { ConnectionState } from "../types/ui";
 
@@ -31,6 +42,44 @@ const LOG_LEVEL_OPTIONS = LOG_LEVELS.map((level) => ({ value: String(level.value
 const EMPTY_WORKERS: NonNullable<StatusPayload["workers"]> = [];
 
 const MAX_LOG_ENTRIES = 500;
+const MIN_RELOAD_ANIMATION_MS = 600;
+const RELOAD_M3U_MISSING_POLL_DELAYS_MS = [150, 200, 250, 300, 350, 400, 400, 500, 500, 500, 500, 500];
+const RELOAD_M3U_REFRESH_POLL_DELAYS_MS = [150, 200, 250, 300, 300, 300];
+
+interface ReloadLogWatch {
+  afterLogTimestamp: number;
+  failed: boolean;
+  m3uSucceeded: boolean;
+  epgExpected: boolean;
+  epgSucceeded: boolean;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function waitRemainingAnimation(startedAt: number): Promise<void> {
+  const remaining = MIN_RELOAD_ANIMATION_MS - (Date.now() - startedAt);
+  if (remaining > 0) {
+    await sleep(remaining);
+  }
+}
+
+async function probePlaylist(): Promise<{ ok: boolean; etag: string | null }> {
+  try {
+    const response = await fetch(buildAppPath("/playlist.m3u"), { cache: "no-store" });
+    if (!response.ok) {
+      return { ok: false, etag: null };
+    }
+    const content = await response.text();
+    return {
+      ok: content.includes("#EXTINF:"),
+      etag: response.headers.get("etag"),
+    };
+  } catch {
+    return { ok: false, etag: null };
+  }
+}
 
 function StatusPage() {
   const { locale, setLocale } = useLocale("rtp2httpd-status-locale");
@@ -38,20 +87,58 @@ function StatusPage() {
 
   const { theme, setTheme } = useTheme("rtp2httpd-status-theme");
   const { bandwidthUnit, setBandwidthUnit } = useBandwidthUnit("rtp2httpd-status-bandwidth-unit");
-  const { disconnectClient, setLogLevel, clearLogs, reloadConfig, restartWorkers } = useStatusApi();
+  const { disconnectClient, setLogLevel, clearLogs, reloadConfig, reloadM3u, restartWorkers } = useStatusApi();
+  const { toast, showToast } = usePlayerToast();
+  const reloadLogWatchRef = useRef<ReloadLogWatch | null>(null);
+  const latestLogTimestampRef = useRef(0);
+  const isMountedRef = useRef(true);
 
-  const [connectionState, setConnectionState] = useState<ConnectionState>("reconnecting");
-  const [payload, setPayload] = useState<StatusPayload | null>(null);
-  const [clientsMap, setClientsMap] = useState<Map<string, ClientRow>>(new Map());
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [showDisconnected, setShowDisconnected] = useState(false);
-  const [disconnectingIds, setDisconnectingIds] = useState<Set<string>>(new Set());
-  const [lastUpdated, setLastUpdated] = useState<string>("--");
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const handlePayload = useCallback((incoming: StatusPayload) => {
     setPayload(incoming);
     setClientsMap((previous) => mergeClients(previous, incoming.clients));
     setLastUpdated(new Date().toLocaleTimeString());
+
+    if (incoming.logs.length > 0) {
+      const lastTimestamp = incoming.logs[incoming.logs.length - 1].timestamp;
+      if (lastTimestamp > latestLogTimestampRef.current) {
+        latestLogTimestampRef.current = lastTimestamp;
+      }
+    }
+
+    const watch = reloadLogWatchRef.current;
+    if (watch && incoming.logsMode !== "none" && incoming.logs.length > 0) {
+      for (const entry of incoming.logs) {
+        if (incoming.logsMode === "full" && entry.timestamp <= watch.afterLogTimestamp) {
+          continue;
+        }
+        if (
+          entry.message.includes("Async external M3U fetch failed") ||
+          entry.message.includes("EPG fetch failed") ||
+          entry.message.includes("no external M3U or EPG URL is configured")
+        ) {
+          watch.failed = true;
+        }
+        if (
+          entry.message.includes("Found EPG URL in M3U header") ||
+          entry.message.includes("Starting async EPG fetch")
+        ) {
+          watch.epgExpected = true;
+        }
+        if (entry.message.includes("External M3U reloaded successfully")) {
+          watch.m3uSucceeded = true;
+        }
+        if (entry.message.includes("EPG data cached:")) {
+          watch.epgSucceeded = true;
+        }
+      }
+    }
 
     setLogs((prev) => {
       if (incoming.logsMode === "full") {
@@ -64,6 +151,14 @@ function StatusPage() {
       return prev;
     });
   }, []);
+
+  const [connectionState, setConnectionState] = useState<ConnectionState>("reconnecting");
+  const [payload, setPayload] = useState<StatusPayload | null>(null);
+  const [clientsMap, setClientsMap] = useState<Map<string, ClientRow>>(new Map());
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [showDisconnected, setShowDisconnected] = useState(false);
+  const [disconnectingIds, setDisconnectingIds] = useState<Set<string>>(new Set());
+  const [lastUpdated, setLastUpdated] = useState<string>("--");
 
   useSse(handlePayload, setConnectionState);
 
@@ -133,6 +228,100 @@ function StatusPage() {
       window.alert(`Failed to clear logs: ${error}`);
     }
   }, [clearLogs]);
+
+  const handleReloadM3u = useCallback(async () => {
+    const startedAt = Date.now();
+    const initialPlaylist = await probePlaylist();
+    const watch: ReloadLogWatch = {
+      afterLogTimestamp: latestLogTimestampRef.current,
+      failed: false,
+      m3uSucceeded: false,
+      epgExpected: false,
+      epgSucceeded: false,
+    };
+    reloadLogWatchRef.current = watch;
+
+    try {
+      try {
+        await reloadM3u();
+      } catch (error) {
+        await waitRemainingAnimation(startedAt);
+        if (!isMountedRef.current) return;
+        const rawMessage = error instanceof Error ? error.message : String(error);
+        const message =
+          rawMessage === NO_EXTERNAL_M3U_OR_EPG_ERROR
+            ? t("noExternalM3uOrEpg")
+            : `${t("reloadM3uFailed")}: ${rawMessage}`;
+        showToast(message, "error");
+        return;
+      }
+
+      const pollDelays = initialPlaylist.ok ? RELOAD_M3U_REFRESH_POLL_DELAYS_MS : RELOAD_M3U_MISSING_POLL_DELAYS_MS;
+      let latestPlaylistOk = initialPlaylist.ok;
+
+      for (const delayMs of pollDelays) {
+        await sleep(delayMs);
+        if (!isMountedRef.current) return;
+
+        if (watch.failed) {
+          await waitRemainingAnimation(startedAt);
+          if (isMountedRef.current) {
+            showToast(t("reloadM3uFailedCheckLogs"), "error");
+          }
+          return;
+        }
+
+        const current = await probePlaylist();
+        if (!isMountedRef.current) return;
+        latestPlaylistOk = current.ok;
+
+        if (watch.failed) {
+          await waitRemainingAnimation(startedAt);
+          if (isMountedRef.current) {
+            showToast(t("reloadM3uFailedCheckLogs"), "error");
+          }
+          return;
+        }
+
+        const logsConfirmedDone =
+          (watch.m3uSucceeded && (!watch.epgExpected || watch.epgSucceeded)) ||
+          (!watch.m3uSucceeded && watch.epgSucceeded);
+        const playlistBecameReady = !initialPlaylist.ok && current.ok && !watch.epgExpected;
+        const playlistUpdated =
+          initialPlaylist.ok &&
+          current.ok &&
+          initialPlaylist.etag !== null &&
+          current.etag !== null &&
+          current.etag !== initialPlaylist.etag &&
+          !watch.epgExpected;
+
+        if (logsConfirmedDone || playlistBecameReady || playlistUpdated) {
+          await waitRemainingAnimation(startedAt);
+          if (!isMountedRef.current) return;
+          if (watch.failed) {
+            showToast(t("reloadM3uFailedCheckLogs"), "error");
+          } else {
+            showToast(t("reloadM3uSuccess"));
+          }
+          return;
+        }
+      }
+
+      await waitRemainingAnimation(startedAt);
+      if (!isMountedRef.current) return;
+      if (watch.failed) {
+        showToast(t("reloadM3uFailedCheckLogs"), "error");
+      } else if (!latestPlaylistOk && !watch.epgSucceeded) {
+        showToast(t("reloadM3uPending"), "error");
+      } else {
+        showToast(t("reloadM3uSuccess"));
+      }
+    } finally {
+      if (reloadLogWatchRef.current === watch) {
+        reloadLogWatchRef.current = null;
+      }
+    }
+  }, [reloadM3u, showToast, t]);
 
   const handleReloadConfig = useCallback(async () => {
     try {
@@ -249,6 +438,7 @@ function StatusPage() {
           />
 
           <ServiceControlSection
+            onReloadM3u={handleReloadM3u}
             onReloadConfig={handleReloadConfig}
             onRestartWorkers={handleRestartWorkers}
             onClearLogs={handleClearLogs}
@@ -256,6 +446,7 @@ function StatusPage() {
             locale={locale}
           />
         </div>
+        <PlayerToast toast={toast} position="fixed" />
       </div>
     </>
   );

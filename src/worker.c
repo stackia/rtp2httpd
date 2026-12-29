@@ -39,6 +39,9 @@ static volatile sig_atomic_t stop_flag = 0;
 /* Reload flag for SIGHUP handling */
 static volatile sig_atomic_t reload_flag = 0;
 
+/* M3U/EPG reload flag for SIGUSR2 handling */
+static volatile sig_atomic_t reload_m3u_flag = 0;
+
 #define WORKER_MAX_WRITE_BATCH 128
 
 /**
@@ -247,7 +250,24 @@ static void sighup_handler(int signum) {
   reload_flag = 1;
 }
 
-void worker_install_sighup_handler(void) { signal(SIGHUP, &sighup_handler); }
+static void sigusr2_handler(int signum) {
+  (void)signum;
+  reload_m3u_flag = 1;
+}
+
+static void install_worker_signal(int signum, void (*handler)(int)) {
+  struct sigaction sa;
+
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = handler;
+  sigemptyset(&sa.sa_mask);
+  sigaction(signum, &sa, NULL);
+}
+
+void worker_install_signal_handlers(void) {
+  install_worker_signal(SIGHUP, sighup_handler);
+  install_worker_signal(SIGUSR2, sigusr2_handler);
+}
 
 /* Close clients of this worker whose disconnect was requested through the API */
 static void close_disconnected_clients(void) {
@@ -441,28 +461,56 @@ static void tick_connections(int64_t now) {
   }
 }
 
+static void reload_playlist_now(int epfd, int64_t now) {
+  m3u_cache_t *m3u_cache = m3u_get_cache();
+  epg_cache_t *epg_cache = epg_get_cache();
+  int has_external_m3u = config.external_m3u_url && config.external_m3u_url[0] != '\0';
+  int has_epg = epg_cache->url && epg_cache->url[0] != '\0';
+
+  if (!has_external_m3u && !has_epg) {
+    logger(LOG_WARN, "M3U/EPG reload requested, but no external M3U or EPG URL is configured");
+    return;
+  }
+
+  config.last_external_m3u_update_time = now;
+  m3u_cache->retry_count = 0;
+  m3u_cache->next_retry_time = 0;
+  epg_cache->retry_count = 0;
+  epg_cache->next_retry_time = 0;
+
+  if (has_external_m3u) {
+    logger(LOG_INFO, "Manual external M3U/EPG reload for worker %d", worker_id);
+    m3u_reload_external_async(epfd);
+  } else {
+    logger(LOG_INFO, "Manual EPG reload (from inline M3U) for worker %d", worker_id);
+    epg_fetch_async(epfd);
+  }
+}
+
 /* Refresh the external M3U, or only the EPG when the playlist is inline. Every
  * worker keeps its own copy; loads are staggered by one second per worker. */
 static void tick_playlist_refresh(int epfd, int64_t now) {
   m3u_cache_t *m3u_cache = m3u_get_cache();
   epg_cache_t *epg_cache = epg_get_cache();
+  int has_external_m3u = config.external_m3u_url && config.external_m3u_url[0] != '\0';
+  int has_epg = epg_cache->url && epg_cache->url[0] != '\0';
   int64_t last_update = config.last_external_m3u_update_time;
   int64_t interval_ms = (int64_t)config.external_m3u_update_interval * 1000;
   int64_t worker_offset_ms = (int64_t)worker_id * 1000;
   int is_initial = last_update == 0;
   int due;
 
-  if ((!config.external_m3u_url && !epg_cache->url) || interval_ms < 0)
+  if ((!has_external_m3u && !has_epg) || interval_ms < 0)
     return;
 
   /* Clear a scheduled retry before attempting it; a failure schedules the next */
-  if (config.external_m3u_url && m3u_cache->next_retry_time > 0 && now >= m3u_cache->next_retry_time) {
+  if (has_external_m3u && m3u_cache->next_retry_time > 0 && now >= m3u_cache->next_retry_time) {
     logger(LOG_INFO, "M3U retry scheduled, attempting fetch (retry %d)", m3u_cache->retry_count);
     m3u_cache->next_retry_time = 0;
     m3u_reload_external_async(epfd);
     return;
   }
-  if (epg_cache->url && epg_cache->next_retry_time > 0 && now >= epg_cache->next_retry_time) {
+  if (has_epg && epg_cache->next_retry_time > 0 && now >= epg_cache->next_retry_time) {
     logger(LOG_INFO, "EPG retry scheduled, attempting fetch (retry %d)", epg_cache->retry_count);
     epg_cache->next_retry_time = 0;
     epg_fetch_async(epfd);
@@ -480,22 +528,18 @@ static void tick_playlist_refresh(int epfd, int64_t now) {
    * fetch is running and repeated requests to a failing server. */
   config.last_external_m3u_update_time = now;
 
-  if (config.external_m3u_url) {
+  if (has_external_m3u) {
     /* Also fetches the EPG if the M3U references one */
     logger(is_initial ? LOG_INFO : LOG_DEBUG, "%s external M3U load for worker %d", is_initial ? "Initial" : "Periodic",
            worker_id);
-    if (!is_initial) {
-      m3u_cache->retry_count = 0;
-      m3u_cache->next_retry_time = 0;
-    }
+    m3u_cache->retry_count = 0;
+    m3u_cache->next_retry_time = 0;
     m3u_reload_external_async(epfd);
   } else {
     logger(is_initial ? LOG_INFO : LOG_DEBUG, "%s EPG load (from inline M3U) for worker %d",
            is_initial ? "Initial" : "Periodic", worker_id);
-    if (!is_initial) {
-      epg_cache->retry_count = 0;
-      epg_cache->next_retry_time = 0;
-    }
+    epg_cache->retry_count = 0;
+    epg_cache->next_retry_time = 0;
     epg_fetch_async(epfd);
   }
 }
@@ -536,7 +580,7 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   /* sendfile has no MSG_NOSIGNAL flag. A disconnected viewer must only
    * produce EPIPE, never terminate a worker serving other viewers. */
   signal(SIGPIPE, SIG_IGN);
-  worker_install_sighup_handler();
+  worker_install_signal_handlers();
 
   int64_t last_tick = get_time_ms();
 
@@ -544,10 +588,11 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
     int timeout_ms = write_head ? 0 : mcast_worker_timeout(get_time_ms(), 100);
     int n = poller_wait(epfd, events, (int)ARRAY_SIZE(events), timeout_ms);
     if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      logger(LOG_FATAL, "poller_wait failed: %s", strerror(errno));
-      break;
+      if (errno != EINTR) {
+        logger(LOG_FATAL, "poller_wait failed: %s", strerror(errno));
+        break;
+      }
+      n = 0;
     }
 
     int64_t now = get_time_ms();
@@ -558,6 +603,12 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
       if (config_reload(NULL) != 0)
         logger(LOG_ERROR, "Configuration reload failed, keeping old config");
       access_log_reopen();
+    }
+
+    if (reload_m3u_flag) {
+      reload_m3u_flag = 0;
+      logger(LOG_INFO, "Received SIGUSR2, reloading M3U/EPG");
+      reload_playlist_now(epfd, now);
     }
 
     for (int e = 0; e < n; e++) {

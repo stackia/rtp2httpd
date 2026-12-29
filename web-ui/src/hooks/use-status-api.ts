@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import { buildStatusPath } from "../lib/url";
+import { buildStatusPath, requestReloadM3u } from "../lib/url";
 
 export function useStatusApi() {
   const disconnectClient = useCallback(async (clientId: string) => {
@@ -45,6 +45,10 @@ export function useStatusApi() {
     }
   }, []);
 
+  const reloadM3u = useCallback(async () => {
+    await requestReloadM3u(buildStatusPath("/api/reload-m3u"));
+  }, []);
+
   const restartWorkers = useCallback(async () => {
     const response = await fetch(buildStatusPath("/api/restart-workers"), {
       method: "POST",
@@ -60,6 +64,7 @@ export function useStatusApi() {
     setLogLevel,
     clearLogs,
     reloadConfig,
+    reloadM3u,
     restartWorkers,
   };
 }

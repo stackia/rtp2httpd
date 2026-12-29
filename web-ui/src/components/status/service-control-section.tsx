@@ -7,6 +7,7 @@ import { Button } from "../ui/button";
 import { STATUS_PANEL_CLASS, STATUS_SECTION_TITLE_CLASS } from "./classnames";
 
 interface ServiceControlSectionProps {
+  onReloadM3u: () => Promise<void>;
   onReloadConfig: () => Promise<void>;
   onRestartWorkers: () => Promise<void>;
   onClearLogs: () => Promise<void>;
@@ -15,6 +16,7 @@ interface ServiceControlSectionProps {
 }
 
 function ServiceControlSectionComponent({
+  onReloadM3u,
   onReloadConfig,
   onRestartWorkers,
   onClearLogs,
@@ -22,9 +24,19 @@ function ServiceControlSectionComponent({
   locale,
 }: ServiceControlSectionProps) {
   const t = useStatusTranslation(locale);
+  const [reloadingM3u, setReloadingM3u] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [clearing, setClearing] = useState(false);
+
+  const handleReloadM3u = async () => {
+    setReloadingM3u(true);
+    try {
+      await onReloadM3u();
+    } finally {
+      setReloadingM3u(false);
+    }
+  };
 
   const handleReloadConfig = async () => {
     setReloading(true);
@@ -60,6 +72,16 @@ function ServiceControlSectionComponent({
           <h2 className={STATUS_SECTION_TITLE_CLASS}>{t("serviceControl")}</h2>
         </div>
         <div className="flex flex-wrap items-center justify-start gap-3 sm:justify-end">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleReloadM3u}
+            disabled={disabled || reloadingM3u}
+            className="gap-2 rounded-xl border-border/50 bg-muted/65 shadow-none transition-[color,background-color,border-color] hover:border-primary/25 hover:bg-primary/8 dark:border-white/10 dark:bg-muted/50"
+          >
+            <RefreshCw className={clsx("h-4 w-4 shrink-0", reloadingM3u && "animate-spin")} />
+            {reloadingM3u ? t("reloadingM3u") : t("reloadM3u")}
+          </Button>
           <Button
             variant="outline"
             size="sm"

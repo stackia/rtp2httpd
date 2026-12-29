@@ -272,16 +272,17 @@ Access the web status page to view:
 - IP, status, bandwidth usage, and data transferred for each connection
 - System log viewer
 - Remote management functions (force disconnect, adjust log level, etc.)
-- Service control: reload configuration, restart worker processes
+- Service control: reload M3U / EPG immediately, reload configuration, restart worker processes
 
 When you force-disconnect a client, rtp2httpd closes that connection immediately and then rejects all new connections from that client IP for 5 seconds (returning `HTTP 429 Too Many Requests` with `Retry-After`) so the player cannot reconnect right away.
 
 **Service control** (equivalent to sending Unix signals to the supervisor):
 
-| Action          | Equivalent Signal | API                                |
-| --------------- | ----------------- | ---------------------------------- |
-| Reload config   | `SIGHUP`          | `POST /status/api/reload-config`   |
-| Restart workers | `SIGUSR1`         | `POST /status/api/restart-workers` |
+| Action               | Equivalent Signal | API                                |
+| -------------------- | ----------------- | ---------------------------------- |
+| Reload M3U / EPG now | `SIGUSR2`         | `POST /status/api/reload-m3u`      |
+| Reload config        | `SIGHUP`          | `POST /status/api/reload-config`   |
+| Restart workers      | `SIGUSR1`         | `POST /status/api/restart-workers` |
 
 Replace `/status` with your actual `status-page-path` value. See [Configuration Reference — Runtime Configuration Management](/en/reference/configuration#runtime-configuration-management) for details.
 

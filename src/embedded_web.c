@@ -248,7 +248,9 @@ static char *html_attr_escape_string(const char *value) {
 static void handle_embedded_html(connection_t *c, const embedded_file_t *file) {
   static const char head_tag[] = "<head>";
   const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
+  const char *status_path = config.status_page_path ? config.status_page_path : "/status";
   char *escaped_prefix = json_escape_string(prefix);
+  char *escaped_status_path = json_escape_string(status_path);
   char *escaped_base = html_attr_escape_string(prefix);
   char *injection = NULL;
   uint8_t *output = NULL;
@@ -256,16 +258,17 @@ static void handle_embedded_html(connection_t *c, const embedded_file_t *file) {
   size_t injection_size = 0;
   size_t injection_len = 0;
 
-  if (escaped_prefix && escaped_base) {
-    injection_size = strlen(escaped_base) + strlen(escaped_prefix) + 160;
+  if (escaped_prefix && escaped_status_path && escaped_base) {
+    injection_size = strlen(escaped_base) + strlen(escaped_prefix) + strlen(escaped_status_path) + 192;
     injection = malloc(injection_size);
   }
 
   if (injection &&
       str_appendf(injection, injection_size, &injection_len,
                   "<base href=\"%s/\">\n"
-                  "<script>window.__RTP2HTTPD_CONFIG__={\"appPathPrefix\":\"%s\",\"logLevel\":%d};</script>\n",
-                  escaped_base, escaped_prefix, (int)status_shared->current_log_level) == 0)
+                  "<script>window.__RTP2HTTPD_CONFIG__="
+                  "{\"appPathPrefix\":\"%s\",\"statusPath\":\"%s\",\"logLevel\":%d};</script>\n",
+                  escaped_base, escaped_prefix, escaped_status_path, (int)status_shared->current_log_level) == 0)
     output = malloc(file->size + injection_len);
 
   if (output) {
@@ -290,6 +293,7 @@ static void handle_embedded_html(connection_t *c, const embedded_file_t *file) {
   free(output);
   free(injection);
   free(escaped_base);
+  free(escaped_status_path);
   free(escaped_prefix);
 }
 

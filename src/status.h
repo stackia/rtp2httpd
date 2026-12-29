@@ -282,6 +282,14 @@ void handle_set_log_level(connection_t *c);
 void handle_reload_config(connection_t *c);
 
 /**
+ * Handle API request to reload external M3U and EPG immediately
+ * RESTful: POST <status-path>/api/reload-m3u
+ * Sends SIGUSR2 to supervisor process to trigger M3U/EPG reload across workers
+ * @param c Connection object
+ */
+void handle_reload_m3u(connection_t *c);
+
+/**
  * Handle API request to restart all workers
  * RESTful: POST <status-path>/api/restart-workers
  * Sends SIGUSR1 to supervisor process to trigger worker restart
