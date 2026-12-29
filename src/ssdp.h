@@ -5,31 +5,23 @@
 #include <netinet/in.h>
 #include <stdint.h>
 
-/* SSDP (UDP 1900) for every UPnP feature. Only worker 0 opens sockets, so any
- * number of workers looks like one host on the network. It does so while there
- * is a published device or a listener, on the interfaces chosen by
- * lan_get_interfaces(). */
+/* SSDP (UDP 1900) for the DLNA media server and controller. Only worker 0 calls
+ * these functions, so any number of workers looks like one host on the network. It does
+ * so while there is a published device or a listener, on the interfaces chosen
+ * by lan_get_interfaces(). */
 
-#define SSDP_MAX_DEVICES 4
-#define SSDP_MAX_TYPES 6
-#define SSDP_UUID_SIZE 37
+#define SSDP_MAX_TYPES 3
 
-/* Targets accepted by ssdp_search() */
-#define SSDP_TARGET_ALL "ssdp:all"
-#define SSDP_TARGET_ROOT_DEVICE "upnp:rootdevice"
-#define SSDP_TARGET_MEDIA_RENDERER "urn:schemas-upnp-org:device:MediaRenderer:1"
-
-/* A root device. upnp:rootdevice and uuid:<uuid> are always announced. */
+/* The root device. upnp:rootdevice and uuid:<uuid> are always announced. */
 typedef struct {
   const char *uuid;                  /* Without the "uuid:" prefix */
   const char *location_path;         /* Description, relative to lan_build_base_url() */
-  const char *types[SSDP_MAX_TYPES]; /* Device and service types, NULL-terminated if fewer */
+  const char *types[SSDP_MAX_TYPES]; /* Device and service types */
 } ssdp_device_t;
 
 typedef enum {
-  SSDP_MESSAGE_RESPONSE, /* Answer to ssdp_search() */
-  SSDP_MESSAGE_ALIVE,    /* ssdp:alive or ssdp:update */
-  SSDP_MESSAGE_BYEBYE,   /* Without location, server and max_age */
+  SSDP_MESSAGE_ALIVE,  /* ssdp:alive, ssdp:update or an answer to ssdp_search() */
+  SSDP_MESSAGE_BYEBYE, /* Without location and max_age */
 } ssdp_message_kind_t;
 
 /* A message from another device. Its source is in the subnet of the interface
@@ -40,54 +32,38 @@ typedef struct {
   const char *target; /* ST or NT */
   const char *usn;
   const char *location;
-  const char *server;
   int max_age; /* Seconds */
-  struct sockaddr_in from;
-  lan_interface_t interface;
+  struct in_addr from;
 } ssdp_message_t;
 
 /* Strings are only valid during the call */
-typedef void (*ssdp_listener_t)(const ssdp_message_t *message, void *user_data);
-
-/** Allocate the memory shared by all workers. Called once before fork().
- * @return 0 on success, -1 on error */
-int ssdp_shared_init(void);
+typedef void (*ssdp_listener_t)(const ssdp_message_t *message);
 
 /**
- * Announce a device and answer searches for it until ssdp_withdraw() or
- * ssdp_stop(). Publishing the same UUID again replaces it, which does nothing if
- * it is unchanged. A no-op in workers other than 0.
- * @return 0 on success, -1 if there are too many devices or a string is too long
+ * Announce a device and answer searches for it, or send byebye for it. Also
+ * looks at the interfaces again.
+ * @param device Must stay valid and unchanged until replaced. NULL for none
  */
-int ssdp_publish(const ssdp_device_t *device);
-
-/** Send byebye for a device and forget it. Unknown UUIDs are ignored. */
-void ssdp_withdraw(const char *uuid);
+void ssdp_publish(const ssdp_device_t *device);
 
 /**
- * Receive search responses and announcements. Adding the same listener twice has
- * no effect. A no-op in workers other than 0.
- * @return 0 on success, -1 if there are too many listeners
+ * Receive search responses and announcements, NULL to stop. Also looks at the
+ * interfaces again.
  */
-int ssdp_add_listener(ssdp_listener_t listener, void *user_data);
-void ssdp_remove_listener(ssdp_listener_t listener, void *user_data);
+void ssdp_set_listener(ssdp_listener_t listener);
 
-/**
- * Request a search. May be called in any worker; worker 0 sends it on its next
- * tick, at most once per second and target. Responses arrive during the
- * following three seconds.
- * @param target One of SSDP_TARGET_*
- * @return 0 on success, -1 for any other target
- */
-int ssdp_search(const char *target);
+/** Search for media renderers from the next tick on. Responses arrive within
+ * three seconds. */
+void ssdp_search(void);
 
 /** Drive announcements, delayed responses and searches; about every 100 ms. */
 void ssdp_tick(int64_t now);
 
-/** Product string for the SERVER header of HTTP responses and SSDP messages. */
+/** Product string for the SERVER header of HTTP responses and SSDP messages. For
+ * any worker. */
 const char *ssdp_server_name(void);
 
-/** Send byebye for every device, drop the listeners and close the sockets. */
+/** Send byebye for the device, drop the listener and close the sockets. */
 void ssdp_stop(void);
 
 #endif /* __SSDP_H__ */

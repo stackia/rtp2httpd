@@ -3,8 +3,6 @@
 #include "configuration.h"
 #include "lan.h"
 #include "lan_media.h"
-#include "lan_services.h"
-#include "rtp2httpd.h"
 #include "ssdp.h"
 #include "status.h"
 #include "upnp_client.h"
@@ -13,7 +11,6 @@
 #include "upnp_url.h"
 #include "upnp_xml.h"
 #include "utils.h"
-#include "vendor/md5/md5.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdatomic.h>
@@ -128,8 +125,6 @@ static dmc_shared_t *shared = NULL;
 static dmc_control_t controls[DMC_MAX_DEVICES];
 static dmc_description_t descriptions[MAX_PENDING_DESCRIPTIONS];
 static int running = 0;
-
-static int is_owner(void) { return shared && worker_id == LAN_OWNER_WORKER_ID; }
 
 /* Held only for copying, so waiting is short. The value is the holder's PID,
  * which lets the supervisor release the lock of a dead worker. */
@@ -323,19 +318,14 @@ static void begin_command(int index) {
   dmc_device_t *device = &shared->devices[index];
   dmc_command_t command;
 
+  /* A seek, channel change or Stop must not wait for a stale SOAP reply */
+  upnp_request_cancel(control->request);
+  *control = (dmc_control_t){.local_addr = control->local_addr};
   lock_table();
   control->handled_seq = device->command_seq;
   command = device->command;
   unlock_table();
 
-  control->without_metadata = 0;
-  control->retries = 0;
-  control->failures = 0;
-  control->unconfirmed_start = 0;
-  control->has_played = 0;
-  control->position_unavailable = 0;
-  control->last_position = 0;
-  control->stopped_polls = 0;
   logger(LOG_INFO, "DMC: %s \"%s\"%s%s", command == COMMAND_PLAY ? "Casting to" : "Stopping", device->info.name,
          command == COMMAND_PLAY ? ": " : "", command == COMMAND_PLAY ? device->info.source_path : "");
   go_to(index, command == COMMAND_PLAY ? STEP_HALT : STEP_STOP, 0);
@@ -837,15 +827,8 @@ static int add_device(const dmc_description_t *description, const char *data, si
   device = &shared->devices[index];
   lock_table();
   if (is_new) {
-    MD5Context md5;
-    char hex[33];
-
     memset(device, 0, sizeof(*device));
-    md5Init(&md5);
-    md5Update(&md5, (uint8_t *)(uintptr_t)description->udn, strlen(description->udn));
-    md5Finalize(&md5);
-    md5_to_hex(md5.digest, hex);
-    snprintf(device->info.id, sizeof(device->info.id), "%.*s", DMC_DEVICE_ID_LEN, hex);
+    channel_make_id(description->udn, NULL, device->info.id);
     snprintf(device->udn, sizeof(device->udn), "%s", description->udn);
     device->used = 1;
   }
@@ -914,20 +897,16 @@ static void fetch_description(const char *udn, const char *location, int max_age
     slot->retry_at = now + DESCRIPTION_RETRY_MS;
 }
 
-static void on_ssdp_message(const ssdp_message_t *message, void *user_data) {
+static void on_ssdp_message(const ssdp_message_t *message) {
   const char *type = message->target;
   char udn[128];
   size_t udn_len;
   int index;
 
-  (void)user_data;
-  if (!running || !type || strncmp(type, RENDERER_TYPE_PREFIX, strlen(RENDERER_TYPE_PREFIX)) != 0)
+  if (strncmp(type, RENDERER_TYPE_PREFIX, strlen(RENDERER_TYPE_PREFIX)) != 0)
     return;
 
   /* uuid:...::urn:schemas-upnp-org:device:MediaRenderer:1 */
-  udn_len = message->usn ? strcspn(message->usn, ":") : 0;
-  if (udn_len != 4 || strncasecmp(message->usn, "uuid", 4) != 0)
-    return;
   udn_len = strstr(message->usn, "::") ? (size_t)(strstr(message->usn, "::") - message->usn) : strlen(message->usn);
   if (udn_len >= sizeof(udn))
     return;
@@ -947,10 +926,6 @@ static void on_ssdp_message(const ssdp_message_t *message, void *user_data) {
     return;
   }
 
-  /* ssdp.c has checked that the location is on the host that sent this */
-  if (!message->location)
-    return;
-
   if (index >= 0) {
     const dmc_device_t *device = &shared->devices[index];
     int same_location = strcmp(device->location, message->location) == 0;
@@ -958,7 +933,7 @@ static void on_ssdp_message(const ssdp_message_t *message, void *user_data) {
 
     /* A device with several addresses announces all of them. Stay with the
      * first one for as long as it is announced. */
-    if (!same_location && device->control_url.addr.sin_addr.s_addr != message->from.sin_addr.s_addr &&
+    if (!same_location && device->control_url.addr.sin_addr.s_addr != message->from.s_addr &&
         now - device->seen_at < MIN_MAX_AGE_SEC * 1000)
       return;
     if (same_location) {
@@ -1001,7 +976,7 @@ static void stop_requests(void) {
 
 static void start(void) {
   running = 1;
-  ssdp_add_listener(on_ssdp_message, NULL);
+  ssdp_set_listener(on_ssdp_message);
   dlna_dmc_search();
 
   /* Pick up the sessions of a predecessor that exited: follow what is playing
@@ -1024,26 +999,16 @@ static void start(void) {
 
 static void stop(void) {
   running = 0;
-  ssdp_remove_listener(on_ssdp_message, NULL);
+  ssdp_set_listener(NULL);
   stop_requests();
 }
 
-void dlna_dmc_worker_start(void) {
-  if (!is_owner())
-    return;
-  if (config.dlna_dmc)
-    start();
-}
-
 void dlna_dmc_worker_stop(void) {
-  if (is_owner())
+  if (running)
     stop();
 }
 
-void dlna_dmc_reload(void) {
-  if (!is_owner())
-    return;
-
+void dlna_dmc_apply_config(void) {
   if (running && !config.dlna_dmc) {
     stop();
     lock_table();
@@ -1058,16 +1023,16 @@ void dlna_dmc_reload(void) {
   if (running) {
     /* The selected interfaces may have changed */
     for (int i = 0; i < DMC_MAX_DEVICES; i++) {
-      if (shared->devices[i].used && lan_find_interface(shared->devices[i].control_url.addr.sin_addr, NULL) != 0)
+      if (shared->devices[i].used && !lan_contains(shared->devices[i].control_url.addr.sin_addr))
         remove_device(i);
     }
-    ssdp_add_listener(on_ssdp_message, NULL); /* Has it look at the interfaces again */
+    ssdp_set_listener(on_ssdp_message); /* Has it look at the interfaces again */
     dlna_dmc_search();
   }
 }
 
 void dlna_dmc_tick(int64_t now) {
-  if (!is_owner() || !running)
+  if (!running)
     return;
 
   if (atomic_load(&shared->search_requested) &&
@@ -1076,7 +1041,7 @@ void dlna_dmc_tick(int64_t now) {
     shared->searched_at = now;
     atomic_store(&shared->search_requested, 0);
     unlock_table();
-    ssdp_search(SSDP_TARGET_MEDIA_RENDERER);
+    ssdp_search();
   }
   expire_devices(now);
 
@@ -1084,12 +1049,8 @@ void dlna_dmc_tick(int64_t now) {
     dmc_control_t *control = &controls[i];
     if (!shared->devices[i].used)
       continue;
-    if (shared->devices[i].command_seq != control->handled_seq) {
-      /* A seek, channel change or Stop must not wait for a stale SOAP reply. */
-      upnp_request_cancel(control->request);
-      control->request = NULL;
+    if (shared->devices[i].command_seq != control->handled_seq)
       begin_command(i);
-    }
     if (control->request) {
       /* LG can start streaming without ever answering Play. Leave the request
        * open for a late reply but publish playback as soon as data is flowing. */

@@ -71,37 +71,8 @@ static const char *access_key(void) {
   return key;
 }
 
-/* ---------- Response text ---------- */
-
-/* Append a member with a string value, followed by a comma */
-static void append_json_field(upnp_buf_t *buf, const char *name, const char *value) {
-  char *escaped = json_escape_string(value);
-
-  if (escaped)
-    upnp_buf_appendf(buf, "\"%s\":\"%s\",", name, escaped);
-  else
-    buf->failed = 1;
-  free(escaped);
-}
-
-static void append_xml_element(upnp_buf_t *buf, const char *tag, const char *value) {
-  upnp_buf_appendf(buf, "<%s>", tag);
-  upnp_buf_append_xml(buf, value);
-  upnp_buf_appendf(buf, "</%s>", tag);
-}
-
-/* Send the text and release it */
-static void send_text(connection_t *c, upnp_buf_t *buf, const char *content_type) {
-  char headers[64];
-
-  if (buf->failed) {
-    http_send_500(c);
-  } else {
-    snprintf(headers, sizeof(headers), "Content-Length: %zu\r\nCache-Control: no-cache\r\n", buf->len);
-    send_http_headers(c, STATUS_200, content_type, headers);
-    http_send_body(c, (const uint8_t *)buf->data, buf->len);
-  }
-  upnp_buf_free(buf);
+static void send_text(connection_t *c, upnp_buf_t *text, const char *content_type) {
+  lan_send_text(c, STATUS_200, content_type, "Cache-Control: no-cache\r\n", text);
 }
 
 /* ---------- HTTP API ---------- */
@@ -124,24 +95,27 @@ static int request_base_url(const connection_t *c, char *out, size_t out_size) {
 }
 
 static void send_discover(connection_t *c, const char *base) {
+  char id[9], lineup[1100];
+  const char *const fields[][2] = {{"FriendlyName", lan_device_name()},
+                                   {"Manufacturer", HDHR_MANUFACTURER},
+                                   {"ModelNumber", HDHR_MODEL},
+                                   {"FirmwareName", HDHR_FIRMWARE_NAME},
+                                   {"FirmwareVersion", HDHR_FIRMWARE_VERSION},
+                                   {"DeviceID", id},
+                                   {"DeviceAuth", ""},
+                                   {"BaseURL", base},
+                                   {"LineupURL", lineup}};
   upnp_buf_t text;
-  char value[1100];
 
+  snprintf(id, sizeof(id), "%08X", (unsigned)device_id());
+  snprintf(lineup, sizeof(lineup), "%s/lineup.json", base);
   upnp_buf_init(&text, MAX_RESPONSE_SIZE);
   upnp_buf_append_str(&text, "{");
-  append_json_field(&text, "FriendlyName", lan_device_name());
-  append_json_field(&text, "Manufacturer", HDHR_MANUFACTURER);
-  append_json_field(&text, "ModelNumber", HDHR_MODEL);
-  append_json_field(&text, "FirmwareName", HDHR_FIRMWARE_NAME);
-  append_json_field(&text, "FirmwareVersion", HDHR_FIRMWARE_VERSION);
-  snprintf(value, sizeof(value), "%08X", (unsigned)device_id());
-  append_json_field(&text, "DeviceID", value);
-  append_json_field(&text, "DeviceAuth", "");
-  append_json_field(&text, "BaseURL", base);
-  snprintf(value, sizeof(value), "%s/lineup.json", base);
-  append_json_field(&text, "LineupURL", value);
-  snprintf(value, sizeof(value), "\"TunerCount\":%d}", config.maxclients);
-  upnp_buf_append_str(&text, value);
+  for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
+    lan_append_json(&text, fields[i][0], fields[i][1]);
+    upnp_buf_append_str(&text, ",");
+  }
+  upnp_buf_appendf(&text, "\"TunerCount\":%d}", config.maxclients);
   send_text(c, &text, "application/json");
 }
 
@@ -165,12 +139,13 @@ static void send_lineup(connection_t *c, const char *base) {
       continue;
     upnp_buf_append_str(&text, first ? "{" : ",{");
     first = 0;
-    append_json_field(&text, "GuideNumber", channel->number);
-    append_json_field(&text, "GuideName", channel->name);
+    lan_append_json(&text, "GuideNumber", channel->number);
+    upnp_buf_append_str(&text, ",");
+    lan_append_json(&text, "GuideName", channel->name);
     /* The ID survives renumbering, unlike auto/v<number> */
     snprintf(url, sizeof(url), "%s/live/%s.ts", base, channel->id);
-    append_json_field(&text, "URL", url);
-    upnp_buf_truncate(&text, text.len - 1);
+    upnp_buf_append_str(&text, ",");
+    lan_append_json(&text, "URL", url);
     upnp_buf_append_str(&text, "}");
   }
   upnp_buf_append_str(&text, "]");
@@ -192,8 +167,7 @@ static void handle_scan(connection_t *c, const char *query) {
   char action[16];
 
   if (strcasecmp(c->http_req->method, "POST") != 0) {
-    send_http_headers(c, STATUS_405, NULL, "Allow: POST\r\nContent-Length: 0\r\n");
-    connection_queue_output_and_flush(c, NULL, 0);
+    http_send_405(c, "POST");
     return;
   }
   if (!query || http_parse_query_param(query + 1, "scan", action, sizeof(action)) != 0 ||
@@ -201,8 +175,7 @@ static void handle_scan(connection_t *c, const char *query) {
     http_send_400(c);
     return;
   }
-  send_http_headers(c, STATUS_200, NULL, "Content-Length: 0\r\n");
-  connection_queue_output_and_flush(c, NULL, 0);
+  http_send_response(c, STATUS_200, NULL, NULL, NULL, 0);
 }
 
 static void send_device_xml(connection_t *c, const char *base) {
@@ -214,17 +187,17 @@ static void send_device_xml(connection_t *c, const char *base) {
   upnp_buf_append_str(&text, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                              "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
                              "<specVersion><major>1</major><minor>0</minor></specVersion>");
-  append_xml_element(&text, "URLBase", base);
+  upnp_buf_append_element(&text, "URLBase", base);
   upnp_buf_append_str(&text, "<device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>");
-  append_xml_element(&text, "friendlyName", lan_device_name());
-  append_xml_element(&text, "manufacturer", HDHR_MANUFACTURER);
-  append_xml_element(&text, "modelName", HDHR_MODEL);
-  append_xml_element(&text, "modelNumber", HDHR_MODEL);
+  upnp_buf_append_element(&text, "friendlyName", lan_device_name());
+  upnp_buf_append_element(&text, "manufacturer", HDHR_MANUFACTURER);
+  upnp_buf_append_element(&text, "modelName", HDHR_MODEL);
+  upnp_buf_append_element(&text, "modelNumber", HDHR_MODEL);
   snprintf(value, sizeof(value), "%08X", (unsigned)device_id());
-  append_xml_element(&text, "serialNumber", value);
+  upnp_buf_append_element(&text, "serialNumber", value);
   lan_device_uuid("hdhomerun", uuid);
   snprintf(value, sizeof(value), "uuid:%s", uuid);
-  append_xml_element(&text, "UDN", value);
+  upnp_buf_append_element(&text, "UDN", value);
   upnp_buf_append_str(&text, "</device></root>\n");
   send_text(c, &text, "application/xml");
 }
@@ -293,15 +266,16 @@ static void serve_channel_number(connection_t *c, const char *path, size_t path_
   connection_serve_lan(c, source->service_path, NULL, client_addr);
 }
 
-void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr) {
+int hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr) {
   char base[1024];
-  int has_key = strip_key(&path, &path_len) == 0;
+  int has_key = config.hdhomerun && strip_key(&path, &path_len) == 0;
 
+  if (!config.hdhomerun || (!has_key && !is_endpoint(path, path_len)))
+    return 0;
   if (is_path(path, path_len, "lineup.post")) {
     handle_scan(c, query);
   } else if (strcasecmp(c->http_req->method, "GET") != 0 && strcasecmp(c->http_req->method, "HEAD") != 0) {
-    send_http_headers(c, STATUS_405, NULL, "Allow: GET, HEAD\r\nContent-Length: 0\r\n");
-    connection_queue_output_and_flush(c, NULL, 0);
+    http_send_405(c, "GET, HEAD");
   } else if (is_path(path, path_len, "lineup_status.json")) {
     send_lineup_status(c);
   } else if (starts_with(path, path_len, "auto/v")) {
@@ -310,10 +284,10 @@ void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const c
     connection_serve_epg(c, 0);
   } else if (has_key && is_path(path, path_len, "epg.xml.gz")) {
     connection_serve_epg(c, 1);
-  } else if (has_key && starts_with(path, path_len, "live/") && lan_media_match(path, path_len)) {
-    lan_media_route(c, path, path_len, client_addr);
   } else if (!is_endpoint(path, path_len)) {
-    http_send_404(c);
+    /* Only live channels, the key does not open catch-up */
+    if (!starts_with(path, path_len, "live/") || !lan_media_route(c, path, path_len, client_addr))
+      http_send_404(c);
   } else if (request_base_url(c, base, sizeof(base)) != 0) {
     http_send_500(c);
   } else if (is_path(path, path_len, "discover.json")) {
@@ -323,4 +297,5 @@ void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const c
   } else {
     send_device_xml(c, base);
   }
+  return 1;
 }

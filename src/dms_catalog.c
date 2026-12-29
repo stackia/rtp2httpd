@@ -1,227 +1,106 @@
 #include "dms_catalog.h"
-#include "utils.h"
-#include "vendor/md5/md5.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
+#define ROOT_ID "0"
 #define GROUP_PREFIX 'g'
 #define CHANNEL_PREFIX 'c'
 
-typedef struct {
-  char id[DMS_OBJECT_ID_SIZE];
-  char *name;
-  size_t first; /* Position of its first channel in catalog.channels */
-  size_t count;
-} group_t;
+/* Whether a channel is the one that puts its group on the list */
+static int is_first_of_group(size_t index) {
+  const char *group_id = channel_at(index)->group_id;
 
-/* Positions rather than pointers into the channel index, because an equal
- * revision only promises equal content */
-static struct {
-  int valid;
-  uint32_t revision;
-  group_t *groups;
-  size_t group_count;
-  size_t *channels; /* Channel indexes ordered by group, those without one last */
-  size_t channel_count;
-  size_t ungrouped_first;
-} catalog;
-
-void dms_catalog_cleanup(void) {
-  for (size_t i = 0; i < catalog.group_count; i++)
-    free(catalog.groups[i].name);
-  free(catalog.groups);
-  free(catalog.channels);
-  memset(&catalog, 0, sizeof(catalog));
-}
-
-static int has_group(const channel_t *channel) { return channel->group && channel->group[0] != '\0'; }
-
-/* @return Group index, or -1 on allocation failure */
-static int find_or_add_group(const char *name, size_t *last) {
-  MD5Context ctx;
-  group_t *groups;
-  group_t *group;
-  char *copy;
-
-  /* Channels of a group are usually next to each other */
-  if (*last < catalog.group_count && strcmp(catalog.groups[*last].name, name) == 0)
+  if (!group_id[0])
     return 0;
-  for (size_t i = 0; i < catalog.group_count; i++) {
-    if (strcmp(catalog.groups[i].name, name) == 0) {
-      *last = i;
+  /* Backwards, because channels of a group are usually next to each other */
+  while (index-- > 0) {
+    if (strcmp(channel_at(index)->group_id, group_id) == 0 && channel_preferred_source(channel_at(index)))
       return 0;
-    }
   }
-
-  if (catalog.group_count % 32 == 0) {
-    groups = realloc(catalog.groups, (catalog.group_count + 32) * sizeof(*groups));
-    if (!groups)
-      return -1;
-    catalog.groups = groups;
-  }
-  copy = strdup(name);
-  if (!copy)
-    return -1;
-
-  group = &catalog.groups[catalog.group_count];
-  memset(group, 0, sizeof(*group));
-  group->name = copy;
-  md5Init(&ctx);
-  md5Update(&ctx, (uint8_t *)copy, strlen(copy));
-  md5Finalize(&ctx);
-  group->id[0] = GROUP_PREFIX;
-  for (size_t i = 0; i < CHANNEL_ID_LEN / 2; i++)
-    snprintf(group->id + 1 + i * 2, 3, "%02x", ctx.digest[i]);
-  *last = catalog.group_count++;
-  return 0;
+  return 1;
 }
 
-static int build(void) {
+/* The root goes through the channels twice, for the groups and for the channels
+ * without one. @return Next child, or the first channel of the next group */
+static const channel_t *next_child(const dms_object_t *parent, size_t *position) {
   size_t total = channel_count();
-  size_t *group_of = NULL; /* Group index per channel, SIZE_MAX to leave it out */
-  size_t last = 0;
+  int is_root = !parent->title;
+
+  while (*position < (is_root ? 2 * total : total)) {
+    size_t index = (*position)++;
+    const channel_t *channel = channel_at(index % total);
+    int matches = !is_root        ? strcmp(channel->group_id, parent->id + 1) == 0
+                  : index < total ? is_first_of_group(index)
+                                  : !channel->group;
+
+    if (matches && channel_preferred_source(channel))
+      return channel;
+  }
+  return NULL;
+}
+
+static void set_container(dms_object_t *out, const char *id, const char *parent_id, const char *title) {
   size_t position = 0;
-  int result = -1;
 
-  dms_catalog_cleanup();
-  if (total > 0) {
-    group_of = malloc(total * sizeof(*group_of));
-    catalog.channels = malloc(total * sizeof(*catalog.channels));
-    if (!group_of || !catalog.channels)
-      goto done;
-  }
-
-  for (size_t i = 0; i < total; i++) {
-    const channel_t *channel = channel_at(i);
-
-    group_of[i] = SIZE_MAX;
-    if (!channel_preferred_source(channel))
-      continue;
-    catalog.channel_count++;
-    if (!has_group(channel))
-      continue;
-    if (find_or_add_group(channel->group, &last) < 0)
-      goto done;
-    group_of[i] = last;
-    catalog.groups[last].count++;
-  }
-
-  for (size_t g = 0; g < catalog.group_count; g++) {
-    catalog.groups[g].first = position;
-    position += catalog.groups[g].count;
-    catalog.groups[g].count = 0;
-  }
-  catalog.ungrouped_first = position;
-  for (size_t i = 0; i < total; i++) {
-    const channel_t *channel = channel_at(i);
-
-    if (group_of[i] != SIZE_MAX) {
-      group_t *group = &catalog.groups[group_of[i]];
-      catalog.channels[group->first + group->count++] = i;
-    } else if (!has_group(channel) && channel_preferred_source(channel)) {
-      catalog.channels[position++] = i;
-    }
-  }
-
-  catalog.revision = channel_index_revision();
-  catalog.valid = 1;
-  result = 0;
-
-done:
-  free(group_of);
-  if (result < 0) {
-    logger(LOG_ERROR, "DMS: Failed to allocate the channel catalog");
-    dms_catalog_cleanup();
-  }
-  return result;
-}
-
-static int refresh(void) {
-  if (catalog.valid && catalog.revision == channel_index_revision())
-    return 0;
-  return build();
-}
-
-static void set_root(dms_object_t *out) {
   memset(out, 0, sizeof(*out));
-  snprintf(out->id, sizeof(out->id), DMS_ROOT_ID);
-  snprintf(out->parent_id, sizeof(out->parent_id), "-1");
-  out->child_count = catalog.group_count + catalog.channel_count - catalog.ungrouped_first;
+  snprintf(out->id, sizeof(out->id), "%s", id);
+  snprintf(out->parent_id, sizeof(out->parent_id), "%s", parent_id);
+  out->title = title;
+  while (next_child(out, &position))
+    out->child_count++;
 }
 
-static void set_group(dms_object_t *out, const group_t *group) {
-  memset(out, 0, sizeof(*out));
-  snprintf(out->id, sizeof(out->id), "%s", group->id);
-  snprintf(out->parent_id, sizeof(out->parent_id), DMS_ROOT_ID);
-  out->title = group->name;
-  out->child_count = group->count;
+/* The container a channel belongs to */
+static void format_group_id(const channel_t *channel, char out[DMS_OBJECT_ID_SIZE]) {
+  if (channel->group)
+    snprintf(out, DMS_OBJECT_ID_SIZE, "%c%s", GROUP_PREFIX, channel->group_id);
+  else
+    snprintf(out, DMS_OBJECT_ID_SIZE, ROOT_ID);
 }
 
-static void set_channel(dms_object_t *out, const channel_t *channel, const char *parent_id) {
+static void set_channel(dms_object_t *out, const channel_t *channel) {
   memset(out, 0, sizeof(*out));
   snprintf(out->id, sizeof(out->id), "%c%s", CHANNEL_PREFIX, channel->id);
-  snprintf(out->parent_id, sizeof(out->parent_id), "%s", parent_id);
+  format_group_id(channel, out->parent_id);
   out->title = channel->name;
   out->channel = channel;
 }
 
 int dms_catalog_find(const char *object_id, dms_object_t *out) {
-  if (refresh() < 0)
-    return -1;
-
-  if (strcmp(object_id, DMS_ROOT_ID) == 0) {
-    set_root(out);
+  if (strcmp(object_id, ROOT_ID) == 0) {
+    set_container(out, ROOT_ID, "-1", NULL);
     return 0;
   }
-  if (object_id[0] == GROUP_PREFIX) {
-    for (size_t i = 0; i < catalog.group_count; i++) {
-      if (strcmp(catalog.groups[i].id, object_id) == 0) {
-        set_group(out, &catalog.groups[i]);
-        return 0;
-      }
-    }
-  } else if (object_id[0] == CHANNEL_PREFIX) {
+  if (object_id[0] == CHANNEL_PREFIX) {
     const channel_t *channel = channel_find(object_id + 1);
-    const char *parent_id = DMS_ROOT_ID;
 
-    if (!channel || !channel_preferred_source(channel))
+    if (!channel_preferred_source(channel))
       return -1;
-    if (has_group(channel)) {
-      for (size_t i = 0; i < catalog.group_count; i++) {
-        if (strcmp(catalog.groups[i].name, channel->group) == 0)
-          parent_id = catalog.groups[i].id;
-      }
-    }
-    set_channel(out, channel, parent_id);
+    set_channel(out, channel);
     return 0;
+  }
+  for (size_t i = 0; object_id[0] == GROUP_PREFIX && object_id[1] && i < channel_count(); i++) {
+    const channel_t *channel = channel_at(i);
+
+    if (strcmp(channel->group_id, object_id + 1) != 0)
+      continue;
+    set_container(out, object_id, ROOT_ID, channel->group);
+    return out->child_count > 0 ? 0 : -1;
   }
   return -1;
 }
 
-int dms_catalog_child(const dms_object_t *parent, size_t index, dms_object_t *out) {
-  size_t position;
+int dms_catalog_next(const dms_object_t *parent, size_t *position, dms_object_t *out) {
+  const channel_t *channel = next_child(parent, position);
+  char id[DMS_OBJECT_ID_SIZE];
 
-  if (index >= parent->child_count || refresh() < 0)
+  if (!channel)
     return -1;
-
-  if (strcmp(parent->id, DMS_ROOT_ID) == 0) {
-    if (index < catalog.group_count) {
-      set_group(out, &catalog.groups[index]);
-      return 0;
-    }
-    position = catalog.ungrouped_first + index - catalog.group_count;
+  if (parent->title || !channel->group) {
+    set_channel(out, channel);
   } else {
-    size_t g = 0;
-    while (g < catalog.group_count && strcmp(catalog.groups[g].id, parent->id) != 0)
-      g++;
-    if (g == catalog.group_count)
-      return -1;
-    position = catalog.groups[g].first + index;
+    format_group_id(channel, id);
+    set_container(out, id, ROOT_ID, channel->group);
   }
-
-  if (position >= catalog.channel_count)
-    return -1;
-  set_channel(out, channel_at(catalog.channels[position]), parent->id);
   return 0;
 }

@@ -1,7 +1,6 @@
 #include "upnp_soap.h"
 #include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,29 +39,23 @@ static int next_child(xml_reader_t *reader, int parent_depth) {
   }
 }
 
-/* Read <UPnPError> wherever it is below <s:Fault>. Its elements are matched by
- * local name, because devices commonly get the namespace wrong. */
+/* Read <errorCode> wherever it is below <s:Fault>. It is matched by local name,
+ * because devices commonly get the namespace wrong. */
 static int parse_fault(xml_reader_t *reader, soap_message_t *msg) {
   int depth = reader->depth;
-  char code[16];
 
   msg->is_fault = 1;
   for (;;) {
     switch (xml_reader_next(reader)) {
     case XML_TOKEN_START:
       if (xml_reader_is(reader, NULL, "errorCode")) {
-        if (xml_reader_text_to(reader, code, sizeof(code)) < 0)
-          return -1;
-        msg->error_code = atoi(code);
-      } else if (xml_reader_is(reader, NULL, "errorDescription")) {
         upnp_buf_t text;
-        upnp_buf_init(&text, 4096);
-        if (xml_reader_text(reader, &text) < 0) {
-          upnp_buf_free(&text);
-          return -1;
-        }
-        snprintf(msg->error_description, sizeof(msg->error_description), "%s", text.data ? text.data : "");
+        upnp_buf_init(&text, 15);
+        int result = xml_reader_text(reader, &text);
+        msg->error_code = result == 0 && text.data ? atoi(text.data) : 0;
         upnp_buf_free(&text);
+        if (result < 0)
+          return -1;
       }
       break;
     case XML_TOKEN_END:
@@ -191,11 +184,8 @@ static int build_action(upnp_buf_t *buf, const char *service, const char *action
   upnp_buf_appendf(buf, "<u:%s%s xmlns:u=\"", action, suffix);
   upnp_buf_append_xml(buf, service);
   upnp_buf_append_str(buf, "\">");
-  for (int i = 0; i < param_count; i++) {
-    upnp_buf_appendf(buf, "<%s>", params[i].name);
-    upnp_buf_append_xml(buf, params[i].value);
-    upnp_buf_appendf(buf, "</%s>", params[i].name);
-  }
+  for (int i = 0; i < param_count; i++)
+    upnp_buf_append_element(buf, params[i].name, params[i].value);
   upnp_buf_appendf(buf, "</u:%s%s>", action, suffix);
   return upnp_buf_append_str(buf, ENVELOPE_END);
 }
@@ -214,7 +204,7 @@ int soap_build_fault(upnp_buf_t *buf, int error_code, const char *error_descript
   upnp_buf_append_str(buf, ENVELOPE_START "<s:Fault><faultcode>s:Client</faultcode>"
                                           "<faultstring>UPnPError</faultstring><detail>"
                                           "<UPnPError xmlns=\"" NS_CONTROL "\">");
-  upnp_buf_appendf(buf, "<errorCode>%d</errorCode><errorDescription>", error_code);
-  upnp_buf_append_xml(buf, error_description);
-  return upnp_buf_append_str(buf, "</errorDescription></UPnPError></detail></s:Fault>" ENVELOPE_END);
+  upnp_buf_appendf(buf, "<errorCode>%d</errorCode>", error_code);
+  upnp_buf_append_element(buf, "errorDescription", error_description);
+  return upnp_buf_append_str(buf, "</UPnPError></detail></s:Fault>" ENVELOPE_END);
 }

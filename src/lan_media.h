@@ -33,7 +33,7 @@ int lan_media_build_url(const char *base_url, const char *id, char *out, size_t 
 /** Classify a request path. @return Bitmask of LAN_ROUTE_*, see lan_services.h */
 int lan_media_match(const char *path, size_t path_len);
 
-/** Serve a path for which lan_media_match() returned non-zero. */
-void lan_media_route(connection_t *c, const char *path, size_t path_len, const char *client_addr);
+/** @return 1 if the request was handled, 0 if the path is not a media URL */
+int lan_media_route(connection_t *c, const char *path, size_t path_len, const char *client_addr);
 
 #endif /* __LAN_MEDIA_H__ */

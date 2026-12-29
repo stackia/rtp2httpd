@@ -122,18 +122,15 @@ int lan_get_interfaces(lan_interface_t *out, int max) {
   return count;
 }
 
-int lan_find_interface(struct in_addr peer, lan_interface_t *out) {
+int lan_contains(struct in_addr addr) {
   lan_interface_t interfaces[LAN_MAX_INTERFACES];
   int count = lan_get_interfaces(interfaces, LAN_MAX_INTERFACES);
 
   for (int i = 0; i < count; i++) {
-    if ((peer.s_addr & interfaces[i].netmask.s_addr) != (interfaces[i].addr.s_addr & interfaces[i].netmask.s_addr))
-      continue;
-    if (out)
-      *out = interfaces[i];
-    return 0;
+    if (lan_in_subnet(&interfaces[i], addr))
+      return 1;
   }
-  return -1;
+  return 0;
 }
 
 int lan_token_required(void) { return config.r2h_token && config.r2h_token[0] != '\0'; }
@@ -181,7 +178,7 @@ int lan_request_allowed(const connection_t *c) {
       (c->http_req->hostname[ip_len] != '\0' && c->http_req->hostname[ip_len] != ':'))
     return 0;
 
-  return lan_find_interface(peer4.sin_addr, NULL) == 0;
+  return lan_contains(peer4.sin_addr);
 }
 
 /* Read the first line of a file. Returns 0 if it is not empty. */
@@ -297,4 +294,25 @@ void lan_device_uuid(const char *role, char out[LAN_UUID_SIZE]) {
 
 const char *lan_device_name(void) {
   return config.lan_device_name && config.lan_device_name[0] != '\0' ? config.lan_device_name : LAN_DEFAULT_DEVICE_NAME;
+}
+
+void lan_append_json(upnp_buf_t *buf, const char *name, const char *value) {
+  char *escaped = json_escape_string(value);
+
+  if (escaped)
+    upnp_buf_appendf(buf, "\"%s\":\"%s\"", name, escaped);
+  else
+    buf->failed = 1;
+  free(escaped);
+}
+
+void lan_send_text(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                   upnp_buf_t *text) {
+  if (text->failed) {
+    logger(LOG_ERROR, "Failed to build a response for a LAN client");
+    http_send_500(c);
+  } else {
+    http_send_response(c, status, content_type, extra_headers, text->data, text->len);
+  }
+  upnp_buf_free(text);
 }

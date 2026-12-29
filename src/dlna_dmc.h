@@ -8,13 +8,13 @@
 #include <sys/types.h>
 
 /* DLNA Digital Media Controller: finds MediaRenderers (TVs) on the LAN and has
- * them play a live channel or catch-up programme, which they fetch from this server themselves.
+ * them play a live channel or catch-up programme, which they fetch from this
+ * server themselves.
  *
  * Discovery and control run in worker 0. The device table is in shared memory,
  * so that every worker can list the devices and leave a command for worker 0. */
 
 #define DMC_MAX_DEVICES 16
-#define DMC_DEVICE_ID_LEN 16
 #define DMC_SOURCE_PATH_SIZE 512
 #define DMC_TITLE_SIZE 256
 
@@ -43,7 +43,7 @@ typedef enum {
 
 /* Copy of a device for display */
 typedef struct {
-  char id[DMC_DEVICE_ID_LEN + 1];
+  char id[CHANNEL_ID_LEN + 1];
   char name[128];
   char model[96];
   dmc_state_t state;
@@ -58,9 +58,8 @@ typedef struct {
 /** Map the device table. Called by the supervisor before it forks workers. */
 int dlna_dmc_init(void);
 
-/* Worker lifecycle, all no-ops outside worker 0 */
-void dlna_dmc_worker_start(void);
-void dlna_dmc_reload(void);
+/* Lifecycle, only for worker 0 */
+void dlna_dmc_apply_config(void);
 void dlna_dmc_tick(int64_t now);
 void dlna_dmc_worker_stop(void);
 

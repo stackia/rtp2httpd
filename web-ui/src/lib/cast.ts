@@ -109,9 +109,12 @@ export const castApi = {
 
 /** The device is, or is about to be, playing a channel cast from this server. */
 export function isCastActive(state: CastState): boolean {
-  return (
-    state === "connecting" || state === "buffering" || state === "playing" || state === "paused" || state === "stopping"
-  );
+  return isCastBusy(state) || state === "playing" || state === "paused";
+}
+
+/** A command is under way at the device. */
+export function isCastBusy(state: CastState): boolean {
+  return state === "connecting" || state === "buffering" || state === "stopping";
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   castApi,
   castTimeline,
   isCastActive,
+  isCastBusy,
   sameCast,
 } from "../lib/cast";
 import { getCastTarget, saveCastTarget } from "../lib/player-storage";
@@ -126,7 +127,7 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
 
   const isPolling = target !== null || isPickerOpen;
   const pollInterval =
-    device?.state === "connecting" || device?.state === "buffering" || device?.state === "stopping"
+    device && isCastBusy(device.state)
       ? POLL_BUSY_MS
       : device?.state === "playing" && device.catchup
         ? 1000

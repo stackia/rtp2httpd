@@ -2,17 +2,15 @@
 #include "configuration.h"
 #include "dlna_dmc.h"
 #include "http.h"
+#include "lan.h"
 #include "utils.h"
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
 /* HTTP API behind the cast button of the web player, below
  * <player-page-path>/api/cast. Requests have passed the hostname and r2h-token
  * checks when they get here. */
-
-#define DEVICE_JSON_SIZE 8192
 
 static const char *state_name(dmc_state_t state) {
   static const char *const names[] = {
@@ -38,19 +36,20 @@ static const char *error_name(dmc_error_t error) {
   return names[error];
 }
 
-static void send_json(connection_t *c, http_status_t status, const char *json) {
-  char headers[96];
+#define MAX_LIST_SIZE (256 * 1024)
+#define NO_STORE "Cache-Control: no-store\r\n"
 
-  snprintf(headers, sizeof(headers), "Content-Length: %zu\r\nCache-Control: no-store\r\n", strlen(json));
-  send_http_headers(c, status, "application/json", headers);
-  http_send_body(c, (const uint8_t *)json, strlen(json));
+static void send_success(connection_t *c) {
+  static const char json[] = "{\"success\":true}";
+
+  http_send_response(c, STATUS_200, "application/json", NO_STORE, json, sizeof(json) - 1);
 }
 
 static void send_error(connection_t *c, http_status_t status, const char *code) {
   char json[96];
 
   snprintf(json, sizeof(json), "{\"success\":false,\"error\":\"%s\"}", code);
-  send_json(c, status, json);
+  http_send_response(c, status, "application/json", NO_STORE, json, strlen(json));
 }
 
 /* Whether an Origin ("scheme://host[:port]") names the host of a Host header */
@@ -103,57 +102,50 @@ static int is_command_allowed(connection_t *c) {
 
 static void handle_list(connection_t *c) {
   static dmc_device_info_t devices[DMC_MAX_DEVICES];
-  size_t size = DMC_MAX_DEVICES * DEVICE_JSON_SIZE + 64;
-  size_t len = 0;
+  upnp_buf_t json;
   int searching;
   int count;
-  char *json;
 
   if (strcasecmp(c->http_req->method, "GET") != 0) {
     send_error(c, STATUS_405, "method_not_allowed");
     return;
   }
 
-  json = malloc(size);
-  if (!json) {
-    http_send_500(c);
-    return;
-  }
-
   count = dlna_dmc_list(devices, &searching);
-  str_appendf(json, size, &len, "{\"searching\":%s,\"devices\":[", searching ? "true" : "false");
+  upnp_buf_init(&json, MAX_LIST_SIZE);
+  upnp_buf_appendf(&json, "{\"searching\":%s,\"devices\":[", searching ? "true" : "false");
   for (int i = 0; i < count; i++) {
     const dmc_device_info_t *device = &devices[i];
-    char name[sizeof(device->name) * 6];
-    char model[sizeof(device->model) * 6];
-    char title[sizeof(device->title) * 6];
-    char source[sizeof(device->source_path) * 6];
     const char *range = strchr(device->media_id, '/');
+    const char *const fields[][2] = {{"id", device->id},
+                                     {"name", device->name},
+                                     {"model", device->model},
+                                     {"state", state_name(device->state)},
+                                     {"source", device->source_path},
+                                     {"title", device->title},
+                                     {"catchup", range ? range + 1 : ""},
+                                     {"error", error_name(device->error)}};
 
-    json_escape_string_to_buffer(device->name, name, sizeof(name));
-    json_escape_string_to_buffer(device->model, model, sizeof(model));
-    json_escape_string_to_buffer(device->title, title, sizeof(title));
-    json_escape_string_to_buffer(device->source_path, source, sizeof(source));
-    str_appendf(json, size, &len,
-                "%s{\"id\":\"%s\",\"name\":\"%s\",\"model\":\"%s\",\"state\":\"%s\",\"source\":\"%s\","
-                "\"title\":\"%s\",\"catchup\":\"%s\",\"elapsedMs\":%lld,\"error\":\"%s\",\"upnpError\":%d}",
-                i ? "," : "", device->id, name, model, state_name(device->state), source, title, range ? range + 1 : "",
-                (long long)device->elapsed_ms, error_name(device->error), device->upnp_error);
+    upnp_buf_append_str(&json, i ? ",{" : "{");
+    for (size_t f = 0; f < ARRAY_SIZE(fields); f++) {
+      lan_append_json(&json, fields[f][0], fields[f][1]);
+      upnp_buf_append_str(&json, ",");
+    }
+    upnp_buf_appendf(&json, "\"elapsedMs\":%lld,\"upnpError\":%d}", (long long)device->elapsed_ms, device->upnp_error);
   }
-  str_appendf(json, size, &len, "]}");
-  send_json(c, STATUS_200, json);
-  free(json);
+  upnp_buf_append_str(&json, "]}");
+  lan_send_text(c, STATUS_200, "application/json", NO_STORE, &json);
 }
 
 /* @return 0 if the body names a well-formed device ID, -1 otherwise */
-static int read_device_id(const connection_t *c, char id[DMC_DEVICE_ID_LEN + 1]) {
-  if (http_parse_query_param(c->http_req->body, "device", id, DMC_DEVICE_ID_LEN + 1) != 0)
+static int read_device_id(const connection_t *c, char id[CHANNEL_ID_LEN + 1]) {
+  if (http_parse_query_param(c->http_req->body, "device", id, CHANNEL_ID_LEN + 1) != 0)
     return -1;
-  return strspn(id, "0123456789abcdef") == DMC_DEVICE_ID_LEN && id[DMC_DEVICE_ID_LEN] == '\0' ? 0 : -1;
+  return strspn(id, "0123456789abcdef") == CHANNEL_ID_LEN && id[CHANNEL_ID_LEN] == '\0' ? 0 : -1;
 }
 
 static void handle_play(connection_t *c) {
-  char device_id[DMC_DEVICE_ID_LEN + 1];
+  char device_id[CHANNEL_ID_LEN + 1];
   char path[DMC_SOURCE_PATH_SIZE];
   char media_id[LAN_MEDIA_ID_SIZE];
   char range[LAN_RANGE_SIZE] = "";
@@ -198,23 +190,23 @@ static void handle_play(connection_t *c) {
     send_error(c, STATUS_404, "unknown_device");
     return;
   }
-  send_json(c, STATUS_200, "{\"success\":true}");
+  send_success(c);
 }
 
 static void handle_stop(connection_t *c) {
-  char device_id[DMC_DEVICE_ID_LEN + 1];
+  char device_id[CHANNEL_ID_LEN + 1];
 
   if (read_device_id(c, device_id) != 0)
     send_error(c, STATUS_400, "invalid_request");
   else if (dlna_dmc_stop(device_id) != 0)
     send_error(c, STATUS_404, "unknown_device");
   else
-    send_json(c, STATUS_200, "{\"success\":true}");
+    send_success(c);
 }
 
 static void handle_search(connection_t *c) {
   dlna_dmc_search();
-  send_json(c, STATUS_200, "{\"success\":true}");
+  send_success(c);
 }
 
 int dlna_dmc_route(connection_t *c, const char *path, size_t path_len) {

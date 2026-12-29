@@ -13,22 +13,8 @@ void upnp_buf_init(upnp_buf_t *buf, size_t max_len) {
   buf->max_len = max_len;
 }
 
-void upnp_buf_init_fixed(upnp_buf_t *buf, char *storage, size_t size) {
-  memset(buf, 0, sizeof(*buf));
-  if (size == 0) {
-    buf->failed = 1;
-    return;
-  }
-  buf->data = storage;
-  buf->capacity = size;
-  buf->max_len = size - 1;
-  buf->fixed = 1;
-  storage[0] = '\0';
-}
-
 void upnp_buf_free(upnp_buf_t *buf) {
-  if (!buf->fixed)
-    free(buf->data);
+  free(buf->data);
   memset(buf, 0, sizeof(*buf));
 }
 
@@ -144,7 +130,8 @@ static size_t xml_char_len(const char *p, size_t available) {
   return code >= min && is_xml_char(code) ? len : 0;
 }
 
-int upnp_buf_append_xml_len(upnp_buf_t *buf, const char *text, size_t len) {
+int upnp_buf_append_xml(upnp_buf_t *buf, const char *text) {
+  size_t len = strlen(text);
   size_t start = 0;
   size_t i = 0;
 
@@ -188,7 +175,11 @@ int upnp_buf_append_xml_len(upnp_buf_t *buf, const char *text, size_t len) {
   return upnp_buf_append(buf, text + start, len - start);
 }
 
-int upnp_buf_append_xml(upnp_buf_t *buf, const char *text) { return upnp_buf_append_xml_len(buf, text, strlen(text)); }
+int upnp_buf_append_element(upnp_buf_t *buf, const char *name, const char *value) {
+  upnp_buf_appendf(buf, "<%s>", name);
+  upnp_buf_append_xml(buf, value);
+  return upnp_buf_appendf(buf, "</%s>", name);
+}
 
 int xml_slice_equals(xml_slice_t slice, const char *str) {
   return strlen(str) == slice.len && memcmp(slice.ptr, str, slice.len) == 0;
@@ -297,16 +288,6 @@ static int read_attribute(xml_reader_t *reader) {
     return bind_namespace(reader, local, value);
   if (xml_slice_equals(qname, "xmlns"))
     return bind_namespace(reader, default_prefix, value);
-
-  for (int i = 0; i < reader->attribute_count; i++) {
-    if (slices_equal(reader->attributes[i].qname, qname))
-      return -1;
-  }
-  if (reader->attribute_count >= XML_MAX_ATTRIBUTES)
-    return -1;
-  reader->attributes[reader->attribute_count].qname = qname;
-  reader->attributes[reader->attribute_count].value = value;
-  reader->attribute_count++;
   return 0;
 }
 
@@ -321,7 +302,6 @@ static xml_token_t read_start_tag(xml_reader_t *reader) {
   if (read_name(reader, &qname) < 0)
     return XML_TOKEN_ERROR;
 
-  reader->attribute_count = 0;
   for (;;) {
     const char *before = reader->pos;
 
@@ -353,7 +333,6 @@ static xml_token_t read_start_tag(xml_reader_t *reader) {
  * still needed to resolve the name. */
 static xml_token_t close_element(xml_reader_t *reader) {
   reader->depth--;
-  reader->attribute_count = 0;
   reader->name = resolve_name(reader, reader->open[reader->depth].qname);
   reader->namespace_count = reader->open[reader->depth].namespace_count;
   return XML_TOKEN_END;
@@ -555,17 +534,6 @@ static int append_unescaped(upnp_buf_t *buf, xml_slice_t raw) {
   return upnp_buf_append(buf, pos, (size_t)(end - pos));
 }
 
-int xml_reader_attribute(const xml_reader_t *reader, const char *name, char *out, size_t out_size) {
-  for (int i = 0; i < reader->attribute_count; i++) {
-    if (xml_slice_equals(reader->attributes[i].qname, name)) {
-      upnp_buf_t buf;
-      upnp_buf_init_fixed(&buf, out, out_size);
-      return append_unescaped(&buf, reader->attributes[i].value);
-    }
-  }
-  return -1;
-}
-
 int xml_reader_text(xml_reader_t *reader, upnp_buf_t *buf) {
   int depth = reader->depth;
 
@@ -592,13 +560,6 @@ int xml_reader_text(xml_reader_t *reader, upnp_buf_t *buf) {
       return -1;
     }
   }
-}
-
-int xml_reader_text_to(xml_reader_t *reader, char *out, size_t out_size) {
-  upnp_buf_t buf;
-
-  upnp_buf_init_fixed(&buf, out, out_size);
-  return xml_reader_text(reader, &buf);
 }
 
 int xml_reader_skip(xml_reader_t *reader) {

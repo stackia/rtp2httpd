@@ -13,14 +13,10 @@ typedef struct {
   size_t len;
   size_t capacity;
   size_t max_len; /* Upper bound for len */
-  int fixed;      /* data is caller-provided storage */
   int failed;
 } upnp_buf_t;
 
 void upnp_buf_init(upnp_buf_t *buf, size_t max_len);
-
-/** Use caller-provided storage; at most size - 1 bytes are written. */
-void upnp_buf_init_fixed(upnp_buf_t *buf, char *storage, size_t size);
 
 void upnp_buf_free(upnp_buf_t *buf);
 
@@ -38,18 +34,19 @@ int upnp_buf_appendf(upnp_buf_t *buf, const char *format, ...) __attribute__((fo
  * a well-formed document.
  */
 int upnp_buf_append_xml(upnp_buf_t *buf, const char *text);
-int upnp_buf_append_xml_len(upnp_buf_t *buf, const char *text, size_t len);
+
+/** Append "<name>value</name>" with the value escaped. */
+int upnp_buf_append_element(upnp_buf_t *buf, const char *name, const char *value);
 
 /* ── Pull parser ───────────────────────────────────────────────────── */
 
 /* Documents beyond these limits are rejected */
 #define XML_MAX_DEPTH 32
-#define XML_MAX_ATTRIBUTES 32
 #define XML_MAX_NAMESPACES 32
 
 typedef enum {
   XML_TOKEN_NONE = 0,
-  XML_TOKEN_START, /* Start of an element, name and attributes are valid */
+  XML_TOKEN_START, /* Start of an element, name is valid */
   XML_TOKEN_END,   /* End of an element, name is valid */
   XML_TOKEN_TEXT,  /* Character data, read it through xml_reader_text() */
   XML_TOKEN_EOF,   /* End of a well-formed document */
@@ -67,13 +64,9 @@ typedef struct {
   xml_slice_t local;
 } xml_name_t;
 
-typedef struct {
-  xml_slice_t qname;
-  xml_slice_t value; /* Still escaped */
-} xml_attribute_t;
-
 /* Non-validating, namespace-aware UTF-8 reader over a complete document. It
- * neither allocates nor modifies the input. Document type declarations are
+ * neither allocates nor modifies the input. Attributes other than
+ * namespace declarations are skipped, no document read here needs them. Document type declarations are
  * rejected, so there are no entities to expand beyond the predefined ones. */
 typedef struct {
   const char *pos;
@@ -84,9 +77,6 @@ typedef struct {
 
   xml_slice_t text;
   int text_is_cdata;
-
-  xml_attribute_t attributes[XML_MAX_ATTRIBUTES];
-  int attribute_count;
 
   int self_closing; /* The END of an empty element is still to be reported */
   int seen_root;
@@ -115,20 +105,11 @@ xml_token_t xml_reader_next(xml_reader_t *reader);
 int xml_reader_is(const xml_reader_t *reader, const char *ns, const char *local);
 
 /**
- * Read an unprefixed attribute of the element that just started.
- * @return 0 on success, -1 if it is missing, malformed or does not fit
- */
-int xml_reader_attribute(const xml_reader_t *reader, const char *name, char *out, size_t out_size);
-
-/**
  * With an element just started, append its unescaped character data to buf and
  * advance to its end. Child elements are skipped.
  * @return 0 on success, -1 if the document is malformed or buf is full
  */
 int xml_reader_text(xml_reader_t *reader, upnp_buf_t *buf);
-
-/** Same as xml_reader_text() into an array. Too long content is an error. */
-int xml_reader_text_to(xml_reader_t *reader, char *out, size_t out_size);
 
 /**
  * With an element just started, advance to its end.

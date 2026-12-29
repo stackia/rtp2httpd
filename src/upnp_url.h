@@ -30,7 +30,4 @@ int upnp_url_parse(const char *url, upnp_url_t *out);
  */
 int upnp_url_resolve(const upnp_url_t *base, const char *reference, upnp_url_t *out);
 
-/** @return 0 on success, -1 if out is too small */
-int upnp_url_format(const upnp_url_t *url, char *out, size_t out_size);
-
 #endif /* __UPNP_URL_H__ */

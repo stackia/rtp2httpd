@@ -2,6 +2,8 @@
 #define __LAN_H__
 
 #include "connection.h"
+#include "http.h"
+#include "upnp_xml.h"
 #include <net/if.h>
 #include <netinet/in.h>
 #include <stddef.h>
@@ -37,12 +39,13 @@ void lan_init(void);
  */
 int lan_get_interfaces(lan_interface_t *out, int max);
 
-/**
- * Find the selected interface whose subnet contains an address.
- * @param out May be NULL
- * @return 0 if found, -1 if the address is not on the LAN
- */
-int lan_find_interface(struct in_addr peer, lan_interface_t *out);
+/** Whether an address is in the subnet of an interface. */
+static inline int lan_in_subnet(const lan_interface_t *interface, struct in_addr addr) {
+  return ((interface->addr.s_addr ^ addr.s_addr) & interface->netmask.s_addr) == 0;
+}
+
+/** Whether an address is in the subnet of any selected interface. */
+int lan_contains(struct in_addr addr);
 
 /**
  * Build the base URL under which LAN clients reach this server through a local
@@ -85,5 +88,12 @@ const char *lan_device_name(void);
  * @return NULL if the system could not provide one
  */
 const uint8_t *lan_secret(size_t *len);
+
+/** Append '"name":"value"' with the value escaped. */
+void lan_append_json(upnp_buf_t *buf, const char *name, const char *value);
+
+/** Send the text, or a 500 response if building it has failed, and release it. */
+void lan_send_text(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                   upnp_buf_t *text);
 
 #endif /* __LAN_H__ */

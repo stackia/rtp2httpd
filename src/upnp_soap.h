@@ -25,7 +25,6 @@ typedef struct {
   int is_response;
   int is_fault;
   int error_code; /* UPnP error of a fault, 0 if it carries none */
-  char error_description[256];
   soap_arg_t args[SOAP_MAX_ARGS];
   int arg_count;
   char *storage; /* Backs the argument values */

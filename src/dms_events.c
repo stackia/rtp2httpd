@@ -2,8 +2,6 @@
 #include "channel.h"
 #include "configuration.h"
 #include "lan.h"
-#include "lan_services.h"
-#include "rtp2httpd.h"
 #include "ssdp.h"
 #include "upnp_client.h"
 #include "upnp_didl.h"
@@ -72,11 +70,7 @@ static uint32_t candidate_revision;
 static int64_t candidate_since = 0;
 
 int dms_events_init(void) {
-  void *memory;
-
-  if (shared)
-    return 0;
-  memory = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  void *memory = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (memory == MAP_FAILED) {
     logger(LOG_ERROR, "DMS: Failed to allocate shared memory: %s", strerror(errno));
     return -1;
@@ -159,9 +153,8 @@ static int parse_callback(const char *value, struct in_addr peer, upnp_url_t *ou
 static void send_status(connection_t *c, http_status_t status, const char *headers) {
   char extra[512];
 
-  snprintf(extra, sizeof(extra), "Content-Length: 0\r\nSERVER: %s\r\n%s", ssdp_server_name(), headers ? headers : "");
-  send_http_headers(c, status, NULL, extra);
-  connection_queue_output_and_flush(c, NULL, 0);
+  snprintf(extra, sizeof(extra), "SERVER: %s\r\n%s", ssdp_server_name(), headers ? headers : "");
+  http_send_response(c, status, NULL, extra, NULL, 0);
 }
 
 static void send_subscribed(connection_t *c, const char *sid, uint32_t timeout) {
@@ -292,9 +285,9 @@ static void notify_done(const upnp_response_t *response, void *user_data) {
 }
 
 static void append_property(upnp_buf_t *buf, const char *name, const char *value) {
-  upnp_buf_appendf(buf, "<e:property><%s>", name);
-  upnp_buf_append_xml(buf, value);
-  upnp_buf_appendf(buf, "</%s></e:property>", name);
+  upnp_buf_append_str(buf, "<e:property>");
+  upnp_buf_append_element(buf, name, value);
+  upnp_buf_append_str(buf, "</e:property>");
 }
 
 static void notify(int slot, uint32_t update_id) {
@@ -389,9 +382,6 @@ static void track_revision(int64_t now) {
 
 void dms_events_tick(int64_t now) {
   uint32_t update_id;
-
-  if (worker_id != LAN_OWNER_WORKER_ID)
-    return;
 
   track_revision(now);
   update_id = dms_events_update_id();

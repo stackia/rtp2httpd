@@ -1243,7 +1243,8 @@ static void route_request(connection_t *c) {
   int behind_proxy = 0;
   int retry_after_sec = 0;
   int in_prefix;
-  int lan_route = 0;
+  int lan_route;
+  int is_lan_device;
 
   /* $label is a UI display tag at the end of the URL */
   snprintf(labelless_url, sizeof(labelless_url), "%s", req->url);
@@ -1269,8 +1270,9 @@ static void route_request(connection_t *c) {
     logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, labelless_url, req->method);
   }
 
-  if (labelless_url[0] != '/' ||
-      (!((lan_route & LAN_ROUTE_DEVICE) && lan_request_allowed(c)) && check_host_header(c, &behind_proxy) < 0)) {
+  /* Without a configured hostname every Host is accepted anyway */
+  is_lan_device = config.hostname && config.hostname[0] && (lan_route & LAN_ROUTE_DEVICE) && lan_request_allowed(c);
+  if (labelless_url[0] != '/' || (!is_lan_device && check_host_header(c, &behind_proxy) < 0)) {
     http_send_400(c);
     return;
   }

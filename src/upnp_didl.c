@@ -24,12 +24,6 @@ int didl_filter_selects(const char *filter, const char *property) {
   return 0;
 }
 
-static void append_element(upnp_buf_t *buf, const char *name, const char *value) {
-  upnp_buf_appendf(buf, "<%s>", name);
-  upnp_buf_append_xml(buf, value);
-  upnp_buf_appendf(buf, "</%s>", name);
-}
-
 static void append_object_start(upnp_buf_t *buf, const char *element, const char *id, const char *parent_id) {
   upnp_buf_appendf(buf, "<%s id=\"", element);
   upnp_buf_append_xml(buf, id);
@@ -49,18 +43,18 @@ void didl_end(upnp_buf_t *buf) { upnp_buf_append_str(buf, "</DIDL-Lite>"); }
 void didl_append_item(upnp_buf_t *buf, const didl_item_t *item, const char *filter) {
   append_object_start(buf, "item", item->id, item->parent_id);
   upnp_buf_append_str(buf, ">");
-  append_element(buf, "dc:title", item->title);
-  append_element(buf, "upnp:class", DIDL_CLASS_LIVE_ITEM);
+  upnp_buf_append_element(buf, "dc:title", item->title);
+  upnp_buf_append_element(buf, "upnp:class", DIDL_CLASS_LIVE_ITEM);
 
   if (didl_filter_selects(filter, "upnp:channelName"))
-    append_element(buf, "upnp:channelName", item->title);
+    upnp_buf_append_element(buf, "upnp:channelName", item->title);
   /* The schema only allows an integer */
   if (item->channel_number && item->channel_number[0] && strlen(item->channel_number) <= 9 &&
       item->channel_number[strspn(item->channel_number, "0123456789")] == '\0' &&
       didl_filter_selects(filter, "upnp:channelNr"))
-    append_element(buf, "upnp:channelNr", item->channel_number);
+    upnp_buf_append_element(buf, "upnp:channelNr", item->channel_number);
   if (item->logo_url && item->logo_url[0] && didl_filter_selects(filter, "upnp:albumArtURI"))
-    append_element(buf, "upnp:albumArtURI", item->logo_url);
+    upnp_buf_append_element(buf, "upnp:albumArtURI", item->logo_url);
 
   if (didl_filter_selects(filter, "res")) {
     upnp_buf_append_str(buf, "<res protocolInfo=\"" UPNP_LIVE_PROTOCOL_INFO "\">");
@@ -77,7 +71,7 @@ void didl_append_container(upnp_buf_t *buf, const didl_container_t *container, c
   if (didl_filter_selects(filter, "@childCount") || didl_filter_selects(filter, "container@childCount"))
     upnp_buf_appendf(buf, " childCount=\"%u\"", container->child_count);
   upnp_buf_append_str(buf, ">");
-  append_element(buf, "dc:title", container->title);
-  append_element(buf, "upnp:class", DIDL_CLASS_CONTAINER);
+  upnp_buf_append_element(buf, "dc:title", container->title);
+  upnp_buf_append_element(buf, "upnp:class", DIDL_CLASS_CONTAINER);
   upnp_buf_append_str(buf, "</container>");
 }

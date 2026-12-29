@@ -12,10 +12,6 @@
  * each module checks its own configuration switch.
  */
 
-/* The worker that owns the discovery sockets. A crashed worker is restarted
- * under the same ID and takes them over again. */
-#define LAN_OWNER_WORKER_ID 0
-
 /* Classification of a request path */
 #define LAN_ROUTE_DEVICE 0x1     /* Device endpoint: lan_request_allowed() may stand in for the hostname check */
 #define LAN_ROUTE_AUTHORIZED 0x2 /* The path carries a valid ticket or key, r2h-token is not needed */
@@ -23,11 +19,9 @@
 /** Allocate shared memory and secrets. Called in the supervisor before the first fork(). */
 int lan_services_init(void);
 
-/** Start in a worker, once its event loop accepts worker_add_fd(). */
-void lan_services_worker_start(void);
-
-/** Apply a changed configuration. Also called when only the playlist is reloaded. */
-void lan_services_reload(void);
+/** Start, stop or update the features in a worker, once its event loop accepts
+ * worker_add_fd() and after each reload, even if only of the playlist. */
+void lan_services_apply_config(void);
 
 /** Called about every 100 ms in every worker. @param now get_time_ms() */
 void lan_services_tick(int64_t now);
@@ -36,7 +30,7 @@ void lan_services_tick(int64_t now);
 void lan_services_worker_stop(void);
 
 /** Called in the supervisor after waitpid() confirmed the death of a worker. */
-void lan_services_reap_worker(pid_t pid, int worker_index);
+void lan_services_reap_worker(pid_t pid);
 
 /**
  * Classify a request path before the hostname and token checks.

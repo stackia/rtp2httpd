@@ -908,19 +908,21 @@ static void append_extinf(m3u_entry_t *entry, const char *url, const char *servi
 }
 
 /* Add the live service of a URL line to the channel index */
-static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *label, const char *url,
+static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url,
                                  service_source_t source) {
-  char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_id[MAX_SERVICE_NAME], tvg_name[MAX_SERVICE_NAME],
-      tvg_chno[64];
+  char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_chno[64];
   const struct {
     const char *name;
     char *value;
     size_t size;
-  } attributes[] = {
-      {"group-title", group, sizeof(group)},    {"tvg-logo", logo, sizeof(logo)},
-      {"tvg-id", tvg_id, sizeof(tvg_id)},       {"tvg-name", tvg_name, sizeof(tvg_name)},
-      {"tvg-chno", tvg_chno, sizeof(tvg_chno)},
-  };
+  } attributes[] = {{"group-title", group, sizeof(group)},
+                    {"tvg-logo", logo, sizeof(logo)},
+                    {"tvg-chno", tvg_chno, sizeof(tvg_chno)}};
+
+  /* Nothing else uses the index. Inline entries are always added, because the
+   * command line may still switch a feature on after the file was read. */
+  if (source == SERVICE_SOURCE_EXTERNAL && !config.hdhomerun && !config.dlna_dms && !config.dlna_dmc)
+    return;
 
   for (size_t i = 0; i < ARRAY_SIZE(attributes); i++) {
     if (extract_attribute(entry->line, attributes[i].name, attributes[i].value, attributes[i].size) != 0)
@@ -930,11 +932,9 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
   channel_entry_t channel = {.name = entry->channel_name,
                              .group = group,
                              .logo = logo,
-                             .tvg_id = tvg_id,
-                             .tvg_name = tvg_name,
                              .tvg_chno = tvg_chno,
-                             .catchup_path = entry->catchup_path[0] ? entry->catchup_path : NULL};
-  channel_index_add(&channel, service_name, label[0] ? label + 1 : "", url, source == SERVICE_SOURCE_EXTERNAL);
+                             .catchup_path = entry->catchup_path};
+  channel_index_add(&channel, service_name, url, source == SERVICE_SOURCE_EXTERNAL);
 }
 
 /* Create the service for a URL line and write the line pointing to it. Lines
@@ -972,7 +972,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
-  index_channel_source(entry, service_name, label, url, source);
+  index_channel_source(entry, service_name, url, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);
@@ -1153,21 +1153,16 @@ int m3u_cache_snapshot(m3u_cache_t *snapshot) {
 
   *snapshot = m3u_cache;
   snapshot->transformed_m3u = NULL;
-  snapshot->channels = channel_index_snapshot();
-  if (!snapshot->channels) {
-    memset(snapshot, 0, sizeof(*snapshot));
-    return -1;
-  }
 
   if (m3u_cache.transformed_m3u && m3u_cache.transformed_m3u_size > 0) {
     snapshot->transformed_m3u = malloc(m3u_cache.transformed_m3u_size);
     if (!snapshot->transformed_m3u) {
-      channel_index_snapshot_free(snapshot->channels);
       memset(snapshot, 0, sizeof(*snapshot));
       return -1;
     }
     memcpy(snapshot->transformed_m3u, m3u_cache.transformed_m3u, m3u_cache.transformed_m3u_size);
   }
+  snapshot->channels = channel_index_retain();
 
   return 0;
 }
@@ -1177,7 +1172,7 @@ void m3u_cache_snapshot_free(m3u_cache_t *snapshot) {
     return;
 
   free_transformed_m3u_buffer(snapshot);
-  channel_index_snapshot_free(snapshot->channels);
+  channel_index_release(snapshot->channels);
   memset(snapshot, 0, sizeof(*snapshot));
 }
 

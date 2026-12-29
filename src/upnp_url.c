@@ -1,6 +1,5 @@
 #include "upnp_url.h"
 #include <arpa/inet.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -112,14 +111,4 @@ int upnp_url_resolve(const upnp_url_t *base, const char *reference, upnp_url_t *
     return -1;
   remove_dot_segments(out->path);
   return 0;
-}
-
-int upnp_url_format(const upnp_url_t *url, char *out, size_t out_size) {
-  char host[INET_ADDRSTRLEN];
-  int written;
-
-  if (!inet_ntop(AF_INET, &url->addr.sin_addr, host, sizeof(host)))
-    return -1;
-  written = snprintf(out, out_size, "http://%s:%u%s", host, (unsigned int)ntohs(url->addr.sin_port), url->path);
-  return written >= 0 && (size_t)written < out_size ? 0 : -1;
 }

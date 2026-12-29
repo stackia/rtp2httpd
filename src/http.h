@@ -129,6 +129,18 @@ int http_send_body(connection_t *c, const uint8_t *body, size_t body_len);
 int http_send_file_body(connection_t *c, int file_fd, size_t file_size);
 
 /**
+ * Send headers with a Content-Length and the body.
+ * @param content_type NULL to skip
+ * @param extra_headers See send_http_headers()
+ * @param body NULL if body_len is 0
+ */
+void http_send_response(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                        const char *body, size_t body_len);
+
+/** @param allow Value of the Allow header */
+void http_send_405(connection_t *c, const char *allow);
+
+/**
  * Decode percent-encoded sequences in-place within a URL component
  * @param str String to decode
  * @return 0 on success, -1 on invalid encoding

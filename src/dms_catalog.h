@@ -4,12 +4,11 @@
 #include "channel.h"
 #include <stddef.h>
 
-/* The channel index arranged as a ContentDirectory tree: groups are containers
- * below the root in playlist order, followed by the channels without a group.
- * Channels without an MPEG-TS source are left out, and every object has exactly
- * one parent. */
+/* The channel index seen as a ContentDirectory tree: groups are containers below
+ * the root in playlist order, followed by the channels without a group. Channels
+ * without an MPEG-TS source are left out, and every object has exactly one
+ * parent. */
 
-#define DMS_ROOT_ID "0"
 #define DMS_OBJECT_ID_SIZE (CHANNEL_ID_LEN + 2)
 
 typedef struct {
@@ -17,7 +16,7 @@ typedef struct {
   char parent_id[DMS_OBJECT_ID_SIZE];
   const char *title;        /* NULL for the root */
   const channel_t *channel; /* NULL for a container */
-  size_t child_count;
+  unsigned int child_count;
 } dms_object_t;
 
 /* Pointers returned through dms_object_t are valid until the next poller event */
@@ -25,9 +24,11 @@ typedef struct {
 /** @return 0 if found, -1 otherwise */
 int dms_catalog_find(const char *object_id, dms_object_t *out);
 
-/** @return 0 on success, -1 if index is not below parent->child_count */
-int dms_catalog_child(const dms_object_t *parent, size_t index, dms_object_t *out);
-
-void dms_catalog_cleanup(void);
+/**
+ * List the children of a container.
+ * @param position 0 for the first child, advanced by each call
+ * @return 0 on success, -1 after the last child
+ */
+int dms_catalog_next(const dms_object_t *parent, size_t *position, dms_object_t *out);
 
 #endif /* __DMS_CATALOG_H__ */

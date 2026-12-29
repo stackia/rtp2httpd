@@ -28,7 +28,6 @@ typedef void (*worker_fd_handler_t)(int fd, uint32_t events, void *user_data);
  * @return 0 on success, -1 on error
  */
 int worker_add_fd(int fd, uint32_t events, worker_fd_handler_t handler, void *user_data);
-int worker_mod_fd(int fd, uint32_t events);
 void worker_remove_fd(int fd);
 
 /** Install the worker SIGHUP handler before startup signals are unblocked. */

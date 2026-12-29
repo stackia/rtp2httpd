@@ -349,7 +349,7 @@ static void reap_workers(void) {
 
     /* Reclaim shared status state before this worker index can be reused. */
     status_reap_worker(pid, worker_idx);
-    lan_services_reap_worker(pid, worker_idx);
+    lan_services_reap_worker(pid);
     workers[worker_idx].pid = 0;
     workers[worker_idx].exited = !workers[worker_idx].retiring;
 
@@ -448,7 +448,7 @@ static void shutdown_workers(void) {
       kill(pid, SIGKILL);
       waitpid(pid, NULL, 0);
       status_reap_worker(pid, i);
-      lan_services_reap_worker(pid, i);
+      lan_services_reap_worker(pid);
       workers[i].pid = 0;
     }
   }

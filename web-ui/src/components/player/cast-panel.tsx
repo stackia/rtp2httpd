@@ -13,7 +13,7 @@ import { useRef, useState } from "react";
 import type { Cast } from "../../hooks/use-cast";
 import { usePlayerTranslation } from "../../hooks/use-player-translation";
 import type { TranslationKey } from "../../i18n/player";
-import { type CastState, castTimeline, getCastErrorKey, isCastActive, seekCastRange } from "../../lib/cast";
+import { type CastState, castTimeline, getCastErrorKey, isCastActive, isCastBusy, seekCastRange } from "../../lib/cast";
 import type { Locale } from "../../lib/locale";
 import { formatPlaybackTime } from "../../lib/program-timeline";
 import type { Channel, EPGProgram } from "../../types/player";
@@ -137,9 +137,7 @@ export function CastPanel({
   const errorCode = cast.commandError ?? cast.listError ?? (device ? device.error : isRestoring ? "" : "lost");
   // After a refused command the device goes on with what it was playing
   const isActive = isRestoring || (device !== null && isCastActive(device.state));
-  const isBusy =
-    isRestoring ||
-    (isActive && (device?.state === "connecting" || device?.state === "buffering" || device?.state === "stopping"));
+  const isBusy = isRestoring || (device !== null && isCastBusy(device.state));
   const stateKey = isRestoring
     ? "castStateRestoring"
     : !device || (cast.commandError && !isActive)

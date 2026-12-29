@@ -77,6 +77,8 @@ static int parse_path(const char *path, size_t path_len, media_request_t *reques
   char source_id[CHANNEL_ID_LEN + 1];
   const channel_source_t *source;
 
+  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
+    return -1;
   if (path_len < prefix_len + CHANNEL_ID_LEN + suffix_len || memcmp(path, prefix, prefix_len) != 0 ||
       memcmp(path + path_len - suffix_len, MEDIA_SUFFIX, suffix_len) != 0)
     return -1;
@@ -112,8 +114,6 @@ int lan_media_match(const char *path, size_t path_len) {
   media_request_t request;
   char expected[TICKET_LEN + 1];
 
-  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
-    return 0;
   if (parse_path(path, path_len, &request) != 0)
     return 0;
   if (lan_token_required() && request.ticket[0] && make_ticket(request.id, expected) == 0 &&
@@ -122,15 +122,14 @@ int lan_media_match(const char *path, size_t path_len) {
   return LAN_ROUTE_DEVICE;
 }
 
-void lan_media_route(connection_t *c, const char *path, size_t path_len, const char *client_addr) {
+int lan_media_route(connection_t *c, const char *path, size_t path_len, const char *client_addr) {
   media_request_t request;
 
-  if (parse_path(path, path_len, &request) != 0) {
-    http_send_404(c);
-    return;
-  }
+  if (parse_path(path, path_len, &request) != 0)
+    return 0;
   c->lan_media = 1;
   connection_serve_lan(c, request.service_path, request.range, client_addr);
   if (config.dlna_dmc && c->streaming)
     dlna_dmc_track_stream(c, request.id);
+  return 1;
 }

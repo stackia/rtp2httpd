@@ -18,7 +18,7 @@
 /** Classify a request path. @return Bitmask of LAN_ROUTE_*, see lan_services.h */
 int hdhomerun_match(const char *path, size_t path_len);
 
-/** Serve a path for which hdhomerun_match() returned non-zero. */
-void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr);
+/** @return 1 if the request was handled, 0 if the path is none of the device's */
+int hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr);
 
 #endif /* __HDHOMERUN_H__ */

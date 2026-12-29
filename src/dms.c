@@ -6,7 +6,6 @@
 #include "lan.h"
 #include "lan_media.h"
 #include "lan_services.h"
-#include "rtp2httpd.h"
 #include "ssdp.h"
 #include "upnp_didl.h"
 #include "upnp_soap.h"
@@ -142,34 +141,14 @@ static const char connection_manager_scpd[] =
 /* clang-format on */
 
 static int enabled = 0;
-static char published_uuid[LAN_UUID_SIZE]; /* Empty if not announced */
 
 /* ── Responses ─────────────────────────────────────────────────────── */
 
-static void send_xml(connection_t *c, http_status_t status, const char *body, size_t len) {
+static void send_xml(connection_t *c, http_status_t status, upnp_buf_t *buf) {
   char headers[256];
 
-  snprintf(headers, sizeof(headers), "Content-Length: %zu\r\nEXT:\r\nSERVER: %s\r\n", len, ssdp_server_name());
-  send_http_headers(c, status, "text/xml; charset=\"utf-8\"", headers);
-  http_send_body(c, (const uint8_t *)body, len);
-}
-
-static void send_buffer(connection_t *c, http_status_t status, upnp_buf_t *buf) {
-  if (buf->failed) {
-    logger(LOG_ERROR, "DMS: Failed to build a response");
-    http_send_500(c);
-  } else {
-    send_xml(c, status, buf->data, buf->len);
-  }
-  upnp_buf_free(buf);
-}
-
-static void send_method_not_allowed(connection_t *c, const char *allowed) {
-  char headers[128];
-
-  snprintf(headers, sizeof(headers), "Allow: %s\r\nContent-Length: 0\r\n", allowed);
-  send_http_headers(c, STATUS_405, NULL, headers);
-  connection_queue_output_and_flush(c, NULL, 0);
+  snprintf(headers, sizeof(headers), "EXT:\r\nSERVER: %s\r\n", ssdp_server_name());
+  lan_send_text(c, status, "text/xml; charset=\"utf-8\"", headers, buf);
 }
 
 static void send_fault(connection_t *c, int code, const char *description) {
@@ -178,7 +157,7 @@ static void send_fault(connection_t *c, int code, const char *description) {
   logger(LOG_DEBUG, "DMS: Request failed: %d %s", code, description);
   upnp_buf_init(&buf, 4096);
   soap_build_fault(&buf, code, description);
-  send_buffer(c, STATUS_500, &buf);
+  send_xml(c, STATUS_500, &buf);
 }
 
 static void send_response(connection_t *c, const soap_message_t *request, const soap_param_t *params, int count) {
@@ -186,7 +165,7 @@ static void send_response(connection_t *c, const soap_message_t *request, const 
 
   upnp_buf_init(&buf, MAX_RESULT_SIZE + 4096);
   soap_build_response(&buf, request->service, request->action, params, count);
-  send_buffer(c, STATUS_200, &buf);
+  send_xml(c, STATUS_200, &buf);
 }
 
 static void append_service(upnp_buf_t *buf, const char *prefix, const char *name) {
@@ -223,7 +202,7 @@ static void send_description(connection_t *c) {
   append_service(&buf, prefix, "ContentDirectory");
   append_service(&buf, prefix, "ConnectionManager");
   upnp_buf_append_str(&buf, "</serviceList></device></root>\r\n");
-  send_buffer(c, STATUS_200, &buf);
+  send_xml(c, STATUS_200, &buf);
 }
 
 /* ── ContentDirectory ──────────────────────────────────────────────── */
@@ -233,7 +212,7 @@ static void append_object(upnp_buf_t *buf, const dms_object_t *object, const cha
     didl_container_t container = {.id = object->id,
                                   .parent_id = object->parent_id,
                                   .title = object->title ? object->title : lan_device_name(),
-                                  .child_count = (unsigned int)object->child_count};
+                                  .child_count = object->child_count};
     didl_append_container(buf, &container, filter);
   } else {
     char url[LAN_MEDIA_URL_SIZE];
@@ -293,15 +272,17 @@ static int request_base_url(const connection_t *c, char *out, size_t size) {
 static unsigned int append_children(upnp_buf_t *buf, const dms_object_t *parent, unsigned int start,
                                     unsigned int requested, size_t max_size, const char *base_url, const char *filter) {
   size_t used = escaped_size(buf->data);
+  size_t position = 0;
   unsigned int returned = 0;
+  dms_object_t child;
+
+  while (start > 0 && dms_catalog_next(parent, &position, &child) == 0)
+    start--;
 
   /* 0 requests all of them */
-  while ((requested == 0 || returned < requested) && (size_t)start + returned < parent->child_count) {
+  while ((requested == 0 || returned < requested) && dms_catalog_next(parent, &position, &child) == 0) {
     size_t before = buf->len;
-    dms_object_t child;
 
-    if (dms_catalog_child(parent, (size_t)start + returned, &child) < 0)
-      break;
     append_object(buf, &child, base_url, filter);
     if (buf->failed)
       break;
@@ -358,7 +339,7 @@ static void handle_browse(connection_t *c, const soap_message_t *request) {
   if (metadata) {
     append_object(&didl, &object, base_url, filter);
   } else {
-    total = (unsigned int)object.child_count;
+    total = object.child_count;
     returned = didl.failed ? 0 : append_children(&didl, &object, start, requested, max_size, base_url, filter);
   }
   didl_end(&didl);
@@ -457,7 +438,7 @@ static void handle_control(connection_t *c, dms_service_t service) {
   soap_message_t request;
 
   if (strcasecmp(req->method, "POST") != 0) {
-    send_method_not_allowed(c, "POST");
+    http_send_405(c, "POST");
     return;
   }
   if (!req->body || req->body_len == 0 || req->body_len > MAX_REQUEST_BODY ||
@@ -488,17 +469,27 @@ int dms_match(const char *path, size_t path_len) {
   return enabled && find_route(path, path_len) ? LAN_ROUTE_DEVICE : 0;
 }
 
-void dms_route(connection_t *c, const char *path, size_t path_len) {
-  const route_t *route = find_route(path, path_len);
+static void send_scpd(connection_t *c, const char *scpd) {
+  upnp_buf_t buf;
+
+  upnp_buf_init(&buf, 16384);
+  upnp_buf_append_str(&buf, scpd);
+  send_xml(c, STATUS_200, &buf);
+}
+
+int dms_route(connection_t *c, const char *path, size_t path_len) {
+  const route_t *route = enabled ? find_route(path, path_len) : NULL;
   int is_read = strcasecmp(c->http_req->method, "GET") == 0 || strcasecmp(c->http_req->method, "HEAD") == 0;
+
+  if (!route)
+    return 0;
 
   /* Every URL handed out names this server by its LAN address. Requiring that
    * keeps web pages out that reach it through DNS rebinding. */
-  if (!route || !lan_request_allowed(c)) {
+  if (!lan_request_allowed(c)) {
     logger(LOG_WARN, "DMS: Rejecting a request that does not come directly from the LAN");
-    send_http_headers(c, STATUS_403, NULL, "Content-Length: 0\r\n");
-    connection_queue_output_and_flush(c, NULL, 0);
-    return;
+    http_send_response(c, STATUS_403, NULL, NULL, NULL, 0);
+    return 1;
   }
 
   switch (route->endpoint) {
@@ -506,15 +497,15 @@ void dms_route(connection_t *c, const char *path, size_t path_len) {
     if (is_read)
       send_description(c);
     else
-      send_method_not_allowed(c, "GET, HEAD");
+      http_send_405(c, "GET, HEAD");
     break;
   case ENDPOINT_SCPD:
     if (!is_read)
-      send_method_not_allowed(c, "GET, HEAD");
+      http_send_405(c, "GET, HEAD");
     else if (route->service == DMS_SERVICE_CONTENT_DIRECTORY)
-      send_xml(c, STATUS_200, content_directory_scpd, sizeof(content_directory_scpd) - 1);
+      send_scpd(c, content_directory_scpd);
     else
-      send_xml(c, STATUS_200, connection_manager_scpd, sizeof(connection_manager_scpd) - 1);
+      send_scpd(c, connection_manager_scpd);
     break;
   case ENDPOINT_CONTROL:
     handle_control(c, route->service);
@@ -523,54 +514,42 @@ void dms_route(connection_t *c, const char *path, size_t path_len) {
     dms_events_handle_request(c, route->service);
     break;
   }
+  return 1;
 }
 
 /* ── Lifecycle ─────────────────────────────────────────────────────── */
 
-int dms_init(void) { return dms_events_init(); }
-
-void dms_apply_config(void) {
-  int is_owner = worker_id == LAN_OWNER_WORKER_ID;
-  int has_token = lan_token_required();
-  ssdp_device_t device = {.location_path = DESCRIPTION_PATH,
-                          .types = {DEVICE_TYPE, CONTENT_DIRECTORY_TYPE, CONNECTION_MANAGER_TYPE}};
-  char uuid[LAN_UUID_SIZE] = "";
+void dms_apply_config(int is_owner) {
+  static char uuid[LAN_UUID_SIZE];
+  static const ssdp_device_t device = {.uuid = uuid,
+                                       .location_path = DESCRIPTION_PATH,
+                                       .types = {DEVICE_TYPE, CONTENT_DIRECTORY_TYPE, CONNECTION_MANAGER_TYPE}};
+  int was_enabled = enabled;
+  char new_uuid[LAN_UUID_SIZE];
 
   /* A configured token wins over dlna-dms, which takes effect again without it */
-  enabled = config.dlna_dms && !has_token;
-  if (config.dlna_dms && has_token && is_owner)
-    logger(LOG_WARN, "DMS: Not starting the DLNA media server, because devices cannot send the configured r2h-token");
-
-  if (enabled)
-    lan_device_uuid("dms", uuid);
-  else
-    dms_catalog_cleanup();
+  enabled = config.dlna_dms && !lan_token_required();
   if (!is_owner)
     return;
-
-  if (published_uuid[0] && strcmp(published_uuid, uuid) != 0)
-    ssdp_withdraw(published_uuid);
-  memcpy(published_uuid, uuid, sizeof(published_uuid));
   if (!enabled) {
-    dms_events_clear();
+    if (config.dlna_dms)
+      logger(LOG_WARN, "DMS: Not starting the DLNA media server, because devices cannot send the configured r2h-token");
+    if (was_enabled) {
+      ssdp_publish(NULL);
+      dms_events_clear();
+    }
     return;
   }
-  device.uuid = uuid;
-  if (ssdp_publish(&device) < 0)
-    logger(LOG_ERROR, "DMS: Failed to announce the media server");
+
+  lan_device_uuid("dms", new_uuid);
+  if (strcmp(uuid, new_uuid) != 0) {
+    ssdp_publish(NULL);
+    memcpy(uuid, new_uuid, sizeof(uuid));
+  }
+  ssdp_publish(&device);
 }
 
 void dms_tick(int64_t now) {
   if (enabled)
     dms_events_tick(now);
-  else if (worker_id == LAN_OWNER_WORKER_ID)
-    /* A worker that reloads later may still have accepted a subscription */
-    dms_events_clear();
 }
-
-void dms_worker_stop(void) {
-  dms_events_worker_stop();
-  dms_catalog_cleanup();
-}
-
-void dms_reap_worker(pid_t pid) { dms_events_reap_worker(pid); }

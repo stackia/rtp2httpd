@@ -23,7 +23,7 @@ void dms_events_handle_request(connection_t *c, dms_service_t service);
 /** SystemUpdateID, also used for each container. */
 uint32_t dms_events_update_id(void);
 
-/** Track playlist changes and send notifications. Only acts in worker 0. */
+/** Track playlist changes and send notifications. Only for worker 0. */
 void dms_events_tick(int64_t now);
 
 /** Abort notifications in progress. Subscriptions survive a worker restart. */

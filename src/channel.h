@@ -23,25 +23,28 @@
 /* One live line of a channel */
 typedef struct {
   char id[CHANNEL_ID_LEN + 1]; /* Derived from service_path */
-  char *label;                 /* $label of the URL, NULL if none */
+  uint8_t is_mpegts;           /* 0 if the URL names another container, e.g. .m3u8 or .flv */
+  uint8_t is_external;         /* Comes from the external M3U */
   char *service_path;          /* Name of the service, as in service_t.url */
   char *catchup_path;          /* Registered MPEG-TS catch-up service for this line, or NULL */
-  int is_mpegts;               /* 0 if the URL names another container, e.g. .m3u8 or .flv */
 } channel_source_t;
 
 typedef struct {
-  char id[CHANNEL_ID_LEN + 1];      /* Derived from group and name */
-  char number[CHANNEL_NUMBER_SIZE]; /* "5" or "5.1", unique: tvg-chno or assigned */
+  char id[CHANNEL_ID_LEN + 1];       /* Derived from group and name */
+  char group_id[CHANNEL_ID_LEN + 1]; /* Derived from group, empty if NULL */
+  char number[CHANNEL_NUMBER_SIZE];  /* "5" or "5.1", unique: tvg-chno or assigned */
   char *name;
-  char *group;    /* NULL if none, like all following strings */
-  char *logo;     /* tvg-logo */
-  char *tvg_id;   /* tvg-id */
-  char *tvg_name; /* tvg-name */
+  char *group; /* NULL if none, like logo */
+  char *logo;  /* tvg-logo */
   channel_source_t *sources;
   size_t source_count; /* At least 1 */
 } channel_t;
 
 int channel_url_is_mpegts(const char *url);
+
+/** Hash strings into an ID. b may be NULL. */
+void channel_make_id(const char *a, const char *b, char id[CHANNEL_ID_LEN + 1]);
+
 size_t channel_count(void);
 
 /** Channel in playlist order, or NULL if index is out of range. */
@@ -62,7 +65,7 @@ const channel_source_t *channel_find_source_by_path(const char *service_path, co
 /** First MPEG-TS source of a channel, or NULL if it has none. */
 const channel_source_t *channel_preferred_source(const channel_t *channel);
 
-/** Digest of the index. Changes whenever its content does. */
+/** Digest of the channels as devices see them. 0 if there are none. */
 uint32_t channel_index_revision(void);
 
 /** 0 while the first load of the external M3U is outstanding, 1 otherwise. */
@@ -70,13 +73,11 @@ int channel_index_ready(void);
 
 /* ---------- Maintained by m3u.c ---------- */
 
-/* An M3U entry. Strings may be NULL or empty except for name. */
+/* An M3U entry. Strings may be empty except for name. */
 typedef struct {
   const char *name;
   const char *group;
   const char *logo;
-  const char *tvg_id;
-  const char *tvg_name;
   const char *tvg_chno;
   const char *catchup_path;
 } channel_entry_t;
@@ -84,8 +85,7 @@ typedef struct {
 typedef struct channel_index_s channel_index_t;
 
 /** Add a source, creating the channel of the entry or merging into it. */
-int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *label, const char *url,
-                      int is_external);
+int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *url, int is_external);
 
 /** Assign numbers and update the revision after entries were added. */
 void channel_index_commit(void);
@@ -98,11 +98,12 @@ void channel_index_clear_external(void);
 /** Record that the external M3U was loaded, or that the attempt failed. */
 void channel_index_set_external_loaded(void);
 
-/** Copy the index, NULL on allocation failure. */
-channel_index_t *channel_index_snapshot(void);
-void channel_index_snapshot_free(channel_index_t *snapshot);
+/** Keep the index beyond channel_index_clear(), which then starts a new one. It
+ * must not be added to in between. NULL if it is empty. */
+channel_index_t *channel_index_retain(void);
+void channel_index_release(channel_index_t *index);
 
-/** Replace the index with a snapshot, taking ownership of it. */
-void channel_index_restore(channel_index_t *snapshot);
+/** Replace the index with a retained one, taking over the reference. */
+void channel_index_restore(channel_index_t *index);
 
 #endif /* __CHANNEL_H__ */

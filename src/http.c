@@ -99,6 +99,22 @@ int http_send_body(connection_t *c, const uint8_t *body, size_t body_len) {
   return connection_queue_output_and_flush(c, body_len ? body : NULL, body_len);
 }
 
+void http_send_response(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,
+                        const char *body, size_t body_len) {
+  char headers[1024];
+
+  snprintf(headers, sizeof(headers), "Content-Length: %zu\r\n%s", body_len, extra_headers ? extra_headers : "");
+  send_http_headers(c, status, content_type, headers);
+  http_send_body(c, (const uint8_t *)body, body_len);
+}
+
+void http_send_405(connection_t *c, const char *allow) {
+  char headers[128];
+
+  snprintf(headers, sizeof(headers), "Allow: %s\r\n", allow);
+  http_send_response(c, STATUS_405, NULL, headers, NULL, 0);
+}
+
 int http_send_file_body(connection_t *c, int file_fd, size_t file_size) {
   int dup_fd;
 

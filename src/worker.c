@@ -112,8 +112,6 @@ int worker_add_fd(int fd, uint32_t events, worker_fd_handler_t handler, void *us
   return 0;
 }
 
-int worker_mod_fd(int fd, uint32_t events) { return worker_epfd >= 0 ? poller_mod(worker_epfd, fd, events) : -1; }
-
 void worker_remove_fd(int fd) {
   fd_handler_t key = {.fd = fd};
 
@@ -121,18 +119,12 @@ void worker_remove_fd(int fd) {
     poller_del(worker_epfd, fd);
 }
 
-/* @return 1 if the descriptor has a handler, 0 otherwise */
-static int dispatch_fd_handler(int fd, uint32_t events) {
+static void dispatch_fd_handler(int fd, uint32_t events) {
   fd_handler_t key = {.fd = fd};
   const fd_handler_t *entry = fd_handlers ? hashmap_get(fd_handlers, &key) : NULL;
-  fd_handler_t handler;
 
-  if (!entry)
-    return 0;
-  /* The callback may modify the map */
-  handler = *entry;
-  handler.handler(fd, events, handler.user_data);
-  return 1;
+  if (entry)
+    entry->handler(fd, events, entry->user_data);
 }
 
 /**
@@ -593,7 +585,7 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
   worker_install_sighup_handler();
 
   worker_epfd = epfd;
-  lan_services_worker_start();
+  lan_services_apply_config();
 
   int64_t last_tick = get_time_ms();
 
@@ -615,7 +607,7 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
       if (config_reload(NULL) != 0)
         logger(LOG_ERROR, "Configuration reload failed, keeping old config");
       else
-        lan_services_reload();
+        lan_services_apply_config();
       access_log_reopen();
     }
 
@@ -638,12 +630,11 @@ int worker_run_event_loop(int *listen_sockets, int num_sockets, int notif_fd) {
         continue;
       }
 
-      if (dispatch_fd_handler(fd, events[e].events))
-        continue;
-
       connection_t *c = fdmap_get(fd);
-      if (!c)
+      if (!c) {
+        dispatch_fd_handler(fd, events[e].events);
         continue;
+      }
       if (fd == c->fd)
         handle_client_event(c, events[e].events);
       else
