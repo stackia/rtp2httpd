@@ -71,6 +71,11 @@ set(COMMON_SOURCES
   src/lan_media.c
   src/lan_services.c
   src/hdhomerun.c
+  src/ssdp.c
+  src/upnp_xml.c
+  src/upnp_soap.c
+  src/upnp_didl.c
+  src/upnp_url.c
   src/epg.c
   src/embedded_web.c
   src/utils.c

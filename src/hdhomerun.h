@@ -15,7 +15,8 @@
  * token, stays valid across restarts, and opens only live channels and the EPG.
  *
  * With hdhomerun-discovery the native protocol on UDP port 65001 is answered
- * too. This is not SSDP and independent of DLNA.
+ * too, and the device is announced through SSDP without a device type. It is
+ * separate from the DLNA media server, which has its own UUID and paths.
  */
 
 /** Classify a request path. @return Bitmask of LAN_ROUTE_*, see lan_services.h */
@@ -24,7 +25,7 @@ int hdhomerun_match(const char *path, size_t path_len);
 /** Serve a path for which hdhomerun_match() returned non-zero. */
 void hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr);
 
-/** Open or close the discovery socket to match the configuration. */
+/** Start or stop discovery to match the configuration. */
 void hdhomerun_discovery_update(void);
 
 /** Retry a discovery socket that could not be opened. */

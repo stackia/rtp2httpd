@@ -275,7 +275,7 @@ void lan_device_hash(const char *role, uint8_t out[16]) {
   }
 
   md5Init(&ctx);
-  md5Update(&ctx, (uint8_t *)(uintptr_t) "rtp2httpd-device", sizeof("rtp2httpd-device"));
+  md5Update(&ctx, (uint8_t *)(uintptr_t)"rtp2httpd-device", sizeof("rtp2httpd-device"));
   md5Update(&ctx, (uint8_t *)(uintptr_t)role, strlen(role) + 1);
   md5Update(&ctx, (uint8_t *)seed, strlen(seed));
   md5Finalize(&ctx);

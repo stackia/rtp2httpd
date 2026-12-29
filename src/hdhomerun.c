@@ -7,13 +7,14 @@
 #include "lan_services.h"
 #include "poller.h"
 #include "rtp2httpd.h"
+#include "ssdp.h"
+#include "upnp_xml.h"
 #include "utils.h"
 #include "vendor/md5/md5.h"
 #include "worker.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,8 @@
 #define HDHR_FIRMWARE_NAME "hdhomeruntc_atsc"
 #define HDHR_FIRMWARE_VERSION "20150826"
 #define HDHR_DEVICE_ID_PREFIX 0x105u
+
+#define MAX_RESPONSE_SIZE (16 * 1024 * 1024)
 
 #define KEY_PREFIX "hdhomerun/"
 #define KEY_LEN 32
@@ -52,6 +55,7 @@
 
 static int discovery_fd = -1;
 static int64_t discovery_retry_at = 0;
+static char published_uuid[LAN_UUID_SIZE]; /* Announced through SSDP, empty if none */
 
 /* ---------- Identity ---------- */
 
@@ -100,94 +104,35 @@ static const char *access_key(void) {
 
 /* ---------- Response text ---------- */
 
-typedef struct {
-  char *data;
-  size_t len;
-  size_t size;
-  int failed;
-} text_t;
+/* Append a member with a string value, followed by a comma */
+static void append_json_field(upnp_buf_t *buf, const char *name, const char *value) {
+  char *escaped = json_escape_string(value);
 
-static void text_reserve(text_t *text, size_t extra) {
-  size_t size = text->size ? text->size : 1024;
-  char *data;
-
-  if (text->failed || text->len + extra + 1 <= text->size)
-    return;
-  while (size < text->len + extra + 1)
-    size *= 2;
-  data = realloc(text->data, size);
-  if (!data) {
-    text->failed = 1;
-    return;
-  }
-  text->data = data;
-  text->size = size;
+  if (escaped)
+    upnp_buf_appendf(buf, "\"%s\":\"%s\",", name, escaped);
+  else
+    buf->failed = 1;
+  free(escaped);
 }
 
-static void text_append(text_t *text, const char *value) {
-  size_t len = strlen(value);
-
-  text_reserve(text, len);
-  if (text->failed)
-    return;
-  memcpy(text->data + text->len, value, len + 1);
-  text->len += len;
-}
-
-/* Append a quoted JSON string */
-static void text_append_json(text_t *text, const char *value) {
-  text_append(text, "\"");
-  for (; *value; value++) {
-    unsigned char ch = (unsigned char)*value;
-    char escaped[8];
-    if (ch == '"' || ch == '\\')
-      snprintf(escaped, sizeof(escaped), "\\%c", ch);
-    else if (ch < 0x20 || ch == 0x7F)
-      snprintf(escaped, sizeof(escaped), "\\u%04x", ch);
-    else
-      snprintf(escaped, sizeof(escaped), "%c", ch);
-    text_append(text, escaped);
-  }
-  text_append(text, "\"");
-}
-
-static void text_append_json_field(text_t *text, const char *name, const char *value) {
-  text_append_json(text, name);
-  text_append(text, ":");
-  text_append_json(text, value);
-  text_append(text, ",");
-}
-
-static void text_append_xml(text_t *text, const char *tag, const char *value) {
-  text_append(text, "<");
-  text_append(text, tag);
-  text_append(text, ">");
-  for (; *value; value++) {
-    char plain[2] = {*value, '\0'};
-    /* XML 1.0 has no representation for control characters */
-    text_append(text, *value == '&'                                 ? "&amp;"
-                      : *value == '<'                               ? "&lt;"
-                      : *value == '>'                               ? "&gt;"
-                      : (unsigned char)*value < 0x20 ? " "
-                                                                    : plain);
-  }
-  text_append(text, "</");
-  text_append(text, tag);
-  text_append(text, ">");
+static void append_xml_element(upnp_buf_t *buf, const char *tag, const char *value) {
+  upnp_buf_appendf(buf, "<%s>", tag);
+  upnp_buf_append_xml(buf, value);
+  upnp_buf_appendf(buf, "</%s>", tag);
 }
 
 /* Send the text and release it */
-static void send_text(connection_t *c, text_t *text, const char *content_type) {
+static void send_text(connection_t *c, upnp_buf_t *buf, const char *content_type) {
   char headers[64];
 
-  if (text->failed) {
+  if (buf->failed) {
     http_send_500(c);
   } else {
-    snprintf(headers, sizeof(headers), "Content-Length: %zu\r\nCache-Control: no-cache\r\n", text->len);
+    snprintf(headers, sizeof(headers), "Content-Length: %zu\r\nCache-Control: no-cache\r\n", buf->len);
     send_http_headers(c, STATUS_200, content_type, headers);
-    http_send_body(c, (const uint8_t *)text->data, text->len);
+    http_send_body(c, (const uint8_t *)buf->data, buf->len);
   }
-  free(text->data);
+  upnp_buf_free(buf);
 }
 
 /* ---------- HTTP API ---------- */
@@ -210,28 +155,29 @@ static int request_base_url(const connection_t *c, char *out, size_t out_size) {
 }
 
 static void send_discover(connection_t *c, const char *base) {
-  text_t text = {0};
+  upnp_buf_t text;
   char value[1100];
 
-  text_append(&text, "{");
-  text_append_json_field(&text, "FriendlyName", lan_device_name());
-  text_append_json_field(&text, "Manufacturer", HDHR_MANUFACTURER);
-  text_append_json_field(&text, "ModelNumber", HDHR_MODEL);
-  text_append_json_field(&text, "FirmwareName", HDHR_FIRMWARE_NAME);
-  text_append_json_field(&text, "FirmwareVersion", HDHR_FIRMWARE_VERSION);
+  upnp_buf_init(&text, MAX_RESPONSE_SIZE);
+  upnp_buf_append_str(&text, "{");
+  append_json_field(&text, "FriendlyName", lan_device_name());
+  append_json_field(&text, "Manufacturer", HDHR_MANUFACTURER);
+  append_json_field(&text, "ModelNumber", HDHR_MODEL);
+  append_json_field(&text, "FirmwareName", HDHR_FIRMWARE_NAME);
+  append_json_field(&text, "FirmwareVersion", HDHR_FIRMWARE_VERSION);
   snprintf(value, sizeof(value), "%08X", (unsigned)device_id());
-  text_append_json_field(&text, "DeviceID", value);
-  text_append_json_field(&text, "DeviceAuth", "");
-  text_append_json_field(&text, "BaseURL", base);
+  append_json_field(&text, "DeviceID", value);
+  append_json_field(&text, "DeviceAuth", "");
+  append_json_field(&text, "BaseURL", base);
   snprintf(value, sizeof(value), "%s/lineup.json", base);
-  text_append_json_field(&text, "LineupURL", value);
+  append_json_field(&text, "LineupURL", value);
   snprintf(value, sizeof(value), "\"TunerCount\":%d}", config.maxclients);
-  text_append(&text, value);
+  upnp_buf_append_str(&text, value);
   send_text(c, &text, "application/json");
 }
 
 static void send_lineup(connection_t *c, const char *base) {
-  text_t text = {0};
+  upnp_buf_t text;
   int first = 1;
 
   /* An empty lineup would make the client drop its channels */
@@ -240,34 +186,36 @@ static void send_lineup(connection_t *c, const char *base) {
     return;
   }
 
-  text_append(&text, "[");
+  upnp_buf_init(&text, MAX_RESPONSE_SIZE);
+  upnp_buf_append_str(&text, "[");
   for (size_t i = 0; i < channel_count(); i++) {
     const channel_t *channel = channel_at(i);
     char url[1100];
 
     if (!channel_preferred_source(channel))
       continue;
-    text_append(&text, first ? "{" : ",{");
+    upnp_buf_append_str(&text, first ? "{" : ",{");
     first = 0;
-    text_append_json_field(&text, "GuideNumber", channel->number);
-    text_append_json_field(&text, "GuideName", channel->name);
+    append_json_field(&text, "GuideNumber", channel->number);
+    append_json_field(&text, "GuideName", channel->name);
     /* The ID survives renumbering, unlike auto/v<number> */
     snprintf(url, sizeof(url), "%s/live/%s.ts", base, channel->id);
-    text_append(&text, "\"URL\":");
-    text_append_json(&text, url);
-    text_append(&text, "}");
+    append_json_field(&text, "URL", url);
+    upnp_buf_truncate(&text, text.len - 1);
+    upnp_buf_append_str(&text, "}");
   }
-  text_append(&text, "]");
+  upnp_buf_append_str(&text, "]");
   send_text(c, &text, "application/json");
 }
 
 /* The lineup always reflects the playlist, so there is nothing to scan. Only
  * the first load of an external M3U is reported as a scan in progress. */
 static void send_lineup_status(connection_t *c) {
-  text_t text = {0};
+  upnp_buf_t text;
 
-  text_append(&text, channel_index_ready() ? "{\"ScanInProgress\":0," : "{\"ScanInProgress\":1,");
-  text_append(&text, "\"ScanPossible\":1,\"Source\":\"Cable\",\"SourceList\":[\"Cable\"]}");
+  upnp_buf_init(&text, MAX_RESPONSE_SIZE);
+  upnp_buf_append_str(&text, channel_index_ready() ? "{\"ScanInProgress\":0," : "{\"ScanInProgress\":1,");
+  upnp_buf_append_str(&text, "\"ScanPossible\":1,\"Source\":\"Cable\",\"SourceList\":[\"Cable\"]}");
   send_text(c, &text, "application/json");
 }
 
@@ -289,25 +237,26 @@ static void handle_scan(connection_t *c, const char *query) {
 }
 
 static void send_device_xml(connection_t *c, const char *base) {
-  text_t text = {0};
+  upnp_buf_t text;
   char uuid[LAN_UUID_SIZE];
   char value[64];
 
-  text_append(&text, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                     "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
-                     "<specVersion><major>1</major><minor>0</minor></specVersion>");
-  text_append_xml(&text, "URLBase", base);
-  text_append(&text, "<device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>");
-  text_append_xml(&text, "friendlyName", lan_device_name());
-  text_append_xml(&text, "manufacturer", HDHR_MANUFACTURER);
-  text_append_xml(&text, "modelName", HDHR_MODEL);
-  text_append_xml(&text, "modelNumber", HDHR_MODEL);
+  upnp_buf_init(&text, MAX_RESPONSE_SIZE);
+  upnp_buf_append_str(&text, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                             "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
+                             "<specVersion><major>1</major><minor>0</minor></specVersion>");
+  append_xml_element(&text, "URLBase", base);
+  upnp_buf_append_str(&text, "<device><deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>");
+  append_xml_element(&text, "friendlyName", lan_device_name());
+  append_xml_element(&text, "manufacturer", HDHR_MANUFACTURER);
+  append_xml_element(&text, "modelName", HDHR_MODEL);
+  append_xml_element(&text, "modelNumber", HDHR_MODEL);
   snprintf(value, sizeof(value), "%08X", (unsigned)device_id());
-  text_append_xml(&text, "serialNumber", value);
+  append_xml_element(&text, "serialNumber", value);
   lan_device_uuid("hdhomerun", uuid);
   snprintf(value, sizeof(value), "uuid:%s", uuid);
-  text_append_xml(&text, "UDN", value);
-  text_append(&text, "</device></root>\n");
+  append_xml_element(&text, "UDN", value);
+  upnp_buf_append_str(&text, "</device></root>\n");
   send_text(c, &text, "application/xml");
 }
 
@@ -542,6 +491,14 @@ static void handle_discovery(int fd, uint32_t events, void *user_data) {
   }
 }
 
+static uint16_t discovery_port(void) {
+  /* Lets tests run isolated from each other and from real devices */
+  const char *override = getenv("RTP2HTTPD_HDHOMERUN_PORT");
+  int value = override ? atoi(override) : 0;
+
+  return value > 0 && value <= 65535 ? (uint16_t)value : DISCOVERY_PORT;
+}
+
 static int open_discovery_socket(void) {
   struct sockaddr_in addr;
   const int on = 1;
@@ -558,7 +515,7 @@ static int open_discovery_socket(void) {
   memset(&addr, 0, sizeof(addr));
   addr.sin_family = AF_INET;
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
-  addr.sin_port = htons(DISCOVERY_PORT);
+  addr.sin_port = htons(discovery_port());
   if (connection_set_nonblocking(fd) < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
       worker_add_fd(fd, POLLER_IN | POLLER_LEVEL, handle_discovery, NULL) < 0) {
     int saved_errno = errno;
@@ -569,7 +526,7 @@ static int open_discovery_socket(void) {
   return fd;
 }
 
-void hdhomerun_discovery_stop(void) {
+static void close_discovery_socket(void) {
   if (discovery_fd < 0)
     return;
   worker_remove_fd(discovery_fd);
@@ -577,30 +534,52 @@ void hdhomerun_discovery_stop(void) {
   discovery_fd = -1;
 }
 
+/* Plex also looks for tuners through SSDP. No device type is announced, so that
+ * DLNA players do not take the tuner for a media server. */
+static void update_ssdp(int wanted) {
+  char uuid[LAN_UUID_SIZE] = "";
+
+  if (wanted)
+    lan_device_uuid("hdhomerun", uuid);
+  if (published_uuid[0] && strcmp(published_uuid, uuid) != 0)
+    ssdp_withdraw(published_uuid);
+  if (wanted)
+    ssdp_publish(&(ssdp_device_t){.uuid = uuid, .location_path = "device.xml"});
+  memcpy(published_uuid, uuid, sizeof(published_uuid));
+}
+
+void hdhomerun_discovery_stop(void) {
+  close_discovery_socket();
+  update_ssdp(0);
+}
+
 void hdhomerun_discovery_update(void) {
-  int wanted = worker_id == LAN_OWNER_WORKER_ID && config.hdhomerun && config.hdhomerun_discovery;
+  if (worker_id != LAN_OWNER_WORKER_ID)
+    return;
 
   discovery_retry_at = 0;
-  if (wanted && token_required()) {
-    /* Announcing the key would hand it to everyone in the LAN */
-    logger(LOG_WARN, "HDHomeRun discovery is unavailable while r2h-token is set, add the device manually");
-    wanted = 0;
-  }
-  if (!wanted) {
+  if (!config.hdhomerun || !config.hdhomerun_discovery) {
     hdhomerun_discovery_stop();
     return;
   }
+  if (token_required()) {
+    /* Announcing the key would hand it to everyone in the LAN */
+    logger(LOG_WARN, "HDHomeRun discovery is unavailable while r2h-token is set, add the device manually");
+    hdhomerun_discovery_stop();
+    return;
+  }
+
+  update_ssdp(1);
   if (discovery_fd >= 0)
     return;
-
   discovery_fd = open_discovery_socket();
   if (discovery_fd < 0) {
-    logger(LOG_WARN, "HDHomeRun: cannot listen for discovery on UDP port %d: %s, retrying", DISCOVERY_PORT,
+    logger(LOG_WARN, "HDHomeRun: cannot listen for discovery on UDP port %d: %s, retrying", discovery_port(),
            strerror(errno));
     discovery_retry_at = get_time_ms() + DISCOVERY_RETRY_MS;
     return;
   }
-  logger(LOG_INFO, "HDHomeRun: answering discovery on UDP port %d as device %08X", DISCOVERY_PORT,
+  logger(LOG_INFO, "HDHomeRun: answering discovery on UDP port %d as device %08X", discovery_port(),
          (unsigned)device_id());
 }
 
