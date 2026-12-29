@@ -58,7 +58,7 @@ features:
       </div>
       <aside class="demo-callout">
         <span class="demo-callout__label">提示</span>
-        <p>快速换台需要搭配使用针对 IPTV 优化的播放器，例如 <a href="https://github.com/mytv-android/mytv-android" target="_blank" rel="noreferrer">mytv-android</a> / <a href="https://tivimate.com" target="_blank" rel="noreferrer">TiviMate</a> / <a href="https://apps.apple.com/us/app/cloud-stream-iptv-player/id1138002135" target="_blank" rel="noreferrer">Cloud Stream</a> / 内置 Web 播放器等。视频中的播放器是 mytv-android。</p>
+        <p>快速换台需要搭配使用针对 IPTV 优化的播放器，例如 <a href="https://github.com/mytv-android/mytv-android" target="_blank" rel="noreferrer">mytv-android</a> / <a href="https://tivimate.com" target="_blank" rel="noreferrer">TiviMate</a> / <a href="https://apps.apple.com/cn/app/aptv/id1630403500" target="_blank" rel="noreferrer">APTV</a> / 内置 Web 播放器等。视频中的播放器是 mytv-android。</p>
         <p>一些常见的万能播放器（如 PotPlayer / IINA）没有针对起播速度做优化，不会有明显效果。</p>
       </aside>
     </article>
