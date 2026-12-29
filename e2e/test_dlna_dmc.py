@@ -52,6 +52,7 @@ def cast(r2h_binary, sender):
         def __init__(self) -> None:
             self.ssdp_port = find_free_udp_port()
             self.port = find_free_port()
+            self.prefix = ""
             self.r2h: R2HProcess | None = None
 
         def config(self, *global_lines: str, enabled: bool | None = True) -> str:
@@ -107,7 +108,7 @@ def cast(r2h_binary, sender):
             return tv
 
         def list(self, headers: dict | None = None) -> dict:
-            status, _, body = http_get("127.0.0.1", self.port, API, headers=headers)
+            status, _, body = http_get("127.0.0.1", self.port, self.prefix + API, headers=headers)
             assert status == 200, body
             return json.loads(body)
 
@@ -117,7 +118,7 @@ def cast(r2h_binary, sender):
                 "127.0.0.1",
                 self.port,
                 "POST",
-                f"{API}/{name}",
+                f"{self.prefix}{API}/{name}",
                 headers={**COMMAND_HEADERS, **(headers or {})},
                 body=body,
             )
@@ -539,6 +540,18 @@ class TestAccess:
             assert cast.post(name, **params) == (status, {"success": False, "error": error}), (name, params)
         time.sleep(0.3)
         assert tv.actions == []
+
+    def test_hostname_and_path_prefix(self, cast):
+        """The renderer addresses the server by IP, which the hostname check has to let through."""
+        tv = cast.tv()
+        cast.prefix = "/iptv"
+        cast.start("hostname = tv.example", "app-path-prefix = /iptv")
+        host = {"Host": "tv.example"}
+        assert http_get("127.0.0.1", cast.port, f"/iptv{API}", headers={"Host": "evil.example"})[0] == 400
+        cast.play(cast.wait_device(host), headers=host)
+        cast.wait_state("playing", headers=host)
+        assert urlsplit(tv.uri).path.startswith("/iptv/live/")
+        assert tv.play_status == 200
 
     def test_custom_player_path(self, cast):
         cast.start("player-page-path = /tv/watch")
