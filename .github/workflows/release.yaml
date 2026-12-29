@@ -176,8 +176,20 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name }}
 
+      - name: Check out the OpenWrt SDK action
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: openwrt/gh-action-sdk
+          ref: 7fc2640243284ecc44f4a9c3f749a61746ee02cb # v11
+          path: .openwrt-sdk
+          persist-credentials: false
+
+      # Older SDK images point to a private origin. v11 doesn't forward FILE_HOST to docker run.
+      - name: Use the public OpenWrt CDN for SDK downloads
+        run: echo 'ENV FILE_HOST=https://downloads.cdn.openwrt.org' >> .openwrt-sdk/Dockerfile
+
       - name: Build
-        uses: openwrt/gh-action-sdk@v11
+        uses: ./.openwrt-sdk
         env:
           ARCH: ${{ matrix.arch }}-${{ matrix.sdk }}
           NO_SHFMT_CHECK: true
