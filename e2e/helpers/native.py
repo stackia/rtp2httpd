@@ -29,11 +29,9 @@ def run_native_test(tmp_path: Path, name: str, sources: list[str]) -> None:
             str(executable),
         ],
         check=True,
-        capture_output=True,
-        text=True,
         timeout=30,
     )
-    subprocess.run([str(executable)], check=True, capture_output=True, text=True, timeout=10)
+    subprocess.run([str(executable)], check=True, timeout=10)
 
 
 def build_preload_env(tmp_path: Path, name: str) -> dict[str, str]:
