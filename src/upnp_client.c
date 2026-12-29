@@ -169,7 +169,7 @@ static int send_output(upnp_request_t *request) {
     if (sent < 0) {
       if (errno == EINTR)
         continue;
-      return errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOTCONN ? 0 : -1;
+      return errno == EAGAIN || errno == ENOTCONN ? 0 : -1;
     }
     request->output_sent += (size_t)sent;
   }
@@ -203,7 +203,7 @@ static void request_progress(int fd, uint32_t events, void *user_data) {
     if (received < 0) {
       if (errno == EINTR)
         continue;
-      if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOTCONN) && !send_failed)
+      if ((errno == EAGAIN || errno == ENOTCONN) && !send_failed)
         return;
       request_finish(request, UPNP_RESULT_INVALID);
       return;
