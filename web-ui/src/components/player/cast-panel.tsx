@@ -118,6 +118,15 @@ export function CastPanel({
               {t(stateKey)}
             </div>
           </div>
+          <button
+            type="button"
+            className={ICON_BUTTON_CLASS}
+            title={t("nextChannel")}
+            disabled={isRestoring}
+            onClick={() => onChannelNavigate("next")}
+          >
+            <ChevronRight className="h-6 w-6" aria-hidden="true" />
+          </button>
         </div>
 
         {errorCode && (
@@ -170,9 +179,6 @@ export function CastPanel({
           >
             <Smartphone className="h-4 w-4" aria-hidden="true" />
             {t("castPlayHere")}
-          </button>
-          <button type="button" className={ICON_BUTTON_CLASS} title={t("castChangeDevice")} onClick={cast.openPicker}>
-            <CastIcon className="h-5 w-5" aria-hidden="true" />
           </button>
         </div>
       </div>

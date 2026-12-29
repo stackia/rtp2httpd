@@ -51,7 +51,7 @@ export function CastPicker({ cast, locale }: CastPickerProps) {
         aria-modal="true"
         aria-label={t("castPickDevice")}
         tabIndex={-1}
-        className="player-performance-panel-background player-performance-effect player-performance-gradient relative flex max-h-[80%] w-full max-w-md flex-col rounded-t-3xl border border-blue-900/12 bg-[linear-gradient(145deg,rgba(255,255,255,0.98),rgba(238,242,255,0.97))] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-foreground shadow-[0_20px_55px_rgba(30,64,175,0.18)] outline-none dark:border-blue-100/15 dark:bg-[linear-gradient(145deg,rgba(7,20,43,0.98),rgba(26,24,72,0.97))] dark:shadow-[0_22px_60px_rgba(1,7,24,0.62)] split:rounded-3xl split:p-0"
+        className="player-performance-panel-background player-performance-effect player-performance-gradient relative flex max-h-[80%] w-full max-w-md flex-col rounded-t-3xl border border-blue-900/12 bg-[linear-gradient(145deg,rgba(255,255,255,0.98),rgba(238,242,255,0.97))] pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-foreground shadow-[0_20px_55px_rgba(30,64,175,0.18)] outline-none! dark:border-blue-100/15 dark:bg-[linear-gradient(145deg,rgba(7,20,43,0.98),rgba(26,24,72,0.97))] dark:shadow-[0_22px_60px_rgba(1,7,24,0.62)] split:rounded-3xl split:p-0"
       >
         <div className="flex shrink-0 items-center gap-1 pt-3 pr-3 pb-1 pl-5">
           <h2 className="min-w-0 flex-1 truncate font-semibold text-base">{t("castPickDevice")}</h2>
