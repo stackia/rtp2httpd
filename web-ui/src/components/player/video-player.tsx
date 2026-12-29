@@ -25,7 +25,7 @@ import {
 } from "../../lib/document-picture-in-picture";
 import { isEditableKeyboardTarget } from "../../lib/keyboard";
 import type { Locale } from "../../lib/locale";
-import { buildCatchupSegments } from "../../lib/m3u-parser";
+import { buildCatchupSegments, normalizeChannelNumber } from "../../lib/m3u-parser";
 import { getDesktopOS, isVolumeControlSupported, usesNativeVideoFullscreen } from "../../lib/platform";
 import { getMuted, getVolume, saveMuted, saveVolume } from "../../lib/player-storage";
 import { createProgramTimeline, programPositionToWallClock } from "../../lib/program-timeline";
@@ -81,7 +81,8 @@ interface VideoPlayerProps {
   streamStartTime: Date;
   /** Media clock fed from the active backend's position and published to the controls. */
   clock: PlaybackClock;
-  onChannelNavigate?: (target: "prev" | "next" | number) => void;
+  onChannelNavigate?: (target: "prev" | "next") => void;
+  onChannelNumberInput?: (channelNumber: string) => void;
   /** Neighbours of the current channel, used to preview the target of a swipe-to-zap gesture. */
   prevChannel?: Channel | null;
   nextChannel?: Channel | null;
@@ -274,6 +275,7 @@ function VideoPlayerComponent({
   streamStartTime,
   clock,
   onChannelNavigate,
+  onChannelNumberInput,
   prevChannel = null,
   nextChannel = null,
   showSidebar = true,
@@ -1454,6 +1456,11 @@ function VideoPlayerComponent({
     player.setMuted(!state.muted);
   });
 
+  const submitChannelNumber = (input: string) => {
+    const channelNumber = normalizeChannelNumber(input.replace(/\.$/, ""));
+    if (channelNumber) onChannelNumberInput?.(channelNumber);
+  };
+
   const handleKeyDown = useEffectEvent((e: KeyboardEvent) => {
     const eventDocument = getEventDocument(e);
     if (isEditableKeyboardTarget(e.target)) {
@@ -1461,8 +1468,10 @@ function VideoPlayerComponent({
     }
 
     const isNumberKey = /^[0-9]$/.test(e.key);
+    // Sub-channel separator, as in "5.1"
+    const isSeparatorKey = (e.key === "." || e.key === "-") && /^[0-9]+$/.test(digitBuffer);
 
-    if (isNumberKey) {
+    if (isNumberKey || isSeparatorKey) {
       e.preventDefault();
       showControlsImmediately();
 
@@ -1470,9 +1479,9 @@ function VideoPlayerComponent({
         window.clearTimeout(digitTimeoutRef.current);
       }
 
-      const newBuffer = digitBuffer + e.key;
+      const newBuffer = digitBuffer + (isSeparatorKey ? "." : e.key);
       digitTimeoutRef.current = window.setTimeout(() => {
-        onChannelNavigate?.(parseInt(newBuffer, 10));
+        submitChannelNumber(newBuffer);
         setDigitBuffer("");
         digitTimeoutRef.current = 0;
       }, 1000);
@@ -1488,7 +1497,7 @@ function VideoPlayerComponent({
             window.clearTimeout(digitTimeoutRef.current);
             digitTimeoutRef.current = 0;
           }
-          onChannelNavigate?.(parseInt(digitBuffer, 10));
+          submitChannelNumber(digitBuffer);
           setDigitBuffer("");
         } else if (isDocumentBodyActive(eventDocument)) {
           e.preventDefault();

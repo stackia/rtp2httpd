@@ -117,6 +117,19 @@ If a source URL has a `$label` suffix, the player extracts it as the source's di
 
 For M3U configuration of source labels, see [M3U Playlist Integration](/en/guide/m3u-integration#source-labels).
 
+## Channel Numbers
+
+The player uses `tvg-chno` from the M3U as the channel number when present. It may look like `5` or `5.1`:
+
+```m3u
+#EXTINF:-1 tvg-chno="5" group-title="CCTV",CCTV-5
+http://192.168.1.1:5140/rtp/239.253.64.124:5140
+```
+
+Channels without a number get the unused integers starting from 1, in playlist order. If several channels have the same `tvg-chno`, the first one keeps it and the others are assigned new numbers. The channel list always follows playlist order and is not re-sorted by channel number.
+
+Enter a channel number with a keyboard or remote control to switch to that channel. For numbers such as `5.1`, use `.` or `-` as the separator.
+
 ## Seamless Channel Switching
 
 The built-in web player enables **seamless channel switching** by default. When you change channels or switch sources, the player preloads the new stream in the background and switches the video once the new stream is ready, reducing black screens and wait time. Combined with [FCC Fast Channel Change](/en/guide/fcc-setup), this delivers a smoother channel switching experience.

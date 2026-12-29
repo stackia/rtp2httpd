@@ -28,7 +28,7 @@ function findChannelByName(channels: Channel[], channelName: string): Channel | 
  * Resolve the deep-link target channel from the page URL hash.
  *
  * Supports `/player#<token>` where token is either:
- * - a channel id (1-based list position shown in the channel list), or
+ * - a channel id (the channel number shown in the channel list), or
  * - a channel name (trimmed, case-insensitive)
  *
  * Id match wins when the token matches both an id and a name. Returns

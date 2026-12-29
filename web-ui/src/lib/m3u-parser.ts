@@ -8,6 +8,16 @@ export { buildCatchupUrl } from "./catchup-url";
 export { CATCHUP_MIN_DURATION_MS, clampCatchupStartTime } from "./catchup-windows";
 
 /**
+ * Accept "5", "005", "5.1" and "5-1", and write them as "5" or "5.1".
+ * Returns undefined for anything else, including channel 0. Same rules as normalize_number() in src/channel.c.
+ */
+export function normalizeChannelNumber(value: string): string | undefined {
+  const match = value.match(/^\s*0*([1-9]\d{0,4})(?:[.-]0*(\d{1,3}))?\s*$/);
+  if (!match) return undefined;
+  return match[2] === undefined ? match[1] : `${match[1]}.${match[2]}`;
+}
+
+/**
  * Parse M3U playlist content
  * @param content - The M3U playlist content
  */
@@ -26,6 +36,7 @@ export function parseM3U(content: string): M3UMetadata {
     groups: string[];
     tvgId?: string;
     tvgName?: string;
+    tvgChno?: string;
     catchup?: string;
     catchupSource?: string;
   } | null = null;
@@ -61,6 +72,7 @@ export function parseM3U(content: string): M3UMetadata {
       // Extract attributes
       const tvgIdMatch = line.match(/tvg-id="([^"]+)"/);
       const tvgNameMatch = line.match(/tvg-name="([^"]+)"/);
+      const tvgChnoMatch = line.match(/tvg-chno="([^"]+)"/);
       const tvgLogoMatch = line.match(/tvg-logo="([^"]+)"/);
       const catchupMatch = line.match(/catchup="([^"]+)"/);
       const catchupSourceMatch = line.match(/catchup-source="([^"]+)"/);
@@ -85,6 +97,7 @@ export function parseM3U(content: string): M3UMetadata {
         groups,
         tvgId: tvgIdMatch?.[1],
         tvgName: tvgNameMatch?.[1],
+        tvgChno: tvgChnoMatch ? normalizeChannelNumber(tvgChnoMatch[1]) : undefined,
         catchup: catchupMatch?.[1] || defaultCatchup,
         catchupSource: resolveCatchupSource(catchupSourceMatch?.[1] || defaultCatchupSource),
       };
@@ -113,12 +126,13 @@ export function parseM3U(content: string): M3UMetadata {
       }
 
       currentChannel = {
-        id: `${channels.length + 1}`,
+        id: "", // Assigned once all sources are merged
         name: currentExtinf.name,
         logo: currentExtinf.logo,
         groups: currentExtinf.groups,
         tvgId: currentExtinf.tvgId,
         tvgName: currentExtinf.tvgName,
+        tvgChno: currentExtinf.tvgChno,
         sources: [source],
       };
       channels.push(currentChannel);
@@ -177,17 +191,40 @@ function mergeChannelSources(channels: Channel[]): Channel[] {
       if (!existing.logo && ch.logo) {
         existing.logo = ch.logo;
       }
+      existing.tvgChno ??= ch.tvgChno;
     } else {
       mergeMap.set(key, { ...ch, groups: [...ch.groups] });
     }
   }
 
   const merged = Array.from(mergeMap.values());
-  merged.forEach((ch, i) => {
-    ch.id = `${i + 1}`;
-  });
+  assignChannelNumbers(merged);
 
   return merged;
+}
+
+/**
+ * `tvg-chno` wins, the first channel keeping a number several ask for. The others get the lowest free integers in
+ * playlist order. Same rules as assign_numbers() in src/channel.c.
+ */
+function assignChannelNumbers(channels: Channel[]): void {
+  const used = new Set<string>();
+  const unnumbered: Channel[] = [];
+
+  for (const channel of channels) {
+    if (channel.tvgChno && !used.has(channel.tvgChno)) {
+      channel.id = channel.tvgChno;
+      used.add(channel.id);
+    } else {
+      unnumbered.push(channel);
+    }
+  }
+
+  let next = 1;
+  for (const channel of unnumbered) {
+    while (used.has(`${next}`)) next++;
+    channel.id = `${next++}`;
+  }
 }
 
 const CATCHUP_SEGMENT_OVERLAP_MS = 1_000;

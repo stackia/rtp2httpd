@@ -422,30 +422,31 @@ function PlayerPage() {
   }, []);
 
   const handleChannelNavigate = useCallback(
-    (target: "prev" | "next" | number) => {
-      if (!metadata?.channels.length) return;
+    (target: "prev" | "next") => {
+      if (!metadata?.channels.length || !currentChannel) return;
+      const currentIndex = metadata.channels.indexOf(currentChannel);
+      let nextIndex = 0;
 
-      if (target === "prev" || target === "next") {
-        if (!currentChannel) return;
-        const currentIndex = metadata.channels.indexOf(currentChannel);
-        let nextIndex = 0;
-
-        if (target === "prev") {
-          // Wrap around to last channel if at first channel
-          nextIndex = currentIndex > 0 ? currentIndex - 1 : metadata.channels.length - 1;
-        } else {
-          // Wrap around to first channel if at last channel
-          nextIndex = currentIndex < metadata.channels.length - 1 ? currentIndex + 1 : 0;
-        }
-        selectChannel(metadata.channels[nextIndex]);
+      if (target === "prev") {
+        // Wrap around to last channel if at first channel
+        nextIndex = currentIndex > 0 ? currentIndex - 1 : metadata.channels.length - 1;
       } else {
-        const channel = metadata.channels[target - 1];
-        if (channel) {
-          selectChannel(channel);
-        }
+        // Wrap around to first channel if at last channel
+        nextIndex = currentIndex < metadata.channels.length - 1 ? currentIndex + 1 : 0;
       }
+      selectChannel(metadata.channels[nextIndex]);
     },
     [metadata, currentChannel, selectChannel],
+  );
+
+  const handleChannelNumberInput = useCallback(
+    (channelNumber: string) => {
+      const channel = metadata?.channels.find((candidate) => candidate.id === channelNumber);
+      if (channel) {
+        selectChannel(channel);
+      }
+    },
+    [metadata, selectChannel],
   );
 
   // Neighbours of the current channel, so the player can preview the target of a
@@ -701,6 +702,7 @@ function PlayerPage() {
                 streamStartTime={streamStartTime}
                 clock={playbackClock}
                 onChannelNavigate={handleChannelNavigate}
+                onChannelNumberInput={handleChannelNumberInput}
                 prevChannel={prevChannel}
                 nextChannel={nextChannel}
                 showSidebar={showSidebar}

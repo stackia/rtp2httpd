@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Source } from "../types/player";
 import { buildCatchupUrl } from "./catchup-url";
 import { planCatchupSegmentWindows } from "./catchup-windows";
-import { buildCatchupSegments, parseM3U } from "./m3u-parser";
+import { buildCatchupSegments, normalizeChannelNumber, parseM3U } from "./m3u-parser";
 
 const NOW = new Date("2026-09-02T12:00:00.000Z");
 const HOURS = 60 * 60 * 1000;
@@ -66,6 +66,74 @@ https://example.com/only
 
     expect(channels).toHaveLength(1);
     expect(channels[0].sources.map((source) => source.url)).toEqual(["/only"]);
+  });
+});
+
+describe("channel numbers", () => {
+  const numbers = (playlist: string) => parseM3U(playlist).channels.map((channel) => [channel.name, channel.id]);
+
+  it("normalizes tvg-chno values", () => {
+    for (const [value, expected] of [
+      ["5", "5"],
+      [" 005 ", "5"],
+      ["5.1", "5.1"],
+      ["7-01", "7.1"],
+      ["5.0", "5.0"],
+      ["99999", "99999"],
+      ["0", undefined],
+      ["100000", undefined],
+      ["5.", undefined],
+      ["5.1.2", undefined],
+      ["abc", undefined],
+    ]) {
+      expect(normalizeChannelNumber(value as string)).toBe(expected);
+    }
+  });
+
+  it("numbers channels by playlist order without tvg-chno", () => {
+    expect(numbers("#EXTM3U\n#EXTINF:-1,A\n/a\n#EXTINF:-1,B\n/b\n")).toEqual([
+      ["A", "1"],
+      ["B", "2"],
+    ]);
+  });
+
+  it("uses tvg-chno and gives the other channels the lowest free integers", () => {
+    expect(
+      numbers(`#EXTM3U
+#EXTINF:-1,Unnumbered
+/a
+#EXTINF:-1 tvg-chno="1",One
+/b
+#EXTINF:-1 tvg-chno="005",Five
+/c
+#EXTINF:-1 tvg-chno="5",Conflict
+/d
+#EXTINF:-1 tvg-chno="5-1",Sub
+/e
+#EXTINF:-1 tvg-chno="abc",Invalid
+/f
+`),
+    ).toEqual([
+      ["Unnumbered", "2"],
+      ["One", "1"],
+      ["Five", "5"],
+      ["Conflict", "3"],
+      ["Sub", "5.1"],
+      ["Invalid", "4"],
+    ]);
+  });
+
+  it("takes the number of a merged channel from the first entry that has a valid one", () => {
+    expect(
+      numbers(`#EXTM3U
+#EXTINF:-1 tvg-chno="abc",A
+/a
+#EXTINF:-1 tvg-chno="8",A
+/b
+#EXTINF:-1 tvg-chno="9",A
+/c
+`),
+    ).toEqual([["A", "8"]]);
   });
 });
 
