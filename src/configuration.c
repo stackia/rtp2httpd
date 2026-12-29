@@ -32,7 +32,14 @@ enum long_option_e {
   OPT_USE_RELATIVE_PATH_IN_M3U,
   OPT_ACCESS_LOG,
   OPT_LOG_FORMAT,
-  OPT_PID_FILE
+  OPT_PID_FILE,
+  OPT_HDHOMERUN,
+  OPT_HDHOMERUN_DISCOVERY,
+  OPT_DLNA_DMS,
+  OPT_DLNA_DMC,
+  OPT_LAN_INTERFACE,
+  OPT_LAN_DEVICE_NAME,
+  OPT_LAN_DEVICE_ID
 };
 
 typedef enum {
@@ -87,6 +94,13 @@ static const option_def_t options[] = {
     {"access-log", OPT_ACCESS_LOG, OPTION_STRING_OR_NULL, FIELD(access_log), 0, NULL, 0, 0},
     {"log-format", OPT_LOG_FORMAT, OPTION_STRING_OR_NULL, FIELD(log_format), 0, DEFAULT_ACCESS_LOG_FORMAT, 0, 0},
     {"pid-file", OPT_PID_FILE, OPTION_STRING_OR_NULL, FIELD(pid_file), 0, NULL, 0, 0},
+    {"hdhomerun", OPT_HDHOMERUN, OPTION_BOOL, FIELD(hdhomerun), 0, "no", 0, 0},
+    {"hdhomerun-discovery", OPT_HDHOMERUN_DISCOVERY, OPTION_BOOL, FIELD(hdhomerun_discovery), 0, "no", 0, 0},
+    {"dlna-dms", OPT_DLNA_DMS, OPTION_BOOL, FIELD(dlna_dms), 0, "no", 0, 0},
+    {"dlna-dmc", OPT_DLNA_DMC, OPTION_BOOL, FIELD(dlna_dmc), 0, "no", 0, 0},
+    {"lan-interface", OPT_LAN_INTERFACE, OPTION_STRING_OR_NULL, FIELD(lan_interface), 0, NULL, 0, 0},
+    {"lan-device-name", OPT_LAN_DEVICE_NAME, OPTION_STRING_OR_NULL, FIELD(lan_device_name), 0, NULL, 0, 0},
+    {"lan-device-id", OPT_LAN_DEVICE_ID, OPTION_STRING_OR_NULL, FIELD(lan_device_id), 0, NULL, 0, 0},
     {"upstream-interface", 'i', OPTION_IFNAME, FIELD(upstream_interface), 0, NULL, 0, 0},
     {"upstream-interface-fcc", 'f', OPTION_IFNAME, FIELD(upstream_interface_fcc), 0, NULL, 0, 0},
     {"upstream-interface-rtsp", 't', OPTION_IFNAME, FIELD(upstream_interface_rtsp), 0, NULL, 0, 0},
@@ -843,6 +857,19 @@ static void usage(FILE *f, char *progname) {
           "(default: disabled)\n"
           "\t-O --cors-allow-origin <origin>  Set Access-Control-Allow-Origin header "
           "(default: disabled)\n"
+          "\t   --hdhomerun         Emulate an HDHomeRun tuner for Plex and similar "
+          "(default: off)\n"
+          "\t   --hdhomerun-discovery  Let clients in the LAN discover the tuner "
+          "(default: off)\n"
+          "\t   --dlna-dms          Offer the channels as a DLNA media server "
+          "(default: off)\n"
+          "\t   --dlna-dmc          Cast from the web player to DLNA renderers "
+          "(default: off)\n"
+          "\t   --lan-interface <name[,name]>  LAN interfaces for discovery and "
+          "casting (default: auto)\n"
+          "\t   --lan-device-name <name>  Name shown in device lists (default: rtp2httpd)\n"
+          "\t   --lan-device-id <text>  Seed of the device identifiers (default: "
+          "derived from the machine)\n"
           "\t   --access-log <path>  Write access logs to this file (default: disabled)\n"
           "\t   --log-format <format>  Access log format (nginx-style $variables)\n",
           prog);
@@ -927,6 +954,13 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"access-log", required_argument, 0, OPT_ACCESS_LOG},
                                     {"log-format", required_argument, 0, OPT_LOG_FORMAT},
                                     {"pid-file", required_argument, 0, OPT_PID_FILE},
+                                    {"hdhomerun", no_argument, 0, OPT_HDHOMERUN},
+                                    {"hdhomerun-discovery", no_argument, 0, OPT_HDHOMERUN_DISCOVERY},
+                                    {"dlna-dms", no_argument, 0, OPT_DLNA_DMS},
+                                    {"dlna-dmc", no_argument, 0, OPT_DLNA_DMC},
+                                    {"lan-interface", required_argument, 0, OPT_LAN_INTERFACE},
+                                    {"lan-device-name", required_argument, 0, OPT_LAN_DEVICE_NAME},
+                                    {"lan-device-id", required_argument, 0, OPT_LAN_DEVICE_ID},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";

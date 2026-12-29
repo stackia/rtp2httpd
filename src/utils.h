@@ -273,4 +273,12 @@ int str_appendf(char *buf, size_t size, size_t *len, const char *format, ...) __
 #define unlikely(x) (x)
 #endif
 
+/**
+ * HMAC-MD5 (RFC 2104). MD5 collisions do not affect its use as a MAC.
+ */
+void hmac_md5(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[16]);
+
+/** Compare two strings in a time that depends only on their lengths. */
+int constant_time_equal(const char *a, const char *b);
+
 #endif /* __UTILS_H__ */

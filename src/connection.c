@@ -3,6 +3,8 @@
 #include "embedded_web.h"
 #include "epg.h"
 #include "http.h"
+#include "lan.h"
+#include "lan_services.h"
 #include "m3u.h"
 #include "platform_compat.h"
 #include "poller.h"
@@ -1114,7 +1116,7 @@ static void build_display_url(const char *decoded_path, const char *query, char 
 /* Register the client and start streaming. Takes ownership of service. */
 static void start_stream(connection_t *c, service_t *service, const char *client_addr, const char *decoded_path,
                          const char *query) {
-  int snapshot = detect_snapshot_request(c, query);
+  int snapshot = c->lan_media ? 0 : detect_snapshot_request(c, query);
 
   if (c->client_addr_len > 0) {
     char display_url[HTTP_URL_BUFFER_SIZE];
@@ -1176,23 +1178,86 @@ static void route_service(connection_t *c, const char *url, const char *path, si
     start_stream(c, service, client_addr, decoded_path, query);
 }
 
+void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr) {
+  service_t *configured = service_hashmap_get(service_path);
+  service_t *service = configured ? service_clone(configured) : NULL;
+
+  if (!service) {
+    http_send_404(c);
+    return;
+  }
+  if (c->http_req->user_agent[0]) {
+    free(service->user_agent);
+    service->user_agent = strdup(c->http_req->user_agent);
+  }
+
+  if (strcasecmp(c->http_req->method, "HEAD") == 0) {
+    stream_metadata_init(&c->stream.metadata, service);
+    stream_send_http_headers(c, "video/mp2t", NULL);
+    connection_queue_output_and_flush(c, NULL, 0);
+    service_free(service);
+    return;
+  }
+  start_stream(c, service, client_addr, service_path, NULL);
+}
+
+/* Copy a URL for logging, masking the tickets and keys in its path */
+static void mask_url(const char *url, char *out, size_t out_size) {
+  const size_t secret_len = 32;
+  size_t used = 0;
+
+  out[0] = '\0';
+  while (*url && used + 1 < out_size) {
+    size_t len = strcspn(url, "/.?");
+    if (strspn(url, "0123456789abcdef") >= secret_len && len == secret_len) {
+      if (str_appendf(out, out_size, &used, "***") < 0)
+        break;
+      url += len;
+    } else if (len > 0) {
+      if (str_appendf(out, out_size, &used, "%.*s", (int)len, url) < 0)
+        break;
+      url += len;
+    }
+    if (*url)
+      str_appendf(out, out_size, &used, "%c", *url++);
+  }
+}
+
 /* Route a complete HTTP request and start the matching handler */
 static void route_request(connection_t *c) {
   http_request_t *req = c->http_req;
   char labelless_url[HTTP_URL_BUFFER_SIZE];
   char url[HTTP_URL_BUFFER_SIZE]; /* Without $label and app path prefix */
   char client_addr[NI_MAXHOST + NI_MAXSERV + 4];
-  int behind_proxy;
+  int behind_proxy = 0;
   int retry_after_sec = 0;
+  int in_prefix;
+  int lan_route = 0;
 
   /* $label is a UI display tag at the end of the URL */
   snprintf(labelless_url, sizeof(labelless_url), "%s", req->url);
   http_strip_url_label(labelless_url);
 
   format_client_addr(c, client_addr, sizeof(client_addr));
-  logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, labelless_url, req->method);
 
-  if (labelless_url[0] != '/' || check_host_header(c, &behind_proxy) < 0) {
+  in_prefix = labelless_url[0] == '/' && strip_app_path_prefix(labelless_url, url, sizeof(url)) == 0;
+  const char *path = in_prefix ? url + 1 : "";
+  const char *query = strchr(path, '?');
+  size_t path_len = query ? (size_t)(query - path) : strlen(path);
+  if (path_len > 0 && path[path_len - 1] == '/')
+    path_len--;
+  lan_route = lan_services_match(path, path_len);
+
+  if (lan_route & LAN_ROUTE_AUTHORIZED) {
+    char masked_url[HTTP_URL_BUFFER_SIZE];
+    mask_url(labelless_url, masked_url, sizeof(masked_url));
+    logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, masked_url, req->method);
+  } else {
+    logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, labelless_url, req->method);
+  }
+
+  if (labelless_url[0] != '/' ||
+      (!((lan_route & LAN_ROUTE_DEVICE) && lan_request_allowed(c)) && check_host_header(c, &behind_proxy) < 0)) {
     http_send_400(c);
     return;
   }
@@ -1209,7 +1274,7 @@ static void route_request(connection_t *c) {
     return;
   }
 
-  if (strip_app_path_prefix(labelless_url, url, sizeof(url)) != 0) {
+  if (!in_prefix) {
     http_send_404(c);
     return;
   }
@@ -1221,12 +1286,6 @@ static void route_request(connection_t *c) {
     return;
   }
 
-  const char *path = url + 1;
-  const char *query = strchr(path, '?');
-  size_t path_len = query ? (size_t)(query - path) : strlen(path);
-  if (path_len > 0 && path[path_len - 1] == '/')
-    path_len--;
-
   /* Static assets do not require the token */
   if (path_has_prefix(path, path_len, "assets/")) {
     char asset_path[HTTP_URL_BUFFER_SIZE];
@@ -1235,7 +1294,7 @@ static void route_request(connection_t *c) {
     return;
   }
 
-  if (config.r2h_token && config.r2h_token[0] != '\0') {
+  if (config.r2h_token && config.r2h_token[0] != '\0' && !(lan_route & LAN_ROUTE_AUTHORIZED)) {
     token_source_t source = validate_r2h_token(c, query, strchr(req->url, '?'));
     if (source == TOKEN_SOURCE_NONE) {
       http_send_401(c);
@@ -1245,7 +1304,7 @@ static void route_request(connection_t *c) {
     c->should_set_r2h_cookie = (source == TOKEN_SOURCE_QUERY);
   }
 
-  if (!route_builtin(c, path, path_len))
+  if (!route_builtin(c, path, path_len) && !lan_services_route(c, path, path_len, query, client_addr))
     route_service(c, url, path, path_len, query, client_addr);
 }
 

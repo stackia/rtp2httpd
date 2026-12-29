@@ -66,6 +66,7 @@ typedef struct connection_s {
   /* r2h-token Set-Cookie flag: set cookie when token was provided via URL
      query */
   int should_set_r2h_cookie;
+  int lan_media; /* 1 for streams requested through lan_media.h URLs */
 } connection_t;
 
 typedef enum {
@@ -103,6 +104,15 @@ void connection_report_queue(connection_t *c);
  * @param c Connection
  */
 void connection_handle_read(connection_t *c);
+
+/**
+ * Serve the live stream of a configured service to a LAN device. The request
+ * cannot alter the service through its query, and HEAD is answered without
+ * contacting the upstream server.
+ * @param service_path Name of the service, as in service_t.url
+ * @param client_addr Client address for status display and access log
+ */
+void connection_serve_live(connection_t *c, const char *service_path, const char *client_addr);
 
 /**
  * Handle write event on client connection

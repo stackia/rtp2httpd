@@ -66,6 +66,10 @@ set(COMMON_SOURCES
   src/buffer_pool.c
   src/send_queue.c
   src/m3u.c
+  src/channel.c
+  src/lan.c
+  src/lan_media.c
+  src/lan_services.c
   src/epg.c
   src/embedded_web.c
   src/utils.c

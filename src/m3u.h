@@ -1,6 +1,7 @@
 #ifndef __M3U_H__
 #define __M3U_H__
 
+#include "channel.h"
 #include <stdint.h>
 #include <stdio.h>
 
@@ -18,6 +19,9 @@ typedef struct {
   /* MD5 of the transformed M3U buffer, recomputed only when the buffer changes */
   uint8_t transformed_m3u_digest[16];
   int transformed_m3u_digest_valid; /* 1 if digest is valid, 0 otherwise */
+
+  /* Channel index belonging to the playlist, only set in snapshots */
+  channel_index_t *channels;
 } m3u_cache_t;
 
 /* Parse M3U content and create services

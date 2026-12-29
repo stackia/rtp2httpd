@@ -6,6 +6,7 @@
 #include "rtp2httpd.h"
 #include "status.h"
 #include "supervisor.h"
+#include "vendor/md5/md5.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <ifaddrs.h>
@@ -680,4 +681,46 @@ char *build_proxy_base_url(const char *host_header, const char *x_forwarded_host
   }
 
   return base_url;
+}
+
+void hmac_md5(const uint8_t *key, size_t key_len, const uint8_t *data, size_t data_len, uint8_t out[16]) {
+  MD5Context ctx;
+  uint8_t block[64] = {0};
+  uint8_t pad[64];
+
+  if (key_len > sizeof(block)) {
+    md5Init(&ctx);
+    md5Update(&ctx, (uint8_t *)(uintptr_t)key, key_len);
+    md5Finalize(&ctx);
+    memcpy(block, ctx.digest, sizeof(ctx.digest));
+  } else {
+    memcpy(block, key, key_len);
+  }
+
+  for (size_t i = 0; i < sizeof(pad); i++)
+    pad[i] = block[i] ^ 0x36;
+  md5Init(&ctx);
+  md5Update(&ctx, pad, sizeof(pad));
+  md5Update(&ctx, (uint8_t *)(uintptr_t)data, data_len);
+  md5Finalize(&ctx);
+  memcpy(out, ctx.digest, 16);
+
+  for (size_t i = 0; i < sizeof(pad); i++)
+    pad[i] = block[i] ^ 0x5c;
+  md5Init(&ctx);
+  md5Update(&ctx, pad, sizeof(pad));
+  md5Update(&ctx, out, 16);
+  md5Finalize(&ctx);
+  memcpy(out, ctx.digest, 16);
+}
+
+int constant_time_equal(const char *a, const char *b) {
+  size_t len = strlen(a);
+  volatile uint8_t diff = 0;
+
+  if (len != strlen(b))
+    return 0;
+  for (size_t i = 0; i < len; i++)
+    diff |= (uint8_t)(a[i] ^ b[i]);
+  return diff == 0;
 }

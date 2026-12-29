@@ -29,7 +29,11 @@ typedef enum {
   STATUS_304,
   STATUS_400,
   STATUS_401,
+  STATUS_403,
   STATUS_404,
+  STATUS_405,
+  STATUS_412,
+  STATUS_415,
   STATUS_429,
   STATUS_500,
   STATUS_503,
@@ -84,6 +88,15 @@ void http_request_cleanup(http_request_t *req);
  * @return 0 = need more data, 1 = request complete, -1 = parse error
  */
 int http_parse_request(char *inbuf, int *in_len, http_request_t *req);
+
+/**
+ * Look up a request header (case-insensitive) that has no field of its own in
+ * http_request_t. Not available once the request was released, i.e. after a
+ * stream started. Host, Connection, X-Forwarded-* and other headers that are
+ * not passed on to upstream servers cannot be found.
+ * @return 0 if found, -1 if absent or longer than the buffer
+ */
+int http_request_get_header(const http_request_t *req, const char *name, char *out, size_t out_size);
 
 /**
  * Send HTTP response headers via connection output buffer

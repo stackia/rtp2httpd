@@ -122,6 +122,15 @@ typedef struct {
   char *rtsp_user_agent;       /* User-Agent header for upstream RTSP requests
                                   (NULL=use default) */
 
+  /* Features for devices in the LAN */
+  int hdhomerun;           /* Emulate an HDHomeRun tuner over HTTP (0=no, 1=yes) */
+  int hdhomerun_discovery; /* Answer discovery requests for the tuner in the LAN (0=no, 1=yes) */
+  int dlna_dms;            /* DLNA media server with the channel list (0=no, 1=yes) */
+  int dlna_dmc;            /* Cast from the web player to DLNA renderers (0=no, 1=yes) */
+  char *lan_interface;     /* Comma-separated LAN interfaces (NULL=auto) */
+  char *lan_device_name;   /* Name in device lists (NULL=default) */
+  char *lan_device_id;     /* Seed of the device identifiers (NULL=derive from the machine) */
+
   /* CORS settings */
   char *cors_allow_origin; /* CORS Access-Control-Allow-Origin value
                               (NULL=disabled) */

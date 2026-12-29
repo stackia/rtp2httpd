@@ -23,7 +23,11 @@ static const char *const status_lines[] = {
     [STATUS_304] = "304 Not Modified",
     [STATUS_400] = "400 Bad Request",
     [STATUS_401] = "401 Unauthorized",
+    [STATUS_403] = "403 Forbidden",
     [STATUS_404] = "404 Not Found",
+    [STATUS_405] = "405 Method Not Allowed",
+    [STATUS_412] = "412 Precondition Failed",
+    [STATUS_415] = "415 Unsupported Media Type",
     [STATUS_429] = "429 Too Many Requests",
     [STATUS_500] = "500 Internal Server Error",
     [STATUS_503] = "503 Service Unavailable",
@@ -472,6 +476,26 @@ static void http_request_append_raw_header(http_request_t *req, const struct phr
 
   str_appendf(req->raw_headers, sizeof(req->raw_headers), &req->raw_headers_len, "%.*s: %.*s\r\n",
               (int)header->name_len, header->name, (int)value_len, value);
+}
+
+int http_request_get_header(const http_request_t *req, const char *name, char *out, size_t out_size) {
+  size_t name_len = strlen(name);
+  const char *line = req->raw_headers;
+
+  while (*line) {
+    size_t line_len = strcspn(line, "\r\n");
+    if (line_len >= name_len + 2 && strncasecmp(line, name, name_len) == 0 && line[name_len] == ':') {
+      size_t value_len = line_len - name_len - 2;
+      if (value_len >= out_size)
+        return -1;
+      memcpy(out, line + name_len + 2, value_len);
+      out[value_len] = '\0';
+      return 0;
+    }
+    line += line_len;
+    line += strspn(line, "\r\n");
+  }
+  return -1;
 }
 
 static int http_header_is_forwarded(const struct phr_header *header) {
