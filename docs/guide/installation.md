@@ -181,21 +181,29 @@ opkg install rtp2httpd
 
 ## OpenWrt 编译安装
 
-如果你希望通过 OpenWrt 源码构建直接把 rtp2httpd 编译到固件里，可以把本仓库直接加入 `feeds.conf.default`：
+如果你希望通过 OpenWrt 源码构建直接把 rtp2httpd 编译到固件里，可以把本仓库的 `stable` 分支加入 `feeds.conf.default`：
 
 ```text
-# 使用 main 分支最新代码
-src-git rtp2httpd https://github.com/stackia/rtp2httpd.git
+# 跟随最新正式版
+src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;stable
 ```
 
-或者指定版本号：
+如需固定在某个版本，将 `stable` 换成对应的版本标签：
 
 ```text
-# 使用 v3.10.1 版本代码
-src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;v3.10.1
+# 固定使用 v3.18.2
+src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;v3.18.2
 ```
 
-运行 `./scripts/feeds update rtp2httpd` 和 `./scripts/feeds install rtp2httpd` 更新 feed。
+> [!NOTE]
+> 不建议使用 `main` 分支：其中包含尚未发布的改动，且内嵌的 Web 界面只在发版时更新，可能与代码不匹配。
+
+更新 feed 并安装其中的软件包：
+
+```bash
+./scripts/feeds update rtp2httpd
+./scripts/feeds install -a -p rtp2httpd
+```
 
 运行 `make menuconfig`，找到 `LuCI -> Applications -> luci-app-rtp2httpd`，将其勾选为 `*` (编译到固件) 或 `M` (编译成 ipk/apk 包)，保存退出。
 
@@ -206,7 +214,7 @@ src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;v3.10.1
 如果你维护第三方 OpenWrt 固件，希望直接将 rtp2httpd 集成到你的 feeds 仓库中（而非通过 `src-git` 引用），可以使用本项目提供的 `Makefile.versioned`：
 
 ```bash
-git clone https://github.com/stackia/rtp2httpd.git
+git clone --depth 1 -b stable https://github.com/stackia/rtp2httpd.git
 cd rtp2httpd
 
 # 用预生成的 Makefile 替换原始 Makefile（已包含固定版本号、源码下载地址和 PKG_HASH）
@@ -217,7 +225,7 @@ mv openwrt-support/luci-app-rtp2httpd/Makefile.versioned openwrt-support/luci-ap
 cp -r openwrt-support/* /path/to/your/feeds/
 ```
 
-`Makefile.versioned` 与原始 `Makefile` 的区别在于：版本号已固定、`PKG_HASH` 已填充、构建时会从 GitHub Release 下载源码包，无需本地 git 仓库。每次 rtp2httpd 发布新版本时，main 分支 `Makefile.versioned` 都会自动更新。
+`Makefile.versioned` 与原始 `Makefile` 的区别在于：版本号已固定、`PKG_HASH` 已填充、构建时会从 GitHub Release 下载源码包，无需本地 git 仓库。每次 rtp2httpd 发布正式版后，`stable` 分支的 `Makefile.versioned` 都会随之更新。
 
 ## 传统编译安装
 
