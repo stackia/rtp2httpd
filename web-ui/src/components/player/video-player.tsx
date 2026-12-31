@@ -1897,12 +1897,12 @@ function VideoPlayerComponent({
       role="application"
       ref={playerSurfaceRef}
       className={clsx(
-        "player-performance-video-background dark @container-size/video relative flex aspect-video w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)]",
+        "player-performance-video-background dark @container-size/video relative flex w-full min-h-0 items-center justify-center bg-[radial-gradient(circle_at_50%_35%,#102044_0%,#050b18_58%,#01030a_100%)]",
         isDocumentPiP
-          ? "h-screen min-h-screen aspect-auto"
+          ? "h-screen min-h-screen"
           : isFullscreen
-            ? "aspect-auto h-full"
-            : "split:aspect-auto split:h-full",
+            ? "h-full"
+            : "aspect-video split:aspect-auto split:h-full",
         !showControls && "cursor-none",
       )}
       onPointerEnter={handlePointerHover}
