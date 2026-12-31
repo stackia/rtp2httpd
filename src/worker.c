@@ -315,6 +315,25 @@ static void close_disconnected_clients(void) {
   }
 }
 
+/* Each SSE connection has its own log cursors, so payloads cannot be shared.
+ * A connection whose send queue cannot accept an update is dropped: leaving it
+ * open makes every later status update retry the same full queue, and the WARN
+ * from that failure triggers another status update from the logger. */
+static void send_sse_updates(void) {
+  connection_t *next;
+
+  for (connection_t *c = conn_head; c; c = next) {
+    next = c->next;
+    if (c->state != CONN_SSE)
+      continue;
+
+    if (status_send_sse_update(c) < 0) {
+      logger(LOG_DEBUG, "Closing SSE connection: send queue full");
+      worker_close_and_free_connection(c);
+    }
+  }
+}
+
 static void handle_notifications(int notif_fd) {
   uint8_t events[256];
   ssize_t bytes_read;
@@ -326,7 +345,7 @@ static void handle_notifications(int notif_fd) {
   }
 
   if (has_sse_update)
-    status_handle_sse_notification(conn_head);
+    send_sse_updates();
 
   /* Checked on every wakeup: the event byte itself is lost if the pipe was full. */
   close_disconnected_clients();

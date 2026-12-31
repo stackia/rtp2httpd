@@ -1027,12 +1027,17 @@ void handle_reload_config(connection_t *c) { signal_supervisor(c, SIGHUP, "Confi
 
 void handle_restart_workers(connection_t *c) { signal_supervisor(c, SIGUSR1, "Worker restart triggered"); }
 
-static void send_sse_update(connection_t *c) {
+int status_send_sse_update(connection_t *c) {
   char payload[SSE_BUFFER_SIZE];
   size_t len = build_sse_json(c, payload, sizeof(payload));
 
-  if (len > 0 && connection_queue_output(c, (const uint8_t *)payload, len) == 0)
-    connection_schedule_write(c);
+  if (len == 0)
+    return 0;
+  if (connection_queue_output(c, (const uint8_t *)payload, len) < 0)
+    return -1;
+
+  connection_schedule_write(c);
+  return 0;
 }
 
 void status_handle_sse_init(connection_t *c) {
@@ -1044,15 +1049,8 @@ void status_handle_sse_init(connection_t *c) {
   c->next_sse_ts = get_time_ms();
   c->state = CONN_SSE;
 
-  send_sse_update(c);
-}
-
-void status_handle_sse_notification(connection_t *conn_head) {
-  /* Each connection has its own log cursors, so payloads cannot be shared. */
-  for (connection_t *c = conn_head; c; c = c->next) {
-    if (c->state == CONN_SSE)
-      send_sse_update(c);
-  }
+  if (status_send_sse_update(c) < 0)
+    connection_begin_drain_close(c);
 }
 
 void status_handle_sse_heartbeat(connection_t *c, int64_t now) {

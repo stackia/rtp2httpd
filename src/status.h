@@ -309,11 +309,12 @@ void status_set_log_level(loglevel_t level);
 void status_handle_sse_init(connection_t *c);
 
 /**
- * Handle SSE notification event
- * Builds and enqueues SSE payloads for all active SSE connections
- * @param conn_head Head of connection list
+ * Build and enqueue one SSE update for a connection.
+ * @param c Connection in CONN_SSE state
+ * @return 0 if the update was queued (or skipped), -1 if the send queue could
+ *         not accept it
  */
-void status_handle_sse_notification(connection_t *conn_head);
+int status_send_sse_update(connection_t *c);
 
 /**
  * Once per second, trigger a status update so the connection stays alive and

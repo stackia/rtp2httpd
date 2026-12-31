@@ -343,6 +343,48 @@ class TestStatusSSE:
             ct = hdrs.get("content-type", "")
             assert "event-stream" in ct or "text/" in ct
 
+    def test_slow_sse_client_is_closed_instead_of_warning_loop(self, r2h_binary):
+        """A stalled SSE reader must be dropped when its send queue fills.
+
+        Retrying the send on every status update used to log "Send queue full",
+        and that WARN entry triggered yet another status update, looping until
+        the worker was restarted.  A tiny buffer pool makes the queue overflow
+        after a handful of status updates.
+        """
+        port = find_free_port()
+        r2h = R2HProcess(
+            r2h_binary,
+            port,
+            extra_args=["-v", "4", "-m", "100", "-b", "4"],
+            capture_log=True,
+        )
+        slow = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        slow.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        slow.settimeout(4)
+        try:
+            r2h.start()
+            slow.connect(("127.0.0.1", port))
+            slow.sendall(b"GET /status/sse HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            # Never read from `slow`; every request logs a line, which triggers
+            # an SSE update for the stalled connection.
+            closed_marker = "Closing SSE connection: send queue full"
+            deadline = time.monotonic() + 8
+            log = ""
+            while time.monotonic() < deadline:
+                for _ in range(20):
+                    status, _, _ = http_get("127.0.0.1", port, "/missing-slow-sse-test", timeout=2.0)
+                    assert status == 404
+                log = r2h.read_log()
+                if closed_marker in log:
+                    break
+            time.sleep(0.2)
+            log = r2h.read_log()
+            assert closed_marker in log, log[-2000:]
+            assert log.count("Send queue full") == 1, log[-2000:]
+        finally:
+            slow.close()
+            r2h.stop()
+
     def test_sse_ignores_input_after_request_storage_is_released(self, basic_r2h):
         """A second request cannot re-enter a finished parser on an SSE connection."""
         with socket.create_connection(("127.0.0.1", basic_r2h.port), timeout=4) as sock:
