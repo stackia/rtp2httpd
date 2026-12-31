@@ -1031,7 +1031,15 @@ static void send_sse_update(connection_t *c) {
   char payload[SSE_BUFFER_SIZE];
   size_t len = build_sse_json(c, payload, sizeof(payload));
 
-  if (len > 0 && connection_queue_output(c, (const uint8_t *)payload, len) == 0)
+  if (len == 0)
+    return;
+
+  /* A failure may leave a truncated event in the queue and has already moved
+   * the log cursors, so the stream cannot continue. EventSource reconnects and
+   * starts over with a full snapshot. */
+  if (connection_queue_output(c, (const uint8_t *)payload, len) < 0)
+    connection_begin_drain_close(c);
+  else
     connection_schedule_write(c);
 }
 
@@ -1050,7 +1058,10 @@ void status_handle_sse_init(connection_t *c) {
 void status_handle_sse_notification(connection_t *conn_head) {
   /* Each connection has its own log cursors, so payloads cannot be shared. */
   for (connection_t *c = conn_head; c; c = c->next) {
-    if (c->state == CONN_SSE)
+    /* Skip clients that have not taken the previous update yet. Every update
+     * carries the current state and all logs since the last one sent, so the
+     * heartbeat catches up once the queue has drained. */
+    if (c->state == CONN_SSE && !c->send_queue.head)
       send_sse_update(c);
   }
 }
