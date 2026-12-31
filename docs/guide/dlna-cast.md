@@ -69,7 +69,7 @@ lan-interface = br-lan
 > - 没有设置 `r2h-token` 时，能打开播放器的人都可以控制局域网内的 DLNA 接收设备
 > - 接收端通过 HTTP 明文拉流，同一网络中能截获流量的设备可以看到专用地址
 
-其他网站无法通过浏览器调用投屏接口，`cors-allow-origin` 对它不起作用。使用反向代理时，请转发原始的 `Host`，或开启 `xff` 并设置 `X-Forwarded-Host`。使用非默认端口时，这两个头要包含端口（nginx 中使用 `$http_host`），否则投屏请求会被拒绝。参见 [公网访问建议](./public-access.md)。
+投屏接口遵循全局的 `cors-allow-origin` 设置。该选项默认关闭，其他网站无法通过浏览器查看设备或控制播放。如果设为 `*` 且没有设置 `r2h-token`，任何网站都可以通过能访问 rtp2httpd 的浏览器查看和控制接收设备。需要跨域调用时，请将它设为可信来源，例如 `https://tv.example.com`。通过公网访问播放器时，请参见 [公网访问建议](./public-access.md)。
 
 ## 常见问题
 

@@ -69,7 +69,7 @@ For HLS, rtp2httpd signs each HTTP resource in the playlist, including nested pl
 > - Without `r2h-token`, anyone who can open the player can control DLNA receivers on the local network
 > - The receiver fetches the stream over unencrypted HTTP, so a device that can intercept traffic in the same network can see the dedicated address
 
-Other websites cannot call the casting API through a browser, and `cors-allow-origin` has no effect on it. With a reverse proxy, forward the original `Host`, or enable `xff` and set `X-Forwarded-Host`. If a non-default port is used, these headers need to include it (`$http_host` in nginx), otherwise casting requests are rejected. See [Public Access Guide](./public-access.md).
+The casting API follows the global `cors-allow-origin` setting. It is disabled by default, so other websites cannot list devices or control playback through a browser. If it is set to `*` and `r2h-token` is not set, any website can list and control receivers through a browser that can reach rtp2httpd. If you need cross-origin access, set it to a trusted origin such as `https://tv.example.com`. If you access the player over the public internet, see [Public Access Guide](./public-access.md).
 
 ## FAQ
 
