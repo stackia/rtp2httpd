@@ -310,7 +310,8 @@ void status_handle_sse_init(connection_t *c);
 
 /**
  * Handle SSE notification event
- * Builds and enqueues SSE payloads for all active SSE connections
+ * Builds and enqueues SSE payloads for all SSE connections that have taken
+ * their previous update
  * @param conn_head Head of connection list
  */
 void status_handle_sse_notification(connection_t *conn_head);

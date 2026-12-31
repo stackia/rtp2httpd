@@ -374,3 +374,41 @@ rtp://239.0.0.1:1234
                     r2h.stop()
         finally:
             os.unlink(epg_path)
+
+
+class TestUnixSocketStatusSSE:
+    def test_stalled_sse_client_catches_up(self, r2h_binary):
+        """A stalled SSE client neither fills its send queue nor loses updates.
+
+        "Send queue full" is itself a log entry that triggers the next status
+        update, so queuing for a stalled client used to loop until the worker was
+        restarted. TCP_USER_TIMEOUT does not apply to Unix sockets, which keeps
+        the client connected while it is not reading.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sock_path = _socket_path(tmpdir)
+            r2h = R2HProcess(r2h_binary, None, extra_args=["-v", "4", "-b", "64"], capture_log=True, listen=sock_path)
+            try:
+                r2h.start()
+                with _open_unix_http_stream(sock_path, "/status/sse") as stalled:
+                    # Each request logs its URL. Long ones exceed the socket buffer
+                    # and the queue limit within a few seconds.
+                    deadline = time.time() + 6
+                    while time.time() < deadline and "Send queue full" not in r2h.read_log():
+                        for _ in range(10):
+                            unix_http_get(sock_path, "/" + "x" * 500)
+                        time.sleep(0.05)
+                    # Log entries are dropped while the supervisor lags behind.
+                    time.sleep(0.5)
+                    unix_http_get(sock_path, "/after-stall")
+                    assert "Send queue full" not in r2h.read_log()
+
+                    body = b""
+                    deadline = time.time() + 10
+                    while b"/after-stall" not in body and time.time() < deadline:
+                        chunk = stalled.recv(65536)
+                        assert chunk, "SSE connection closed after the client resumed reading"
+                        body += chunk
+                    assert b"/after-stall" in body
+            finally:
+                r2h.stop()
