@@ -421,7 +421,7 @@ jobs:
           path: src/
 
       - name: Install dependencies and Build on FreeBSD ${{ matrix.freebsd_version }}.0
-        uses: vmactions/freebsd-vm@v1.6.1
+        uses: vmactions/freebsd-vm@v1.6.2
         with:
           release: "${{ matrix.freebsd_version }}.0"
           usesh: true
