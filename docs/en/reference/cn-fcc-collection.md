@@ -142,6 +142,7 @@ The following FCC (Fast Channel Change) server addresses were collected from the
   - `182.139.229.78:8027` (Chengdu)
   - `220.167.81.247:8027` (Chengdu)
   - `118.123.55.74:8027` (Chengdu)
+  - `182.139.235.40:8027` (Chengdu)
   - `118.119.188.42:8027` (Emeishan)
   - `118.119.178.42:8027` (Leshan)
   - `182.128.24.170:8027` (Guangyuan)
