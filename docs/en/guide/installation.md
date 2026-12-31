@@ -181,21 +181,29 @@ The service starts automatically at boot along with Entware.
 
 ## OpenWrt Build Integration
 
-If you want to build rtp2httpd directly into your firmware via OpenWrt source, you can add this repository directly to `feeds.conf.default`:
+If you want to build rtp2httpd directly into your firmware via OpenWrt source, you can add the `stable` branch of this repository to `feeds.conf.default`:
 
 ```text
-# Use latest code from main branch
-src-git rtp2httpd https://github.com/stackia/rtp2httpd.git
+# Follow the latest stable release
+src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;stable
 ```
 
-Or specify a version:
+To pin a specific version, replace `stable` with the corresponding version tag:
 
 ```text
-# Use v3.10.1 code
-src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;v3.10.1
+# Pin to v3.18.2
+src-git rtp2httpd https://github.com/stackia/rtp2httpd.git;v3.18.2
 ```
 
-Run `./scripts/feeds update rtp2httpd` and `./scripts/feeds install rtp2httpd` to update the feed.
+> [!NOTE]
+> The `main` branch is not recommended: it contains unreleased changes, and its embedded web UI is only refreshed at release time, so it may not match the code.
+
+Update the feed and install its packages:
+
+```bash
+./scripts/feeds update rtp2httpd
+./scripts/feeds install -a -p rtp2httpd
+```
 
 Run `make menuconfig`, find `LuCI -> Applications -> luci-app-rtp2httpd`, select it as `*` (build into firmware) or `M` (build as ipk/apk package), save and exit.
 
@@ -206,7 +214,7 @@ Run `make package/feeds/rtp2httpd/luci-app-rtp2httpd/compile -j1 V=sc` to build 
 If you maintain a third-party OpenWrt firmware and want to integrate rtp2httpd directly into your feeds repository (rather than via `src-git` reference), you can use the `Makefile.versioned` provided by this project:
 
 ```bash
-git clone https://github.com/stackia/rtp2httpd.git
+git clone --depth 1 -b stable https://github.com/stackia/rtp2httpd.git
 cd rtp2httpd
 
 # Replace original Makefile with pre-generated one (includes fixed version number, source download URL and PKG_HASH)
@@ -217,7 +225,7 @@ mv openwrt-support/luci-app-rtp2httpd/Makefile.versioned openwrt-support/luci-ap
 cp -r openwrt-support/* /path/to/your/feeds/
 ```
 
-The difference between `Makefile.versioned` and the original `Makefile` is: version number is fixed, `PKG_HASH` is filled, builds download source package from GitHub Release, no local git repository needed. Every time rtp2httpd releases a new version, the `Makefile.versioned` in the main branch is automatically updated.
+The difference between `Makefile.versioned` and the original `Makefile` is: version number is fixed, `PKG_HASH` is filled, builds download source package from GitHub Release, no local git repository needed. After each stable rtp2httpd release, the `Makefile.versioned` in the `stable` branch is updated accordingly.
 
 ## Building from Source
 
