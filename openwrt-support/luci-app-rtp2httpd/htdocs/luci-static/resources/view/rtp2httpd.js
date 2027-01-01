@@ -346,7 +346,7 @@ return view.extend({
     s.tab("basic", _("Basic Settings"));
     s.tab("network", _("Network & Performance"));
     s.tab("player", _("Player & M3U"));
-    s.tab("devices", _("Plex & DLNA"));
+    s.tab("devices", _("HDHR & DLNA"));
     s.tab("advanced", _("Monitoring & Advanced"));
 
     // ===== TAB 1: Basic Settings =====
@@ -943,7 +943,7 @@ return view.extend({
       "hdhomerun",
       _("HDHomeRun Emulation"),
       _(
-        "Emulate the HDHomeRun protocol so you can watch and record live TV in Plex and similar apps."
+        "Emulate the HDHomeRun protocol so you can watch and record live TV in Plex, Emby, Jellyfin and similar apps."
       )
     );
     o.default = "0";
@@ -992,7 +992,7 @@ return view.extend({
       "lan_device_name",
       _("Device Name"),
       _(
-        "Name shown in Plex and DLNA players."
+        "Name shown in device lists."
       )
     );
     o.placeholder = "rtp2httpd";
