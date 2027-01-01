@@ -1,10 +1,13 @@
 #include "rtp.h"
+#include "configuration.h"
 #include "connection.h"
 #include "rtp_fec.h"
 #include "stream.h"
 #include "utils.h"
 #include <stdint.h>
 #include <string.h>
+
+#define TS_NULL_PID 0x1FFF
 
 /* Some ZTE catch-up servers put an 8-byte private header starting with "ZX"
  * in front of the TS packets of every datagram. */
@@ -103,7 +106,87 @@ int rtp_get_payload(uint8_t *buf, int recv_len, uint8_t **payload, int *size, ui
   }
 }
 
+static int ts_payload_has_null_packets(const uint8_t *data, size_t len) {
+  if (!data || len < TS_PACKET_SIZE || (len % TS_PACKET_SIZE) != 0 || data[0] != TS_SYNC_BYTE)
+    return 0;
+
+  int has_null = 0;
+  for (size_t off = 0; off < len; off += TS_PACKET_SIZE) {
+    if (unlikely(data[off] != TS_SYNC_BYTE))
+      return 0;
+    uint16_t pid = (uint16_t)(((data[off + 1] & 0x1F) << 8) | data[off + 2]);
+    if (pid == TS_NULL_PID)
+      has_null = 1;
+  }
+  return has_null;
+}
+
+size_t rtp_copy_strip_ts_nulls(uint8_t *dst, const uint8_t *src, size_t len) {
+  if (!ts_payload_has_null_packets(src, len)) {
+    memcpy(dst, src, len);
+    return len;
+  }
+
+  size_t out_len = 0;
+  for (size_t off = 0; off < len; off += TS_PACKET_SIZE) {
+    uint16_t pid = (uint16_t)(((src[off + 1] & 0x1F) << 8) | src[off + 2]);
+    if (pid == TS_NULL_PID)
+      continue;
+    memcpy(dst + out_len, src + off, TS_PACKET_SIZE);
+    out_len += TS_PACKET_SIZE;
+  }
+  return out_len;
+}
+
+int rtp_queue_raw_payload(connection_t *conn, const uint8_t *data, size_t len) {
+  if (!data || len == 0)
+    return 0;
+
+  if (config.strip_ts_null_packets && ts_payload_has_null_packets(data, len)) {
+    uint8_t scratch[TS_PACKET_SIZE * 8];
+    size_t out_len = 0;
+    size_t total_queued = 0;
+
+    for (size_t off = 0; off < len; off += TS_PACKET_SIZE) {
+      uint16_t pid = (uint16_t)(((data[off + 1] & 0x1F) << 8) | data[off + 2]);
+      if (pid == TS_NULL_PID)
+        continue;
+      memcpy(scratch + out_len, data + off, TS_PACKET_SIZE);
+      out_len += TS_PACKET_SIZE;
+      if (out_len == sizeof(scratch)) {
+        if (!conn->headers_sent)
+          stream_send_http_headers(conn, "video/mp2t", NULL);
+        if (connection_queue_output(conn, scratch, out_len) < 0)
+          return -1;
+        total_queued += out_len;
+        out_len = 0;
+      }
+    }
+
+    if (out_len > 0) {
+      if (!conn->headers_sent)
+        stream_send_http_headers(conn, "video/mp2t", NULL);
+      if (connection_queue_output(conn, scratch, out_len) < 0)
+        return -1;
+      total_queued += out_len;
+    }
+    return (int)total_queued;
+  }
+
+  if (!conn->headers_sent) {
+    stream_send_http_headers(conn, "video/mp2t", NULL);
+  }
+  return connection_queue_output(conn, data, len) == 0 ? (int)len : -1;
+}
+
 int rtp_queue_buf_direct(connection_t *conn, buffer_ref_t *buf_ref) {
+  if (config.strip_ts_null_packets) {
+    const uint8_t *data = (const uint8_t *)buf_ref->data + buf_ref->data_offset;
+    if (ts_payload_has_null_packets(data, buf_ref->data_size)) {
+      return rtp_queue_raw_payload(conn, data, buf_ref->data_size);
+    }
+  }
+
   /* Send headers lazily on first data packet */
   if (!conn->headers_sent) {
     stream_send_http_headers(conn, "video/mp2t", NULL);

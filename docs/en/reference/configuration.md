@@ -116,6 +116,7 @@ Unix socket listen paths must be absolute and must not contain whitespace. At st
 ### Other Options
 
 - `-S, --video-snapshot` - Enable video snapshot feature (default: disabled)
+- `--strip-ts-null-packets` - Strip MPEG-TS `PID 0x1FFF` null padding packets (default: disabled)
 - `-F, --ffmpeg-path <path>` - Path to FFmpeg executable (default: ffmpeg)
 - `-A, --ffmpeg-args <args>` - Additional FFmpeg arguments (default: -hwaccel none)
 - `-h, --help` - Show help information
@@ -219,6 +220,10 @@ external-m3u-update-interval = 7200
 # Note: Disabled by default (0), only enable when experiencing multicast stream interruptions
 # Note: Does not support IPv6
 mcast-rejoin-interval = 0
+
+# Strip MPEG-TS PID 0x1FFF null padding packets before forwarding to HTTP clients (default: no)
+# Useful for 4K CBR IPTV multicast streams with heavy null-packet stuffing to reduce bandwidth usage
+strip-ts-null-packets = no
 
 # FCC media stream listening port range (optional, format: start-end, default: random ports)
 fcc-listen-port-range = 40000-40100

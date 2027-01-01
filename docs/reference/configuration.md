@@ -116,6 +116,7 @@ Unix socket 监听路径必须是绝对路径，且路径中不能包含空白�
 ### 其他
 
 - `-S, --video-snapshot` - 启用视频快照功能 (默认: 关闭)
+- `--strip-ts-null-packets` - 过滤 MPEG-TS `PID 0x1FFF` 填充空包 (默认: 关闭)
 - `-F, --ffmpeg-path <路径>` - FFmpeg 可执行文件路径 (默认: ffmpeg)
 - `-A, --ffmpeg-args <参数>` - FFmpeg 额外参数 (默认: -hwaccel none)
 - `-h, --help` - 显示帮助信息
@@ -217,6 +218,10 @@ external-m3u-update-interval = 7200
 # 注意：默认禁用（0），仅在遇到组播流中断时才需要启用
 # 注意：不支持 IPv6
 mcast-rejoin-interval = 0
+
+# 过滤 MPEG-TS PID 0x1FFF 填充空包（默认: no）
+# 适用于采用恒定码率（CBR）并填充大量空包的 4K IPTV 组播流，可显著降低转发带宽占用
+strip-ts-null-packets = no
 
 # FCC 监听媒体流端口范围（可选，格式: 起始-结束，默认随机端口）
 fcc-listen-port-range = 40000-40100

@@ -86,6 +86,8 @@ typedef struct {
   /* Multicast settings */
   int mcast_rejoin_interval; /* Periodic multicast rejoin interval in seconds
                                 (0=disabled, default 0) */
+  int strip_ts_null_packets; /* Strip MPEG-TS PID 0x1FFF null padding packets
+                                (0=no, 1=yes, default 0) */
 
   /* FFmpeg settings */
   char *ffmpeg_path; /* Path to ffmpeg executable (NULL=use system default
