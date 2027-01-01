@@ -5,7 +5,7 @@ rtp2httpd can act as a DLNA media server (DMS) to share live channels from your 
 To choose a channel in the web player and play it on another device, use [DLNA Casting](./dlna-cast.md).
 
 > [!IMPORTANT]
-> Live sources must use MPEG-TS (multicast, RTSP, or HTTP TS). rtp2httpd does not transcode. Playback depends on the codecs your player supports. For example, some players do not support HEVC video or MP2 audio.
+> rtp2httpd offers every source it can proxy, including multicast, RTSP, HTTP TS, HLS, FLV, and MP4. It does not transcode. Playback depends on the formats and codecs your player supports. For example, some players do not support HLS, HEVC video, or MP2 audio.
 
 ## Enabling
 
@@ -46,9 +46,11 @@ dlna-dms = yes
 
 ## Channel List Rules
 
-- **Groups**: Each `group-title` is a folder, in playlist order. Channels without a group come after the folders
-- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are treated as one channel. If there is only one MPEG-TS source, select the channel to play it. If there are several, open the channel folder to choose a source. Each source uses the `$label` at the end of its URL or, if absent, its original position in the playlist (e.g. “线路 2” for the second source)
-- **Filtering**: Sources whose URL ends in `.m3u8`, `.flv`, `.mp4`, and similar are not used. Channels without any other source do not appear
+- **Groups**: Each `group-title` is a folder, in playlist order. Channels without a group come after the folders. A channel with several groups separated by semicolons, such as `CCTV;HD`, appears in each of their folders
+- **Search**: Players can search by name and type. Each source of a channel with several sources is listed as “channel name source name”
+- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are treated as one channel. If there is only one source, select the channel to play it. If there are several, open the channel folder to choose a source. Each source uses the `$label` at the end of its URL or, if absent, its original position in the playlist (e.g. “线路 2” for the second source)
+- **Formats**: The format of an HTTP source is announced to the player based on the URL extension, such as `.m3u8`, `.flv`, or `.mp4`. Without a known extension, it is announced as MPEG-TS. Some players hide formats they do not support
+- **HTTPS**: rtp2httpd does not proxy `https://` live sources, so they do not appear
 - **Catch-up**: Only live channels are offered, `catchup-source` does not appear
 - **Logos**: `tvg-logo` is passed to the player if it is an `http://` or `https://` address
 
@@ -90,13 +92,15 @@ If `app-path-prefix` is set, the address needs the prefix, for example `http://s
 
 ### The Server Appears but Has No Channels
 
-Make sure that the playlist contains MPEG-TS sources. With `external-m3u`, the directory is empty until the first load has finished. Open it again a little later.
+Make sure that the playlist contains sources that rtp2httpd can proxy. Channels with only `https://` live sources do not appear. With `external-m3u`, the directory is empty until the first load has finished. Open it again a little later.
 
 ### Channels Appear but Do Not Play
 
-Try the same channel in another player such as VLC. If it plays there, the original player may not support the channel’s video or audio codec.
+Try the same channel in another player such as VLC. If it plays there, the original player may not support the channel’s format or its video or audio codec.
 
-If the player receives a 503, the HTTP live source may be returning unsupported content. rtp2httpd follows up to five `http://` redirects for the player. It does not support redirects to other protocols such as `rtsp://` or sources that return M3U8 without indicating it in the URL. For `https://` redirects, rtp2httpd passes the address unchanged to the player, which must be able to access it directly.
+For HLS, rtp2httpd rewrites the playlist so that the player fetches HTTP segments through it. The player requests HTTPS segments directly and must be able to access those addresses.
+
+If the player receives a 503, the HTTP live source may be unreachable or use an unsupported redirect. rtp2httpd follows up to five `http://` redirects for the player. It does not support redirects to other protocols such as `rtsp://`. For `https://` redirects, rtp2httpd passes the address unchanged to the player, which must be able to access it directly.
 
 ### The Server Appears Twice or Its Identity Changed
 

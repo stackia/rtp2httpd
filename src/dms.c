@@ -2,6 +2,8 @@
 #include "configuration.h"
 #include "dms_catalog.h"
 #include "dms_events.h"
+#include "dms_search.h"
+#include "embedded_web.h"
 #include "http.h"
 #include "lan.h"
 #include "lan_media.h"
@@ -22,6 +24,8 @@
 #define CONNECTION_MANAGER_TYPE "urn:schemas-upnp-org:service:ConnectionManager:1"
 
 #define DESCRIPTION_PATH "dlna/device.xml"
+#define ICON_PATH "dlna/icon.png"
+#define ICON_FILE "/assets/icon-192.png"
 
 #define MAX_REQUEST_BODY 65536
 #define MAX_REQUEST_TEXT 16384
@@ -34,12 +38,15 @@
 /* Error codes of the services */
 #define ERROR_NO_SUCH_OBJECT 701
 #define ERROR_INVALID_CONNECTION_REFERENCE 706
+#define ERROR_INVALID_SEARCH_CRITERIA 708
+#define ERROR_NO_SUCH_CONTAINER 710
 
 typedef enum {
   ENDPOINT_DESCRIPTION,
   ENDPOINT_SCPD,
   ENDPOINT_CONTROL,
   ENDPOINT_EVENTS,
+  ENDPOINT_ICON,
 } endpoint_t;
 
 typedef struct {
@@ -50,6 +57,7 @@ typedef struct {
 
 static const route_t routes[] = {
     {DESCRIPTION_PATH, ENDPOINT_DESCRIPTION, DMS_SERVICE_CONTENT_DIRECTORY},
+    {ICON_PATH, ENDPOINT_ICON, DMS_SERVICE_CONTENT_DIRECTORY},
     {"dlna/ContentDirectory.xml", ENDPOINT_SCPD, DMS_SERVICE_CONTENT_DIRECTORY},
     {"dlna/ConnectionManager.xml", ENDPOINT_SCPD, DMS_SERVICE_CONNECTION_MANAGER},
     {"dlna/control/ContentDirectory", ENDPOINT_CONTROL, DMS_SERVICE_CONTENT_DIRECTORY},
@@ -93,6 +101,17 @@ static const char content_directory_scpd[] =
            ARGUMENT("NumberReturned", "out", "A_ARG_TYPE_Count")
            ARGUMENT("TotalMatches", "out", "A_ARG_TYPE_Count")
            ARGUMENT("UpdateID", "out", "A_ARG_TYPE_UpdateID"))
+    ACTION("Search",
+           ARGUMENT("ContainerID", "in", "A_ARG_TYPE_ObjectID")
+           ARGUMENT("SearchCriteria", "in", "A_ARG_TYPE_SearchCriteria")
+           ARGUMENT("Filter", "in", "A_ARG_TYPE_Filter")
+           ARGUMENT("StartingIndex", "in", "A_ARG_TYPE_Index")
+           ARGUMENT("RequestedCount", "in", "A_ARG_TYPE_Count")
+           ARGUMENT("SortCriteria", "in", "A_ARG_TYPE_SortCriteria")
+           ARGUMENT("Result", "out", "A_ARG_TYPE_Result")
+           ARGUMENT("NumberReturned", "out", "A_ARG_TYPE_Count")
+           ARGUMENT("TotalMatches", "out", "A_ARG_TYPE_Count")
+           ARGUMENT("UpdateID", "out", "A_ARG_TYPE_UpdateID"))
     "</actionList><serviceStateTable>"
     VARIABLE("SearchCapabilities", "string", "no", "")
     VARIABLE("SortCapabilities", "string", "no", "")
@@ -101,6 +120,7 @@ static const char content_directory_scpd[] =
     VARIABLE("A_ARG_TYPE_Result", "string", "no", "")
     VARIABLE("A_ARG_TYPE_BrowseFlag", "string", "no",
              "<allowedValueList>" ALLOWED("BrowseMetadata") ALLOWED("BrowseDirectChildren") "</allowedValueList>")
+    VARIABLE("A_ARG_TYPE_SearchCriteria", "string", "no", "")
     VARIABLE("A_ARG_TYPE_Filter", "string", "no", "")
     VARIABLE("A_ARG_TYPE_SortCriteria", "string", "no", "")
     VARIABLE("A_ARG_TYPE_Index", "ui4", "no", "")
@@ -198,7 +218,11 @@ static void send_description(connection_t *c) {
                             "<manufacturerURL>https://github.com/stackia/rtp2httpd</manufacturerURL>"
                             "<modelDescription>IPTV media server</modelDescription>"
                             "<modelName>rtp2httpd</modelName><modelNumber>" VERSION "</modelNumber>");
-  upnp_buf_appendf(&buf, "<UDN>uuid:%s</UDN><dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC><serviceList>", uuid);
+  upnp_buf_appendf(&buf, "<UDN>uuid:%s</UDN><dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC>", uuid);
+  upnp_buf_append_str(&buf, "<iconList><icon><mimetype>image/png</mimetype><width>192</width><height>192</height>"
+                            "<depth>8</depth><url>");
+  upnp_buf_append_xml(&buf, prefix);
+  upnp_buf_append_str(&buf, "/" ICON_PATH "</url></icon></iconList><serviceList>");
   append_service(&buf, prefix, "ContentDirectory");
   append_service(&buf, prefix, "ConnectionManager");
   upnp_buf_append_str(&buf, "</serviceList></device></root>\r\n");
@@ -216,14 +240,19 @@ static void append_object(upnp_buf_t *buf, const dms_object_t *object, const cha
     didl_append_container(buf, &container, filter);
   } else {
     char url[LAN_MEDIA_URL_SIZE];
+    const channel_format_t *format = object->format;
     const char *logo = object->channel->logo;
     didl_item_t item = {.id = object->id,
                         .parent_id = object->parent_id,
+                        .ref_id = object->ref_id,
                         .title = object->title,
                         .channel_number = object->channel->number,
+                        .mime = format ? format->mime : NULL,
                         .url = url};
 
-    if (lan_media_build_url(base_url, object->media_id, NULL, url, sizeof(url)) < 0) {
+    /* No ticket: the media server never runs with a token */
+    if (snprintf(url, sizeof(url), "%slive/%s%s", base_url, object->media_id, format ? format->suffix : ".ts") >=
+        (int)sizeof(url)) {
       buf->failed = 1;
       return;
     }
@@ -267,25 +296,38 @@ static int request_base_url(const connection_t *c, char *out, size_t size) {
   return lan_build_base_url(local.sin_addr, out, size);
 }
 
-/* Append the requested page of children, as far as it fits.
- * @return Number of objects written */
-static unsigned int append_children(upnp_buf_t *buf, const dms_object_t *parent, unsigned int start,
-                                    unsigned int requested, size_t max_size, const char *base_url, const char *filter) {
-  size_t used = escaped_size(buf->data);
-  size_t position = 0;
-  unsigned int returned = 0;
-  dms_object_t child;
+/* Objects of a response: the children of a container, or the matches of a search */
+typedef struct {
+  const dms_object_t *parent; /* NULL for a search */
+  size_t position;
+  dms_search_t search;
+} dms_list_t;
 
-  while (start > 0 && dms_catalog_next(parent, &position, &child) == 0)
-    start--;
+static int list_next(dms_list_t *list, dms_object_t *out) {
+  return list->parent ? dms_catalog_next(list->parent, &list->position, out) : dms_search_next(&list->search, out);
+}
+
+/* Append the requested page of a list, as far as it fits.
+ * @param total Set to the length of the list if it is a search
+ * @return Number of objects written */
+static unsigned int append_page(upnp_buf_t *buf, dms_list_t *list, unsigned int start, unsigned int requested,
+                                size_t max_size, const char *base_url, const char *filter, unsigned int *total) {
+  size_t used = escaped_size(buf->data);
+  unsigned int seen = 0;
+  unsigned int returned = 0;
+  dms_object_t object;
+
+  while (seen < start && list_next(list, &object) == 0)
+    seen++;
 
   /* 0 requests all of them */
-  while ((requested == 0 || returned < requested) && dms_catalog_next(parent, &position, &child) == 0) {
+  while ((requested == 0 || returned < requested) && list_next(list, &object) == 0) {
     size_t before = buf->len;
 
-    append_object(buf, &child, base_url, filter);
+    seen++;
+    append_object(buf, &object, base_url, filter);
     if (buf->failed)
-      break;
+      return 0;
     used += escaped_size(buf->data + before);
     if (used > max_size && returned > 0) {
       upnp_buf_truncate(buf, before);
@@ -293,37 +335,26 @@ static unsigned int append_children(upnp_buf_t *buf, const dms_object_t *parent,
     }
     returned++;
   }
+
+  if (!list->parent) {
+    while (list_next(list, &object) == 0)
+      seen++;
+    *total = seen;
+  }
   return returned;
 }
 
-static void handle_browse(connection_t *c, const soap_message_t *request) {
-  const char *object_id = soap_arg(request, "ObjectID");
-  const char *flag = soap_arg(request, "BrowseFlag");
+/* Answer with a single object, or with a page of a list
+ * @param object NULL to use list, whose length is total unless it is a search */
+static void send_objects(connection_t *c, const soap_message_t *request, const dms_object_t *object, dms_list_t *list,
+                         unsigned int start, unsigned int requested, unsigned int total) {
   const char *filter = soap_arg(request, "Filter");
-  unsigned int start, requested, returned = 1, total = 1;
   char returned_text[16], total_text[16], update_id[16];
   char base_url[1100];
+  unsigned int returned = 1;
   size_t max_size;
-  dms_object_t object;
   upnp_buf_t didl;
-  int metadata;
 
-  /* SortCriteria is not evaluated. The order is always that of the playlist, and
-   * devices send criteria although GetSortCapabilities returns none. */
-  if (!object_id || !flag || soap_arg_ui4(request, "StartingIndex", &start) < 0 ||
-      soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
-    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
-    return;
-  }
-  metadata = strcmp(flag, "BrowseMetadata") == 0;
-  if (!metadata && strcmp(flag, "BrowseDirectChildren") != 0) {
-    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
-    return;
-  }
-  if (dms_catalog_find(object_id, &object) < 0 || (!metadata && object.media_id)) {
-    send_fault(c, ERROR_NO_SUCH_OBJECT, "No such object");
-    return;
-  }
   if (request_base_url(c, base_url, sizeof(base_url)) < 0) {
     send_fault(c, UPNP_ERROR_ACTION_FAILED, "Action Failed");
     return;
@@ -336,12 +367,10 @@ static void handle_browse(connection_t *c, const soap_message_t *request) {
 
   upnp_buf_init(&didl, MAX_RESULT_SIZE + 65536);
   didl_begin(&didl);
-  if (metadata) {
-    append_object(&didl, &object, base_url, filter);
-  } else {
-    total = object.child_count;
-    returned = didl.failed ? 0 : append_children(&didl, &object, start, requested, max_size, base_url, filter);
-  }
+  if (object)
+    append_object(&didl, object, base_url, filter);
+  else if (!didl.failed)
+    returned = append_page(&didl, list, start, requested, max_size, base_url, filter, &total);
   didl_end(&didl);
   if (didl.failed) {
     upnp_buf_free(&didl);
@@ -362,16 +391,69 @@ static void handle_browse(connection_t *c, const soap_message_t *request) {
   upnp_buf_free(&didl);
 }
 
+/* SortCriteria is not evaluated by either action. The order is always that of
+ * the playlist, and devices send criteria although GetSortCapabilities returns
+ * none. */
+static void handle_browse(connection_t *c, const soap_message_t *request) {
+  const char *object_id = soap_arg(request, "ObjectID");
+  const char *flag = soap_arg(request, "BrowseFlag");
+  unsigned int start, requested;
+  dms_object_t object;
+  dms_list_t list = {.parent = &object};
+  int metadata;
+
+  if (!object_id || !flag || soap_arg_ui4(request, "StartingIndex", &start) < 0 ||
+      soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
+    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
+    return;
+  }
+  metadata = strcmp(flag, "BrowseMetadata") == 0;
+  if (!metadata && strcmp(flag, "BrowseDirectChildren") != 0) {
+    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
+    return;
+  }
+  if (dms_catalog_find(object_id, &object) < 0 || (!metadata && object.media_id)) {
+    send_fault(c, ERROR_NO_SUCH_OBJECT, "No such object");
+    return;
+  }
+  send_objects(c, request, metadata ? &object : NULL, &list, start, requested, metadata ? 1 : object.child_count);
+}
+
+static void handle_search(connection_t *c, const soap_message_t *request) {
+  const char *container_id = soap_arg(request, "ContainerID");
+  const char *criteria = soap_arg(request, "SearchCriteria");
+  unsigned int start, requested;
+  dms_object_t container;
+  dms_list_t list = {0};
+
+  if (!container_id || !criteria || soap_arg_ui4(request, "StartingIndex", &start) < 0 ||
+      soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
+    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
+    return;
+  }
+  if (dms_catalog_find(container_id, &container) < 0 || container.media_id) {
+    send_fault(c, ERROR_NO_SUCH_CONTAINER, "No such container");
+    return;
+  }
+  if (dms_search_init(&list.search, &container, criteria) < 0) {
+    send_fault(c, ERROR_INVALID_SEARCH_CRITERIA, "Unsupported or invalid search criteria");
+    return;
+  }
+  send_objects(c, request, NULL, &list, start, requested, 0);
+}
+
 static void handle_content_directory(connection_t *c, const soap_message_t *request) {
   if (strcmp(request->action, "Browse") == 0) {
     handle_browse(c, request);
+  } else if (strcmp(request->action, "Search") == 0) {
+    handle_search(c, request);
   } else if (strcmp(request->action, "GetSystemUpdateID") == 0) {
     char update_id[16];
     const soap_param_t params[] = {{"Id", update_id}};
     snprintf(update_id, sizeof(update_id), "%u", (unsigned int)dms_events_update_id());
     send_response(c, request, params, 1);
   } else if (strcmp(request->action, "GetSearchCapabilities") == 0) {
-    const soap_param_t params[] = {{"SearchCaps", ""}};
+    const soap_param_t params[] = {{"SearchCaps", DMS_SEARCH_CAPABILITIES}};
     send_response(c, request, params, 1);
   } else if (strcmp(request->action, "GetSortCapabilities") == 0) {
     const soap_param_t params[] = {{"SortCaps", ""}};
@@ -386,7 +468,7 @@ static void handle_content_directory(connection_t *c, const soap_message_t *requ
 /* Without PrepareForConnection there is only the static connection 0 */
 static void handle_connection_manager(connection_t *c, const soap_message_t *request) {
   if (strcmp(request->action, "GetProtocolInfo") == 0) {
-    const soap_param_t params[] = {{"Source", UPNP_LIVE_PROTOCOL_INFO}, {"Sink", ""}};
+    const soap_param_t params[] = {{"Source", UPNP_SOURCE_PROTOCOL_INFO}, {"Sink", ""}};
     send_response(c, request, params, (int)ARRAY_SIZE(params));
   } else if (strcmp(request->action, "GetCurrentConnectionIDs") == 0) {
     const soap_param_t params[] = {{"ConnectionIDs", "0"}};
@@ -509,6 +591,12 @@ int dms_route(connection_t *c, const char *path, size_t path_len) {
     break;
   case ENDPOINT_CONTROL:
     handle_control(c, route->service);
+    break;
+  case ENDPOINT_ICON:
+    if (is_read)
+      handle_embedded_file(c, ICON_FILE);
+    else
+      http_send_405(c, "GET, HEAD");
     break;
   case ENDPOINT_EVENTS:
     dms_events_handle_request(c, route->service);

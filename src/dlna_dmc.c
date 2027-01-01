@@ -251,7 +251,7 @@ void dlna_dmc_track_stream(const connection_t *c, const char *media_id) {
     if (device->used && device->command == COMMAND_PLAY && state_is_active(device->info.state) &&
         device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr &&
         strcmp(device->info.media_id, media_id) == 0) {
-      if (c->cast_resource)
+      if (c->media_resource)
         device->last_segment_at = get_time_ms();
       device->stream_index = c->status_index;
       device->stream_generation = atomic_load(&status_shared->clients[c->status_index].generation);

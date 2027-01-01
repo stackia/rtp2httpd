@@ -13,6 +13,9 @@
 #define UPNP_LIVE_CONTENT_FEATURES "DLNA.ORG_OP=00;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=8D100000000000000000000000000000"
 #define UPNP_LIVE_PROTOCOL_INFO "http-get:*:" UPNP_LIVE_MIME_TYPE ":" UPNP_LIVE_CONTENT_FEATURES
 
+/* Everything a server may offer: other formats are passed on as they are */
+#define UPNP_SOURCE_PROTOCOL_INFO UPNP_LIVE_PROTOCOL_INFO ",http-get:*:*:*"
+
 /* Sent with the stream itself, along with UPNP_LIVE_MIME_TYPE */
 #define UPNP_LIVE_RESPONSE_HEADERS                                                                                     \
   "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: " UPNP_LIVE_CONTENT_FEATURES "\r\n"
@@ -24,10 +27,11 @@
 typedef struct {
   const char *id;
   const char *parent_id;
+  const char *ref_id; /* Optional, the item this one repeats */
   const char *title;
   const char *logo_url;       /* Optional */
   const char *channel_number; /* Optional, only written if it is a number */
-  const char *mime;           /* Optional non-TS cast type */
+  const char *mime;           /* Optional non-TS type */
   const char *url;            /* Media URL */
 } didl_item_t;
 
@@ -37,6 +41,9 @@ typedef struct {
   const char *title;
   unsigned int child_count;
 } didl_container_t;
+
+/** @param mime As in didl_item_t */
+const char *didl_item_class(const char *mime);
 
 /**
  * Whether a Browse filter selects an optional property.

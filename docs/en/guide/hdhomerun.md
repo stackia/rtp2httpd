@@ -5,7 +5,7 @@ rtp2httpd can emulate the HDHomeRun protocol. With emulation enabled, you can wa
 **If your client supports M3U, we recommend using the [M3U playlist](./m3u-integration.md) first.** Add `http://server:5140/playlist.m3u` directly to your client. You can leave HDHomeRun emulation disabled.
 
 > [!IMPORTANT]
-> The live sources must be MPEG-TS (multicast, RTSP, or HTTP TS), as rtp2httpd does not transcode. Sources whose URL ends in `.m3u8`, `.flv`, `.mp4`, and similar do not appear in the channel list.
+> rtp2httpd offers every channel it can proxy and does not transcode. HDHomeRun clients usually expect MPEG-TS (multicast, RTSP, or HTTP TS). Whether other formats such as HLS, FLV, and MP4 can be played and recorded depends on the client.
 
 ## Enabling
 
@@ -35,7 +35,8 @@ rtp2httpd reports `maxclients` as the number of tuners (`TunerCount`). All clien
 
 ## Channel List Rules
 
-- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are sources of the same channel. rtp2httpd uses the first MPEG-TS source
+- **Merging**: Entries with the same group and name, as well as several URLs under one entry, are sources of the same channel. rtp2httpd uses the first MPEG-TS source, or the first source if there is none. The format is determined by the URL extension. Without a known extension, a source is treated as MPEG-TS
+- **HTTPS**: rtp2httpd does not proxy `https://` live sources, so they do not appear
 - **Catch-up**: `catchup-source` never appears as a channel
 - **Channel numbers**: `tvg-chno` takes precedence and may look like `5` or `5.1`. Channels without a number get the unused integers starting from 1, in playlist order
 - **Number conflicts**: If several channels have the same `tvg-chno`, the first one keeps it. The others are assigned new numbers, and a warning is logged

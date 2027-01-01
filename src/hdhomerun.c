@@ -133,17 +133,16 @@ static void send_lineup(connection_t *c, const char *base) {
   upnp_buf_append_str(&text, "[");
   for (size_t i = 0; i < channel_count(); i++) {
     const channel_t *channel = channel_at(i);
+    const channel_format_t *format = channel_preferred_source(channel)->format;
     char url[1100];
 
-    if (!channel_preferred_source(channel))
-      continue;
     upnp_buf_append_str(&text, first ? "{" : ",{");
     first = 0;
     lan_append_json(&text, "GuideNumber", channel->number);
     upnp_buf_append_str(&text, ",");
     lan_append_json(&text, "GuideName", channel->name);
     /* The ID survives renumbering, unlike auto/v<number> */
-    snprintf(url, sizeof(url), "%s/live/%s.ts", base, channel->id);
+    snprintf(url, sizeof(url), "%s/live/%s%s", base, channel->id, format ? format->suffix : ".ts");
     upnp_buf_append_str(&text, ",");
     lan_append_json(&text, "URL", url);
     upnp_buf_append_str(&text, "}");
@@ -262,8 +261,7 @@ static void serve_channel_number(connection_t *c, const char *path, size_t path_
     http_send_404(c);
     return;
   }
-  c->lan_media = 1;
-  connection_serve_lan(c, source->service_path, NULL, client_addr);
+  lan_media_serve_live(c, source, client_addr);
 }
 
 int hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr) {

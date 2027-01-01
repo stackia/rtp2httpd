@@ -114,7 +114,7 @@ static int rewrite_url_to_proxy_format(const rewrite_context_t *ctx, const char 
   if (url[0] == '\0')
     return -1;
 
-  if (ctx->cast_id && strncmp(url, "//", 2) == 0) {
+  if (ctx->media_id && strncmp(url, "//", 2) == 0) {
     if (snprintf(absolute_url, sizeof(absolute_url), "http:%s", url) >= (int)sizeof(absolute_url))
       return -1;
     url = absolute_url;
@@ -125,8 +125,8 @@ static int rewrite_url_to_proxy_format(const rewrite_context_t *ctx, const char 
     url = absolute_url;
   }
 
-  if (ctx->cast_id)
-    return lan_media_resource_url(ctx->cast_id, url, output, output_size);
+  if (ctx->media_id)
+    return lan_media_resource_url(ctx->media_id, url, output, output_size);
 
   /* Fails for schemes the proxy does not serve, such as https */
   return http_proxy_build_url(url, ctx->base_url, output, output_size);

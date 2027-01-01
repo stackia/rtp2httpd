@@ -908,7 +908,7 @@ static void append_extinf(m3u_entry_t *entry, const char *url, const char *servi
 }
 
 /* Add the live service of a URL line to the channel index */
-static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url, const char *label,
+static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *label,
                                  service_source_t source) {
   char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_chno[64];
   const struct {
@@ -933,7 +933,8 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                              .tvg_chno = tvg_chno,
                              .label = label[0] ? label + 1 : label,
                              .catchup_path = entry->catchup_path};
-  channel_index_add(&channel, service_name, url, source == SERVICE_SOURCE_EXTERNAL);
+  const service_t *service = service_hashmap_get(service_name);
+  channel_index_add(&channel, service_name, service ? service->http_url : NULL, source == SERVICE_SOURCE_EXTERNAL);
 }
 
 /* Create the service for a URL line and write the line pointing to it. Lines
@@ -971,7 +972,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
-  index_channel_source(entry, service_name, url, label, source);
+  index_channel_source(entry, service_name, label, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);

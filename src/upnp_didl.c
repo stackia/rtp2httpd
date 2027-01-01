@@ -24,6 +24,10 @@ int didl_filter_selects(const char *filter, const char *property) {
   return 0;
 }
 
+const char *didl_item_class(const char *mime) {
+  return mime && !strncmp(mime, "audio/", 6) ? "object.item.audioItem" : DIDL_CLASS_LIVE_ITEM;
+}
+
 static void append_object_start(upnp_buf_t *buf, const char *element, const char *id, const char *parent_id) {
   upnp_buf_appendf(buf, "<%s id=\"", element);
   upnp_buf_append_xml(buf, id);
@@ -42,11 +46,15 @@ void didl_end(upnp_buf_t *buf) { upnp_buf_append_str(buf, "</DIDL-Lite>"); }
 
 void didl_append_item(upnp_buf_t *buf, const didl_item_t *item, const char *filter) {
   append_object_start(buf, "item", item->id, item->parent_id);
+  if (item->ref_id && item->ref_id[0] &&
+      (didl_filter_selects(filter, "@refID") || didl_filter_selects(filter, "item@refID"))) {
+    upnp_buf_append_str(buf, " refID=\"");
+    upnp_buf_append_xml(buf, item->ref_id);
+    upnp_buf_append_str(buf, "\"");
+  }
   upnp_buf_append_str(buf, ">");
   upnp_buf_append_element(buf, "dc:title", item->title);
-  upnp_buf_append_element(buf, "upnp:class",
-                          item->mime && !strncmp(item->mime, "audio/", 6) ? "object.item.audioItem"
-                                                                          : DIDL_CLASS_LIVE_ITEM);
+  upnp_buf_append_element(buf, "upnp:class", didl_item_class(item->mime));
 
   if (didl_filter_selects(filter, "upnp:channelName"))
     upnp_buf_append_element(buf, "upnp:channelName", item->title);
@@ -72,7 +80,7 @@ void didl_append_item(upnp_buf_t *buf, const didl_item_t *item, const char *filt
 void didl_append_container(upnp_buf_t *buf, const didl_container_t *container, const char *filter) {
   append_object_start(buf, "container", container->id, container->parent_id);
   if (didl_filter_selects(filter, "@searchable") || didl_filter_selects(filter, "container@searchable"))
-    upnp_buf_append_str(buf, " searchable=\"0\"");
+    upnp_buf_append_str(buf, " searchable=\"1\"");
   if (didl_filter_selects(filter, "@childCount") || didl_filter_selects(filter, "container@childCount"))
     upnp_buf_appendf(buf, " childCount=\"%u\"", container->child_count);
   upnp_buf_append_str(buf, ">");

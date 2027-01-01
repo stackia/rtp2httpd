@@ -240,6 +240,25 @@ class UPnPDevice:
             RequestedCount=count,
             SortCriteria="",
         )
+        return self._objects(result)
+
+    def search(
+        self, criteria: str, container_id: str = "0", start: int = 0, count: int = 0, filter: str = "*"
+    ) -> BrowseResult:
+        result = self.call(
+            CONTENT_DIRECTORY,
+            "Search",
+            ContainerID=container_id,
+            SearchCriteria=criteria,
+            Filter=filter,
+            StartingIndex=start,
+            RequestedCount=count,
+            SortCriteria="",
+        )
+        return self._objects(result)
+
+    @staticmethod
+    def _objects(result: dict[str, str]) -> BrowseResult:
         objects = list(ET.fromstring(result["Result"]))
         assert len(objects) == int(result["NumberReturned"])
         return BrowseResult(objects, len(objects), int(result["TotalMatches"]), int(result["UpdateID"]))

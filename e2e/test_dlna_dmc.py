@@ -858,6 +858,37 @@ class TestLifecycle:
         cast.wait_status(200)
         assert cast.wait_device() == device
 
+    def test_resources_do_not_outlast_casting(self, cast):
+        """The tuner hands out the same source, but under a scope of its own."""
+        upstream = MockHTTPUpstream(
+            routes={
+                "/list.m3u8": {"body": b"#EXTM3U\n#EXTINF:5,\npart.ts\n"},
+                "/part.ts": {"body": b"segment", "headers": {"Content-Type": "video/mp2t"}},
+            }
+        )
+        upstream.start()
+        try:
+            cast.extra_channels = ["#EXTINF:-1,HLS", f"http://127.0.0.1:{upstream.port}/list.m3u8"]
+            tv = cast.tv()
+            cast.start("hdhomerun = yes")
+            cast.play(cast.wait_device(), "HLS")
+            tv.wait_for(lambda tv: tv.uri)
+            lineup = json.loads(http_get("127.0.0.1", cast.port, "/lineup.json")[2])
+            tuned = next(urlsplit(c["URL"]).path for c in lineup if c["GuideName"] == "HLS")
+            cast_part, tuner_part = (
+                http_get("127.0.0.1", cast.port, path)[2].decode().splitlines()[-1]
+                for path in (urlsplit(tv.uri).path, tuned)
+            )
+            for part in (cast_part, tuner_part):
+                assert http_get("127.0.0.1", cast.port, part)[2] == b"segment"
+
+            cast.reload("hdhomerun = yes", enabled=False)
+            cast.wait_status(404)
+            assert http_get("127.0.0.1", cast.port, cast_part)[0] == 404
+            assert http_get("127.0.0.1", cast.port, tuner_part)[2] == b"segment"
+        finally:
+            upstream.stop()
+
     def test_command_line_switch(self, cast):
         cast.tv()
         cast.start(enabled=None, args=["--dlna-dmc"])

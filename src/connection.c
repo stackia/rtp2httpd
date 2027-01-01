@@ -569,8 +569,8 @@ void connection_cleanup(connection_t *c) {
   if (!c)
     return;
 
-  free(c->cast_id);
-  c->cast_id = NULL;
+  free(c->media_id);
+  c->media_id = NULL;
   if (c->stream_registered) {
     send_buffer_unregister_stream_client();
     c->stream_registered = 0;
@@ -1186,13 +1186,13 @@ static void route_service(connection_t *c, const char *url, const char *path, si
     start_stream(c, service, client_addr, decoded_path, query);
 }
 
-void connection_serve_cast_resource(connection_t *c, const char *url, const char *client_addr) {
+void connection_serve_media_resource(connection_t *c, const char *url, const char *client_addr) {
   service_t *service = service_create_from_http_url(url);
   if (!service) {
     http_send_400(c);
     return;
   }
-  start_stream(c, service, client_addr, "cast resource", NULL);
+  start_stream(c, service, client_addr, "media resource", NULL);
 }
 
 void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr) {
@@ -1213,7 +1213,7 @@ void connection_serve_lan(connection_t *c, const char *service_path, const char 
     service->user_agent = strdup(c->http_req->user_agent);
   }
 
-  if (strcasecmp(c->http_req->method, "HEAD") == 0 && !(c->cast_id && service->http_url)) {
+  if (strcasecmp(c->http_req->method, "HEAD") == 0 && !(c->media_id && service->http_url)) {
     stream_metadata_init(&c->stream.metadata, service);
     stream_send_http_headers(c, "video/mp2t", NULL);
     connection_queue_output_and_flush(c, NULL, 0);
@@ -1273,7 +1273,7 @@ static void route_request(connection_t *c) {
 
   /* A valid ticket can also appear on a stale or mistyped media URL. */
   if (strncmp(path, "hls/", 4) == 0) {
-    logger(LOG_INFO, "New client %s requested a cast resource (method: %s)", client_addr, req->method);
+    logger(LOG_INFO, "New client %s requested a media resource (method: %s)", client_addr, req->method);
   } else if ((lan_route & LAN_ROUTE_AUTHORIZED) || strncmp(path, "cast/", 5) == 0 || strncmp(path, "live/", 5) == 0 ||
              strncmp(path, "catchup/", 8) == 0 || strncmp(path, "hdhomerun/", 10) == 0) {
     char masked_url[HTTP_URL_BUFFER_SIZE];

@@ -5,7 +5,7 @@ rtp2httpd 可以模拟 HDHomeRun 协议。启用后，你可以在 Plex、Emby�
 **如果客户端支持 M3U，建议优先使用 [M3U 播放列表](./m3u-integration.md)**。直接添加 `http://服务器地址:5140/playlist.m3u` 即可，无需启用 HDHomeRun 模拟。
 
 > [!IMPORTANT]
-> 直播源需要是 MPEG-TS 格式（组播、RTSP 或 HTTP TS），rtp2httpd 不做转码。URL 以 `.m3u8`、`.flv`、`.mp4` 等结尾的线路不会出现在频道列表中。
+> rtp2httpd 提供已接入的所有频道，不做转码。HDHomeRun 客户端通常预期收到 MPEG-TS（组播、RTSP 或 HTTP TS），HLS、FLV、MP4 等其他格式能否播放和录制取决于客户端。
 
 ## 启用
 
@@ -35,7 +35,8 @@ rtp2httpd 将 `maxclients` 上报为调谐器数量（`TunerCount`），所有�
 
 ## 频道列表规则
 
-- **合并**：分组和名称都相同的条目，以及同一条目下的多个 URL，视为同一频道的多条线路。rtp2httpd 使用其中第一条 MPEG-TS 线路
+- **合并**：分组和名称都相同的条目，以及同一条目下的多个 URL，视为同一频道的多条线路。rtp2httpd 使用其中第一条 MPEG-TS 线路，没有时使用第一条线路。格式按 URL 的扩展名判断，没有已知扩展名时视为 MPEG-TS
+- **HTTPS**：rtp2httpd 不代理 `https://` 直播源，这些线路不会出现
 - **回看**：`catchup-source` 不会作为频道出现
 - **频道号**：优先使用 `tvg-chno`，支持 `5` 和 `5.1` 两种写法。没有频道号的频道按播放列表顺序，从 1 开始依次取未被占用的整数
 - **频道号冲突**：多个频道的 `tvg-chno` 相同时，排在前面的保留，其余重新分配，并在日志中给出警告

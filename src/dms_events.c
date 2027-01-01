@@ -311,7 +311,7 @@ static void notify(int slot, uint32_t update_id) {
     snprintf(number, sizeof(number), "%u", (unsigned int)update_id);
     append_property(&body, "SystemUpdateID", number);
   } else {
-    append_property(&body, "SourceProtocolInfo", UPNP_LIVE_PROTOCOL_INFO);
+    append_property(&body, "SourceProtocolInfo", UPNP_SOURCE_PROTOCOL_INFO);
     append_property(&body, "SinkProtocolInfo", "");
     append_property(&body, "CurrentConnectionIDs", "0");
   }

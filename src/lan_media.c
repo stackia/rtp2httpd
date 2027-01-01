@@ -18,6 +18,13 @@
 #define CATCHUP_PREFIX "catchup/"
 #define MEDIA_SUFFIX ".ts"
 #define TICKET_LEN 32
+/* Scope of a resource: the media ID of a cast, or LIVE_PREFIX and a source ID */
+#define SCOPE_SIZE (sizeof(LIVE_PREFIX) + LAN_MEDIA_ID_SIZE)
+
+/* Whether any feature hands out live URLs */
+static int live_enabled(void) {
+  return config.hdhomerun || config.dlna_dmc || (config.dlna_dms && !lan_token_required());
+}
 
 static int make_ticket(const char *scope, const char *id, char ticket[TICKET_LEN + 1]) {
   size_t secret_len;
@@ -51,14 +58,14 @@ int lan_media_build_url(const char *base_url, const char *id, const char *suffix
 /* A playlist can outlive its HTTP connection and its children may land on
  * other workers. Sign each exact URI together with the original selection.
  * Never put the global token in the rewritten playlist. */
-int lan_media_resource_url(const char *id, const char *url, char *out, size_t size) {
+int lan_media_resource_url(const char *scope, const char *url, char *out, size_t size) {
   char payload[HTTP_URL_BUFFER_SIZE], ticket[TICKET_LEN + 1];
   if (strncasecmp(url, "http://", 7) != 0)
     return -1;
   char *encoded = http_url_encode_component(url + 7);
   if (!encoded)
     return -1;
-  int n = snprintf(payload, sizeof(payload), "%s/%s", id, encoded);
+  int n = snprintf(payload, sizeof(payload), "%s/%s", scope, encoded);
   free(encoded);
   if (n < 0 || (size_t)n >= sizeof(payload) || make_ticket(RESOURCE_PREFIX, payload, ticket) < 0)
     return -1;
@@ -85,6 +92,7 @@ typedef struct {
   char id[LAN_MEDIA_ID_SIZE];
   char ticket[TICKET_LEN + 1];
   const char *range; /* Inside id, NULL for live */
+  const channel_source_t *source;
   const char *service_path;
   int cast;
 } media_request_t;
@@ -92,8 +100,11 @@ typedef struct {
 /* This route accepts only signed playlist children even without r2h-token. */
 static int is_resource(const char *path, size_t len) {
   const size_t offset = strlen(RESOURCE_PREFIX);
-  if (!config.dlna_dmc || len <= offset + TICKET_LEN + 1 || memcmp(path, RESOURCE_PREFIX, offset) != 0 ||
+  if (!live_enabled() || len <= offset + TICKET_LEN + 1 || memcmp(path, RESOURCE_PREFIX, offset) != 0 ||
       path[offset + TICKET_LEN] != '/')
+    return 0;
+  /* Resources of a cast must not outlast casting */
+  if (!config.dlna_dmc && strncmp(path + offset + TICKET_LEN + 1, LIVE_PREFIX, strlen(LIVE_PREFIX)) != 0)
     return 0;
   char expected[TICKET_LEN + 1], ticket[TICKET_LEN + 1];
   snprintf(ticket, sizeof(ticket), "%.*s", TICKET_LEN, path + offset);
@@ -112,24 +123,19 @@ static int parse_path(const char *path, size_t path_len, media_request_t *reques
   request->cast = cast || catchup;
   const char *prefix = catchup ? CATCHUP_PREFIX : cast ? CAST_PREFIX : LIVE_PREFIX;
   size_t prefix_len = strlen(prefix);
-  size_t suffix_len = strlen(MEDIA_SUFFIX);
   char source_id[CHANNEL_ID_LEN + 1];
   const channel_source_t *source;
 
-  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
+  if (!live_enabled())
     return -1;
-  if (path_len < prefix_len + CHANNEL_ID_LEN + suffix_len || memcmp(path, prefix, prefix_len) != 0)
+  if (path_len < prefix_len + CHANNEL_ID_LEN || memcmp(path, prefix, prefix_len) != 0)
     return -1;
-  if (request->cast) {
-    const char *dot = memchr(path, '.', path_len);
-    if (!dot || dot - path < (ptrdiff_t)(prefix_len + CHANNEL_ID_LEN))
-      return -1;
-    suffix_len = path_len - (size_t)(dot - path);
-    if (suffix_len < 2 || memchr(dot, '/', suffix_len))
-      return -1;
-  } else if (memcmp(path + path_len - suffix_len, MEDIA_SUFFIX, suffix_len) != 0) {
+  const char *dot = memchr(path, '.', path_len);
+  if (!dot || dot - path < (ptrdiff_t)(prefix_len + CHANNEL_ID_LEN))
     return -1;
-  }
+  size_t suffix_len = path_len - (size_t)(dot - path);
+  if (suffix_len < 2 || memchr(dot, '/', suffix_len))
+    return -1;
   path += prefix_len;
   size_t len = path_len - prefix_len - suffix_len;
   request->ticket[0] = '\0';
@@ -157,8 +163,9 @@ static int parse_path(const char *path, size_t path_len, media_request_t *reques
   } else {
     const channel_t *channel = cast ? NULL : channel_find(source_id);
     source = channel ? channel_preferred_source(channel) : channel_find_source(source_id, NULL);
-    request->service_path = source && (cast || source->is_mpegts) ? source->service_path : NULL;
+    request->service_path = source ? source->service_path : NULL;
   }
+  request->source = source;
   return request->service_path ? 0 : -1;
 }
 
@@ -173,6 +180,22 @@ int lan_media_match(const char *path, size_t path_len) {
   if (request.ticket[0] && make_ticket("", request.id, expected) == 0 && constant_time_equal(request.ticket, expected))
     return LAN_ROUTE_DEVICE | LAN_ROUTE_AUTHORIZED;
   return LAN_ROUTE_DEVICE;
+}
+
+void lan_media_serve_live(connection_t *c, const channel_source_t *source, const char *client_addr) {
+  char scope[SCOPE_SIZE];
+
+  c->lan_media = 1;
+  /* Answer HEAD as announced, without tuning in, unless the source names a
+   * format whose headers only the upstream knows */
+  if (source->format || strcmp(c->http_req->method, "HEAD") != 0) {
+    snprintf(scope, sizeof(scope), LIVE_PREFIX "%s", source->id);
+    if (!(c->media_id = strdup(scope))) {
+      http_send_500(c);
+      return;
+    }
+  }
+  connection_serve_lan(c, source->service_path, NULL, client_addr);
 }
 
 int lan_media_route(connection_t *c, const char *path, size_t path_len, const char *client_addr) {
@@ -193,26 +216,28 @@ int lan_media_route(connection_t *c, const char *path, size_t path_len, const ch
   if (resource) {
     const char *payload = path + strlen(RESOURCE_PREFIX) + TICKET_LEN + 1;
     const char *split = strrchr(payload, '/');
-    char url[HTTP_URL_BUFFER_SIZE];
-    if (!split || (size_t)(split - payload) >= sizeof(request.id) || !split[1]) {
+    char url[HTTP_URL_BUFFER_SIZE], scope[SCOPE_SIZE];
+    if (!split || (size_t)(split - payload) >= sizeof(scope) || !split[1]) {
       http_send_400(c);
       return 1;
     }
-    snprintf(request.id, sizeof(request.id), "%.*s", (int)(split - payload), payload);
+    snprintf(scope, sizeof(scope), "%.*s", (int)(split - payload), payload);
     snprintf(url, sizeof(url), "http://%s", split + 1);
-    if (http_url_decode_text(url) < 0 || !(c->cast_id = strdup(request.id))) {
+    if (http_url_decode_text(url) < 0 || !(c->media_id = strdup(scope))) {
       http_send_400(c);
       return 1;
     }
-    c->cast_resource = 1;
-    connection_serve_cast_resource(c, url, client_addr);
+    c->media_resource = 1;
+    connection_serve_media_resource(c, url, client_addr);
     return 1;
   }
-  if (request.cast && !(c->cast_id = strdup(request.id))) {
+  if (!request.cast) {
+    lan_media_serve_live(c, request.source, client_addr);
+  } else if ((c->media_id = strdup(request.id))) {
+    connection_serve_lan(c, request.service_path, request.range, client_addr);
+  } else {
     http_send_500(c);
-    return 1;
   }
-  connection_serve_lan(c, request.service_path, request.range, client_addr);
   if (config.dlna_dmc && c->streaming)
     dlna_dmc_track_stream(c, request.id);
   return 1;

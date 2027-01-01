@@ -1,4 +1,4 @@
-"""Live channels for LAN devices (/live/...) whose HTTP upstream redirects or sends a playlist."""
+"""Live channels for LAN devices (/live/...) whose HTTP upstream redirects or sends another format."""
 
 from __future__ import annotations
 
@@ -61,6 +61,8 @@ def upstream():
             "/to-playlist": redirect("/playlist"),
             "/to-extension": redirect("/list.m3u8?a=1"),
             "/list.m3u8": {"body": PLAYLIST, "headers": {"Content-Type": "text/plain"}},
+            "/flv": {"body": b"FLV\x01", "headers": {"Content-Type": "video/x-flv"}},
+            "/file.mp4": {"body": b"mp4", "headers": {"Content-Type": "video/mp4"}},
             "/refused": redirect(f"http://127.0.0.1:{refused.getsockname()[1]}/"),
             "/silent": redirect(f"http://127.0.0.1:{silent.port}/"),
         }
@@ -118,7 +120,7 @@ def channels(request, r2h_binary, upstream):
         "tuner-key": ["hdhomerun = yes", f"r2h-token = {TOKEN}"],
         "cast-ticket": ["dlna-dmc = yes", f"r2h-token = {TOKEN}"],
     }[request.param]
-    names = [path for path in upstream.routes if not path.endswith(".m3u8")]
+    names = list(upstream.routes)
     services = "#EXTM3U\n" + "".join(f"#EXTINF:-1,{path}\nhttp://127.0.0.1:{upstream.port}{path}\n" for path in names)
     r2h = R2HProcess(
         r2h_binary,
@@ -168,12 +170,32 @@ def test_redirects_are_followed(channels, path):
     assert headers["Location"] is None
 
 
-@pytest.mark.parametrize("path", ["/loop", "/rtsp", "/playlist", "/to-playlist", "/to-extension", "/refused"])
+@pytest.mark.parametrize("path", ["/playlist", "/to-playlist", "/to-extension", "/list.m3u8"])
+def test_playlists_are_rewritten(channels, path):
+    """Whether the URL, the response or only the redirect target tells the format."""
+    status, headers, body = fetch(channels, path)
+    assert (status, headers["Content-Type"]) == (200, HLS_TYPE)
+    assert body.splitlines()[-1].startswith(b"/hls/")
+
+
+@pytest.mark.parametrize(
+    ("path", "mime", "data"), [("/flv", "video/x-flv", b"FLV\x01"), ("/file.mp4", "video/mp4", b"mp4")]
+)
+def test_other_formats_are_passed_on(channels, path, mime, data):
+    status, headers, body = fetch(channels, path)
+    assert (status, headers["Content-Type"], body) == (200, mime, data)
+    assert headers["contentFeatures.dlna.org"] is None
+
+
+def test_url_carries_the_extension(channels):
+    suffixes = {
+        path: urlsplit(channels.urls[path]).path.rsplit(".", 1)[1] for path in ("/list.m3u8", "/file.mp4", "/flv")
+    }
+    assert suffixes == {"/list.m3u8": "m3u8", "/file.mp4": "mp4", "/flv": "ts"}
+
+
+@pytest.mark.parametrize("path", ["/loop", "/rtsp", "/refused"])
 def test_unusable_upstream(channels, path):
-    if "/cast/" in channels.urls[path] and path in ("/playlist", "/to-playlist", "/to-extension"):
-        status, _, body = fetch(channels, path)
-        assert status == 200 and b"/hls/" in body
-        return
     assert fetch(channels, path)[0] == 503
     errors = [line for line in channels.log().splitlines() if "Cannot follow" in line]
     assert "upstream-key" not in str(errors)

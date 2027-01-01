@@ -87,8 +87,16 @@ function hasHashInFilename(filename) {
   return /-[a-zA-Z0-9_-]{6,}\.(js|css|png|jpg|svg|woff2?|wasm)$/i.test(filename);
 }
 
+// HTML is rewritten per request. The others are compressed already, and a plain copy also reaches clients without
+// gzip support, such as the DLNA devices that show the icon.
+const UNCOMPRESSED_EXTENSIONS = new Set([".html", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2"]);
+
+function isRuntimeTemplate(filePath) {
+  return extname(filePath).toLowerCase() === ".html";
+}
+
 function shouldGzip(filePath) {
-  return extname(filePath).toLowerCase() !== ".html";
+  return !UNCOMPRESSED_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 
 function scanDirectory(dir, baseDir = dir) {
@@ -220,7 +228,7 @@ function main() {
     const embeddedContent = gzipEncoded ? gzipDeterministic(content) : content;
     const varName = sanitizeVarName(file.path);
     const mimeType = getMimeType(file.path);
-    const etag = file.hasHash || !gzipEncoded ? null : generateEtag(embeddedContent);
+    const etag = file.hasHash || isRuntimeTemplate(file.path) ? null : generateEtag(embeddedContent);
     const guard = fileGuards.get(file.path) ?? null;
 
     totalOriginalSize += content.length;
@@ -237,7 +245,7 @@ function main() {
       guard,
     });
 
-    const cacheType = file.hasHash ? "immutable" : gzipEncoded ? "etag" : "runtime";
+    const cacheType = file.hasHash ? "immutable" : etag ? "etag" : "runtime";
     const guardLabel = guard ? `, ${guard}` : "";
     console.log(
       `  ${file.path} (${(content.length / 1000).toFixed(1)}KB → ${(embeddedContent.length / 1000).toFixed(1)}KB, ${cacheType}${guardLabel})`,
