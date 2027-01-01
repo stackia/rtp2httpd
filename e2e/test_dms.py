@@ -147,6 +147,13 @@ class TestDescription:
         )
         assert http_exchange("HEAD", url)[2] == b""
 
+    def test_presentation_url_opens_the_player(self, dms):
+        url = dms.text("presentationURL")
+        assert url == urljoin(dms.location, "/player")
+        status, headers, _ = http_exchange("GET", url)
+        assert status == 200
+        assert headers["Content-Type"].startswith("text/html")
+
     def test_same_identity_in_every_worker(self, dms):
         assert {UPnPDevice(dms.location).text("UDN") for _ in range(12)} == {dms.text("UDN")}
 
@@ -570,11 +577,13 @@ class TestConfiguration:
             r2h_binary,
             port,
             "#EXTM3U\n#EXTINF:-1,One\nrtp://239.255.7.1:5000\n",
-            ["hostname = https://tv.example/iptv", "app-path-prefix = /a&b"],
+            ["hostname = https://tv.example/iptv", "app-path-prefix = /a&b", "player-page-path = /watch"],
         )
         try:
             r2h.start()
             device = UPnPDevice(device_url(port, "/a&b"))
+            # The page is not served at the address
+            assert device.text("presentationURL") == "https://tv.example/a&b/watch"
             item = device.browse().objects[0]
             assert resource_url(item).startswith(f"http://127.0.0.1:{port}/a&b/live/")
             assert http_exchange("HEAD", resource_url(item))[0] == 200

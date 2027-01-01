@@ -225,7 +225,7 @@ char *get_server_address(void) {
   char protocol[16] = {0};
   char host[256] = {0};
   char port[16] = {0};
-  char path[1024] = {0};
+  char path[2048] = {0};
   char host_formatted[300];
   char url[2048];
   int is_default_port;

@@ -8,6 +8,7 @@
 #include "lan.h"
 #include "lan_media.h"
 #include "lan_services.h"
+#include "m3u.h"
 #include "ssdp.h"
 #include "upnp_didl.h"
 #include "upnp_soap.h"
@@ -15,6 +16,7 @@
 #include "utils.h"
 #include <netinet/in.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -197,6 +199,33 @@ static void append_service(upnp_buf_t *buf, const char *prefix, const char *name
   upnp_buf_appendf(buf, "/dlna/event/%s</eventSubURL></service>", name);
 }
 
+/* Base URL at the address the device has used for its request */
+static int request_base_url(const connection_t *c, char out[LAN_BASE_URL_SIZE]) {
+  struct in_addr local;
+
+  return lan_local_address(c, &local) < 0 ? -1 : lan_build_base_url(local, out, LAN_BASE_URL_SIZE);
+}
+
+/* Web page that control points offer to open for the device */
+static void append_presentation_url(upnp_buf_t *buf, const connection_t *c) {
+#if ENABLE_WEB_PLAYER
+  char local_url[LAN_BASE_URL_SIZE];
+  /* Unlike device endpoints, pages insist on a configured hostname */
+  char *public_url = config.hostname && config.hostname[0] ? get_server_address() : NULL;
+
+  if (public_url || request_base_url(c, local_url) == 0) {
+    upnp_buf_append_str(buf, "<presentationURL>");
+    upnp_buf_append_xml(buf, public_url ? public_url : local_url);
+    upnp_buf_append_xml(buf, config.player_page_route ? config.player_page_route : "player");
+    upnp_buf_append_str(buf, "</presentationURL>");
+  }
+  free(public_url);
+#else
+  (void)buf;
+  (void)c;
+#endif
+}
+
 static void send_description(connection_t *c) {
   const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
   char uuid[LAN_UUID_SIZE];
@@ -220,7 +249,9 @@ static void send_description(connection_t *c) {
   upnp_buf_append_str(&buf, "/" ICON_PATH "</url></icon></iconList><serviceList>");
   append_service(&buf, prefix, "ContentDirectory");
   append_service(&buf, prefix, "ConnectionManager");
-  upnp_buf_append_str(&buf, "</serviceList></device></root>\r\n");
+  upnp_buf_append_str(&buf, "</serviceList>");
+  append_presentation_url(&buf, c);
+  upnp_buf_append_str(&buf, "</device></root>\r\n");
   send_xml(c, STATUS_200, &buf);
 }
 
@@ -314,7 +345,6 @@ static void send_list(connection_t *c, const soap_message_t *request, dms_list_t
   char returned_text[16], total_text[16], update_id[16];
   char base_url[LAN_BASE_URL_SIZE];
   unsigned int start, requested, returned = 0, total = 0;
-  struct in_addr local;
   size_t max_size;
   upnp_buf_t didl;
 
@@ -324,7 +354,7 @@ static void send_list(connection_t *c, const soap_message_t *request, dms_list_t
   }
   if (list->kind == LIST_OBJECT)
     start = requested = 0;
-  if (lan_local_address(c, &local) < 0 || lan_build_base_url(local, base_url, sizeof(base_url)) < 0) {
+  if (request_base_url(c, base_url) < 0) {
     send_fault(c, UPNP_ERROR_ACTION_FAILED, "Action Failed");
     return;
   }
