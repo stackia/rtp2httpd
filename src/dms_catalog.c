@@ -65,20 +65,23 @@ static const channel_t *next_child(const dms_object_t *parent, size_t *position,
 }
 
 /* @param group NULL for the root */
+static void format_group_id(char out[DMS_OBJECT_ID_SIZE], const channel_group_t *group) {
+  if (group)
+    snprintf(out, DMS_OBJECT_ID_SIZE, "%c%s", GROUP_PREFIX, group->id);
+  else
+    snprintf(out, DMS_OBJECT_ID_SIZE, ROOT_ID);
+}
+
+/* @param group NULL for the root */
 static void set_container(dms_object_t *out, const channel_group_t *group) {
   const channel_group_t *child_group;
   size_t position = 0;
 
   memset(out, 0, sizeof(*out));
-  if (group) {
-    snprintf(out->id, sizeof(out->id), "%c%s", GROUP_PREFIX, group->id);
-    snprintf(out->parent_id, sizeof(out->parent_id), ROOT_ID);
-    out->title = group->name;
-    out->group = group;
-  } else {
-    snprintf(out->id, sizeof(out->id), ROOT_ID);
-    snprintf(out->parent_id, sizeof(out->parent_id), "-1");
-  }
+  format_group_id(out->id, group);
+  snprintf(out->parent_id, sizeof(out->parent_id), "%s", group ? ROOT_ID : "-1");
+  out->title = group ? group->name : NULL;
+  out->group = group;
   while (next_child(out, &position, &child_group))
     out->child_count++;
 }
@@ -101,10 +104,7 @@ static void set_item(dms_object_t *out, char prefix, const char *id, const chann
 static void set_channel(dms_object_t *out, const channel_t *channel, const channel_group_t *group) {
   memset(out, 0, sizeof(*out));
   format_id(out->id, CHANNEL_PREFIX, channel->id, channel, group);
-  if (group)
-    snprintf(out->parent_id, sizeof(out->parent_id), "%c%s", GROUP_PREFIX, group->id);
-  else
-    snprintf(out->parent_id, sizeof(out->parent_id), ROOT_ID);
+  format_group_id(out->parent_id, group);
   out->title = channel->name;
   out->channel = channel;
   out->group = group;

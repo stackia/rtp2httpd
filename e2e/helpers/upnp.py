@@ -48,6 +48,13 @@ class SSDPMessage:
         return cls(lines[0], headers, source)
 
 
+def wait_until(condition, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.05)
+
+
 class SSDPMonitor:
     """Collects everything sent to the SSDP group on loopback."""
 

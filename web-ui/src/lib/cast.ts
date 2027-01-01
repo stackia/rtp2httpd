@@ -74,6 +74,10 @@ export class CastError extends Error {
   }
 }
 
+export function getCastErrorCode(error: unknown): string {
+  return error instanceof CastError ? error.code : "network";
+}
+
 async function request(path: string, init?: RequestInit): Promise<unknown> {
   let response: Response;
   try {

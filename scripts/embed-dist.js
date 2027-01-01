@@ -87,16 +87,17 @@ function hasHashInFilename(filename) {
   return /-[a-zA-Z0-9_-]{6,}\.(js|css|png|jpg|svg|woff2?|wasm)$/i.test(filename);
 }
 
-// HTML is rewritten per request. The others are compressed already, and a plain copy also reaches clients without
-// gzip support, such as the DLNA devices that show the icon.
-const UNCOMPRESSED_EXTENSIONS = new Set([".html", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2"]);
+// Compressing these again saves next to nothing, and a plain copy also reaches clients without gzip support, such as the
+// DLNA devices that show the icon.
+const COMPRESSED_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".woff", ".woff2"]);
 
+// HTML is rewritten per request
 function isRuntimeTemplate(filePath) {
   return extname(filePath).toLowerCase() === ".html";
 }
 
 function shouldGzip(filePath) {
-  return !UNCOMPRESSED_EXTENSIONS.has(extname(filePath).toLowerCase());
+  return !isRuntimeTemplate(filePath) && !COMPRESSED_EXTENSIONS.has(extname(filePath).toLowerCase());
 }
 
 function scanDirectory(dir, baseDir = dir) {

@@ -4,7 +4,7 @@
 #include "epg.h"
 #include "http.h"
 #include "http_fetch.h"
-#include "lan.h"
+#include "lan_media.h"
 #include "service.h"
 #include "url_template.h"
 #include "utils.h"
@@ -222,7 +222,6 @@ static void select_local_host(char *host, size_t host_size) {
 /* A configured hostname (optionally with protocol, port and path) wins over the
  * interface addresses. The app path prefix replaces any path in the hostname. */
 char *get_server_address(void) {
-  const char *server_port = "5140";
   char protocol[16] = {0};
   char host[256] = {0};
   char port[16] = {0};
@@ -231,14 +230,6 @@ char *get_server_address(void) {
   char url[2048];
   int is_default_port;
   int written;
-
-  /* Unix socket listeners do not provide a usable HTTP authority */
-  for (bindaddr_t *ba = bind_addresses; ba; ba = ba->next) {
-    if (ba->type == BIND_ADDR_TCP && ba->service) {
-      server_port = ba->service;
-      break;
-    }
-  }
 
   if (!config.hostname || config.hostname[0] == '\0') {
     select_local_host(host, sizeof(host));
@@ -252,7 +243,7 @@ char *get_server_address(void) {
   if (protocol[0] == '\0') {
     snprintf(protocol, sizeof(protocol), "http");
     if (port[0] == '\0')
-      snprintf(port, sizeof(port), "%s", server_port);
+      snprintf(port, sizeof(port), "%s", bindaddr_first_port());
   }
 
   if (format_host_for_url(host, host_formatted, sizeof(host_formatted)) != 0)
@@ -919,7 +910,7 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                     {"tvg-logo", logo, sizeof(logo)},
                     {"tvg-chno", tvg_chno, sizeof(tvg_chno)}};
 
-  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
+  if (!lan_media_enabled())
     return;
 
   for (size_t i = 0; i < ARRAY_SIZE(attributes); i++) {

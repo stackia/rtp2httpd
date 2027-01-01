@@ -27,6 +27,10 @@
 #define LAN_RANGE_SIZE 22 /* two Unix timestamps of up to ten digits and '-' */
 #define LAN_MEDIA_ID_SIZE (CHANNEL_ID_LEN + 1 + LAN_RANGE_SIZE)
 
+/** Whether any feature that hands out these URLs is on. Without one there is no
+ * need for the channel index either. */
+int lan_media_enabled(void);
+
 /* Issue a URL for an HTTP resource referenced by a playlist.
  * @param scope connection_t.media_id of the request for the playlist */
 int lan_media_resource_url(const char *scope, const char *url, char *out, size_t size);

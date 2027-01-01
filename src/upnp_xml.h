@@ -35,6 +35,9 @@ int upnp_buf_appendf(upnp_buf_t *buf, const char *format, ...) __attribute__((fo
  */
 int upnp_buf_append_xml(upnp_buf_t *buf, const char *text);
 
+/** Size of well-formed text once upnp_buf_append_xml() has escaped it. */
+size_t upnp_xml_escaped_size(const char *text);
+
 /** Append "<name>value</name>" with the value escaped. */
 int upnp_buf_append_element(upnp_buf_t *buf, const char *name, const char *value);
 
@@ -65,9 +68,10 @@ typedef struct {
 } xml_name_t;
 
 /* Non-validating, namespace-aware UTF-8 reader over a complete document. It
- * neither allocates nor modifies the input. Attributes other than
- * namespace declarations are skipped, no document read here needs them. Document type declarations are
- * rejected, so there are no entities to expand beyond the predefined ones. */
+ * neither allocates nor modifies the input. Attributes other than namespace
+ * declarations are skipped, no document read here needs them. Document type
+ * declarations are rejected, so there are no entities to expand beyond the
+ * predefined ones. */
 typedef struct {
   const char *pos;
   const char *end;

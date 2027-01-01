@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
-#include <sys/socket.h>
 
 #define DEVICE_TYPE "urn:schemas-upnp-org:device:MediaServer:1"
 #define CONTENT_DIRECTORY_TYPE "urn:schemas-upnp-org:service:ContentDirectory:1"
@@ -83,6 +82,16 @@ static const char *const service_types[] = {
   "<relatedStateVariable>" variable "</relatedStateVariable></argument>"
 #define VARIABLE(name, type, events, extra)                                                                            \
   "<stateVariable sendEvents=\"" events "\"><name>" name "</name><dataType>" type "</dataType>" extra "</stateVariable>"
+/* Common to Browse and Search */
+#define LIST_ARGUMENTS                                                                                                 \
+  ARGUMENT("Filter", "in", "A_ARG_TYPE_Filter")                                                                        \
+  ARGUMENT("StartingIndex", "in", "A_ARG_TYPE_Index")                                                                  \
+  ARGUMENT("RequestedCount", "in", "A_ARG_TYPE_Count")                                                                 \
+  ARGUMENT("SortCriteria", "in", "A_ARG_TYPE_SortCriteria")                                                            \
+  ARGUMENT("Result", "out", "A_ARG_TYPE_Result")                                                                       \
+  ARGUMENT("NumberReturned", "out", "A_ARG_TYPE_Count")                                                                \
+  ARGUMENT("TotalMatches", "out", "A_ARG_TYPE_Count")                                                                  \
+  ARGUMENT("UpdateID", "out", "A_ARG_TYPE_UpdateID")
 #define ALLOWED(value) "<allowedValue>" value "</allowedValue>"
 
 static const char content_directory_scpd[] =
@@ -93,25 +102,11 @@ static const char content_directory_scpd[] =
     ACTION("Browse",
            ARGUMENT("ObjectID", "in", "A_ARG_TYPE_ObjectID")
            ARGUMENT("BrowseFlag", "in", "A_ARG_TYPE_BrowseFlag")
-           ARGUMENT("Filter", "in", "A_ARG_TYPE_Filter")
-           ARGUMENT("StartingIndex", "in", "A_ARG_TYPE_Index")
-           ARGUMENT("RequestedCount", "in", "A_ARG_TYPE_Count")
-           ARGUMENT("SortCriteria", "in", "A_ARG_TYPE_SortCriteria")
-           ARGUMENT("Result", "out", "A_ARG_TYPE_Result")
-           ARGUMENT("NumberReturned", "out", "A_ARG_TYPE_Count")
-           ARGUMENT("TotalMatches", "out", "A_ARG_TYPE_Count")
-           ARGUMENT("UpdateID", "out", "A_ARG_TYPE_UpdateID"))
+           LIST_ARGUMENTS)
     ACTION("Search",
            ARGUMENT("ContainerID", "in", "A_ARG_TYPE_ObjectID")
            ARGUMENT("SearchCriteria", "in", "A_ARG_TYPE_SearchCriteria")
-           ARGUMENT("Filter", "in", "A_ARG_TYPE_Filter")
-           ARGUMENT("StartingIndex", "in", "A_ARG_TYPE_Index")
-           ARGUMENT("RequestedCount", "in", "A_ARG_TYPE_Count")
-           ARGUMENT("SortCriteria", "in", "A_ARG_TYPE_SortCriteria")
-           ARGUMENT("Result", "out", "A_ARG_TYPE_Result")
-           ARGUMENT("NumberReturned", "out", "A_ARG_TYPE_Count")
-           ARGUMENT("TotalMatches", "out", "A_ARG_TYPE_Count")
-           ARGUMENT("UpdateID", "out", "A_ARG_TYPE_UpdateID"))
+           LIST_ARGUMENTS)
     "</actionList><serviceStateTable>"
     VARIABLE("SearchCapabilities", "string", "no", "")
     VARIABLE("SortCapabilities", "string", "no", "")
@@ -240,18 +235,17 @@ static void append_object(upnp_buf_t *buf, const dms_object_t *object, const cha
     didl_append_container(buf, &container, filter);
   } else {
     char url[LAN_MEDIA_URL_SIZE];
-    const channel_format_t *format = object->format;
     const char *logo = object->channel->logo;
     didl_item_t item = {.id = object->id,
                         .parent_id = object->parent_id,
                         .ref_id = object->ref_id,
                         .title = object->title,
                         .channel_number = object->channel->number,
-                        .mime = format ? format->mime : NULL,
+                        .mime = channel_format_mime(object->format),
                         .url = url};
 
     /* No ticket: the media server never runs with a token */
-    if (snprintf(url, sizeof(url), "%slive/%s%s", base_url, object->media_id, format ? format->suffix : ".ts") >=
+    if (snprintf(url, sizeof(url), "%slive/%s%s", base_url, object->media_id, channel_format_suffix(object->format)) >=
         (int)sizeof(url)) {
       buf->failed = 1;
       return;
@@ -263,99 +257,74 @@ static void append_object(upnp_buf_t *buf, const dms_object_t *object, const cha
   }
 }
 
-/* Size of markup once it is escaped as the text of the Result argument */
-static size_t escaped_size(const char *text) {
-  size_t size = 0;
-
-  for (; *text; text++) {
-    switch (*text) {
-    case '&':
-      size += 5;
-      break;
-    case '<':
-    case '>':
-      size += 4;
-      break;
-    case '"':
-    case '\'':
-      size += 6;
-      break;
-    default:
-      size++;
-    }
-  }
-  return size;
-}
-
-static int request_base_url(const connection_t *c, char *out, size_t size) {
-  struct sockaddr_in local;
-  socklen_t len = sizeof(local);
-
-  if (getsockname(c->fd, (struct sockaddr *)&local, &len) != 0 || local.sin_family != AF_INET)
-    return -1;
-  return lan_build_base_url(local.sin_addr, out, size);
-}
-
-/* Objects of a response: the children of a container, or the matches of a search */
+/* Objects of a response */
 typedef struct {
-  const dms_object_t *parent; /* NULL for a search */
+  enum { LIST_OBJECT, LIST_CHILDREN, LIST_MATCHES } kind;
+  dms_object_t object; /* The object itself or the container */
   size_t position;
   dms_search_t search;
 } dms_list_t;
 
 static int list_next(dms_list_t *list, dms_object_t *out) {
-  return list->parent ? dms_catalog_next(list->parent, &list->position, out) : dms_search_next(&list->search, out);
+  if (list->kind == LIST_MATCHES)
+    return dms_search_next(&list->search, out);
+  if (list->kind == LIST_CHILDREN)
+    return dms_catalog_next(&list->object, &list->position, out);
+  *out = list->object;
+  return list->position++ == 0 ? 0 : -1;
 }
 
 /* Append the requested page of a list, as far as it fits.
- * @param total Set to the length of the list if it is a search
+ * @param total Set to the length of the list
  * @return Number of objects written */
 static unsigned int append_page(upnp_buf_t *buf, dms_list_t *list, unsigned int start, unsigned int requested,
                                 size_t max_size, const char *base_url, const char *filter, unsigned int *total) {
-  size_t used = escaped_size(buf->data);
-  unsigned int seen = 0;
+  size_t used = upnp_xml_escaped_size(buf->data);
   unsigned int returned = 0;
+  int is_full = 0;
   dms_object_t object;
 
-  while (seen < start && list_next(list, &object) == 0)
-    seen++;
-
-  /* 0 requests all of them */
-  while ((requested == 0 || returned < requested) && list_next(list, &object) == 0) {
+  for (*total = 0; list_next(list, &object) == 0; (*total)++) {
     size_t before = buf->len;
 
-    seen++;
+    if (*total < start)
+      continue;
+    /* 0 requests all of them */
+    if (is_full || (requested > 0 && returned == requested)) {
+      if (list->kind == LIST_MATCHES) /* Only going through them tells how many there are */
+        continue;
+      *total = list->object.child_count;
+      break;
+    }
     append_object(buf, &object, base_url, filter);
     if (buf->failed)
       return 0;
-    used += escaped_size(buf->data + before);
+    used += upnp_xml_escaped_size(buf->data + before);
     if (used > max_size && returned > 0) {
       upnp_buf_truncate(buf, before);
-      break;
+      is_full = 1;
+    } else {
+      returned++;
     }
-    returned++;
-  }
-
-  if (!list->parent) {
-    while (list_next(list, &object) == 0)
-      seen++;
-    *total = seen;
   }
   return returned;
 }
 
-/* Answer with a single object, or with a page of a list
- * @param object NULL to use list, whose length is total unless it is a search */
-static void send_objects(connection_t *c, const soap_message_t *request, const dms_object_t *object, dms_list_t *list,
-                         unsigned int start, unsigned int requested, unsigned int total) {
-  const char *filter = soap_arg(request, "Filter");
+static void send_list(connection_t *c, const soap_message_t *request, dms_list_t *list) {
   char returned_text[16], total_text[16], update_id[16];
-  char base_url[1100];
-  unsigned int returned = 1;
+  char base_url[LAN_BASE_URL_SIZE];
+  unsigned int start, requested, returned = 0, total = 0;
+  struct in_addr local;
   size_t max_size;
   upnp_buf_t didl;
 
-  if (request_base_url(c, base_url, sizeof(base_url)) < 0) {
+  if (soap_arg_ui4(request, "StartingIndex", &start) < 0 || soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
+    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
+    return;
+  }
+  if (list->kind == LIST_OBJECT)
+    start = requested = 0;
+  if (lan_local_address(c, &local) < 0 || lan_build_base_url(local, base_url, sizeof(base_url)) < 0) {
     send_fault(c, UPNP_ERROR_ACTION_FAILED, "Action Failed");
     return;
   }
@@ -367,10 +336,8 @@ static void send_objects(connection_t *c, const soap_message_t *request, const d
 
   upnp_buf_init(&didl, MAX_RESULT_SIZE + 65536);
   didl_begin(&didl);
-  if (object)
-    append_object(&didl, object, base_url, filter);
-  else if (!didl.failed)
-    returned = append_page(&didl, list, start, requested, max_size, base_url, filter, &total);
+  if (!didl.failed)
+    returned = append_page(&didl, list, start, requested, max_size, base_url, soap_arg(request, "Filter"), &total);
   didl_end(&didl);
   if (didl.failed) {
     upnp_buf_free(&didl);
@@ -397,49 +364,33 @@ static void send_objects(connection_t *c, const soap_message_t *request, const d
 static void handle_browse(connection_t *c, const soap_message_t *request) {
   const char *object_id = soap_arg(request, "ObjectID");
   const char *flag = soap_arg(request, "BrowseFlag");
-  unsigned int start, requested;
-  dms_object_t object;
-  dms_list_t list = {.parent = &object};
-  int metadata;
+  dms_list_t list = {.kind = LIST_CHILDREN};
 
-  if (!object_id || !flag || soap_arg_ui4(request, "StartingIndex", &start) < 0 ||
-      soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
+  if (flag && strcmp(flag, "BrowseMetadata") == 0)
+    list.kind = LIST_OBJECT;
+  else if (!flag || strcmp(flag, "BrowseDirectChildren") != 0)
+    object_id = NULL;
+  if (!object_id)
     send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
-    return;
-  }
-  metadata = strcmp(flag, "BrowseMetadata") == 0;
-  if (!metadata && strcmp(flag, "BrowseDirectChildren") != 0) {
-    send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
-    return;
-  }
-  if (dms_catalog_find(object_id, &object) < 0 || (!metadata && object.media_id)) {
+  else if (dms_catalog_find(object_id, &list.object) < 0 || (list.kind == LIST_CHILDREN && list.object.media_id))
     send_fault(c, ERROR_NO_SUCH_OBJECT, "No such object");
-    return;
-  }
-  send_objects(c, request, metadata ? &object : NULL, &list, start, requested, metadata ? 1 : object.child_count);
+  else
+    send_list(c, request, &list);
 }
 
 static void handle_search(connection_t *c, const soap_message_t *request) {
   const char *container_id = soap_arg(request, "ContainerID");
   const char *criteria = soap_arg(request, "SearchCriteria");
-  unsigned int start, requested;
-  dms_object_t container;
-  dms_list_t list = {0};
+  dms_list_t list = {.kind = LIST_MATCHES};
 
-  if (!container_id || !criteria || soap_arg_ui4(request, "StartingIndex", &start) < 0 ||
-      soap_arg_ui4(request, "RequestedCount", &requested) < 0) {
+  if (!container_id || !criteria)
     send_fault(c, UPNP_ERROR_INVALID_ARGS, "Invalid Args");
-    return;
-  }
-  if (dms_catalog_find(container_id, &container) < 0 || container.media_id) {
+  else if (dms_catalog_find(container_id, &list.object) < 0 || list.object.media_id)
     send_fault(c, ERROR_NO_SUCH_CONTAINER, "No such container");
-    return;
-  }
-  if (dms_search_init(&list.search, &container, criteria) < 0) {
+  else if (dms_search_init(&list.search, &list.object, criteria) < 0)
     send_fault(c, ERROR_INVALID_SEARCH_CRITERIA, "Unsupported or invalid search criteria");
-    return;
-  }
-  send_objects(c, request, NULL, &list, start, requested, 0);
+  else
+    send_list(c, request, &list);
 }
 
 static void handle_content_directory(connection_t *c, const soap_message_t *request) {
@@ -541,7 +492,7 @@ static void handle_control(connection_t *c, dms_service_t service) {
 
 static const route_t *find_route(const char *path, size_t path_len) {
   for (size_t i = 0; i < ARRAY_SIZE(routes); i++) {
-    if (strlen(routes[i].path) == path_len && memcmp(routes[i].path, path, path_len) == 0)
+    if (http_path_equals(path, path_len, routes[i].path))
       return &routes[i];
   }
   return NULL;
@@ -561,7 +512,6 @@ static void send_scpd(connection_t *c, const char *scpd) {
 
 int dms_route(connection_t *c, const char *path, size_t path_len) {
   const route_t *route = enabled ? find_route(path, path_len) : NULL;
-  int is_read = strcasecmp(c->http_req->method, "GET") == 0 || strcasecmp(c->http_req->method, "HEAD") == 0;
 
   if (!route)
     return 0;
@@ -576,27 +526,19 @@ int dms_route(connection_t *c, const char *path, size_t path_len) {
 
   switch (route->endpoint) {
   case ENDPOINT_DESCRIPTION:
-    if (is_read)
+    if (http_require_get(c))
       send_description(c);
-    else
-      http_send_405(c, "GET, HEAD");
     break;
   case ENDPOINT_SCPD:
-    if (!is_read)
-      http_send_405(c, "GET, HEAD");
-    else if (route->service == DMS_SERVICE_CONTENT_DIRECTORY)
-      send_scpd(c, content_directory_scpd);
-    else
-      send_scpd(c, connection_manager_scpd);
+    if (http_require_get(c))
+      send_scpd(c, route->service == DMS_SERVICE_CONTENT_DIRECTORY ? content_directory_scpd : connection_manager_scpd);
     break;
   case ENDPOINT_CONTROL:
     handle_control(c, route->service);
     break;
   case ENDPOINT_ICON:
-    if (is_read)
+    if (http_require_get(c))
       handle_embedded_file(c, ICON_FILE);
-    else
-      http_send_405(c, "GET, HEAD");
     break;
   case ENDPOINT_EVENTS:
     dms_events_handle_request(c, route->service);
@@ -607,6 +549,9 @@ int dms_route(connection_t *c, const char *path, size_t path_len) {
 
 /* ── Lifecycle ─────────────────────────────────────────────────────── */
 
+/* A configured token wins over dlna-dms, which takes effect again without it */
+int dms_configured(void) { return config.dlna_dms && !lan_token_required(); }
+
 void dms_apply_config(int is_owner) {
   static char uuid[LAN_UUID_SIZE];
   static const ssdp_device_t device = {.uuid = uuid,
@@ -615,8 +560,7 @@ void dms_apply_config(int is_owner) {
   int was_enabled = enabled;
   char new_uuid[LAN_UUID_SIZE];
 
-  /* A configured token wins over dlna-dms, which takes effect again without it */
-  enabled = config.dlna_dms && !lan_token_required();
+  enabled = dms_configured();
   if (!is_owner)
     return;
   if (!enabled) {

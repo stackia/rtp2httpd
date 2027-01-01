@@ -1,5 +1,6 @@
 #include "dms_search.h"
 #include "upnp_didl.h"
+#include "utils.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,19 @@ typedef struct {
   int nesting;
 } parser_t;
 
+typedef enum {
+  OP_NOT_EQUAL,
+  OP_LESS_EQUAL,
+  OP_GREATER_EQUAL,
+  OP_EQUAL,
+  OP_LESS,
+  OP_GREATER,
+  OP_CONTAINS,
+  OP_NOT_CONTAINS,
+  OP_DERIVED_FROM,
+  OP_COUNT,
+} operator_t;
+
 static int parse_or(parser_t *parser);
 
 static void skip_space(parser_t *parser) {
@@ -23,22 +37,13 @@ static void skip_space(parser_t *parser) {
     parser->pos++;
 }
 
-/* Consume a word, which must not continue with another letter */
-static int accept_word(parser_t *parser, const char *word) {
-  size_t len = strlen(word);
+/* Consume a word or symbol. A word must not go on with another letter. */
+static int accept_token(parser_t *parser, const char *token) {
+  size_t len = strlen(token);
 
   skip_space(parser);
-  if (strncasecmp(parser->pos, word, len) != 0 || isalnum((unsigned char)parser->pos[len]))
-    return 0;
-  parser->pos += len;
-  return 1;
-}
-
-static int accept_symbol(parser_t *parser, const char *symbol) {
-  size_t len = strlen(symbol);
-
-  skip_space(parser);
-  if (strncmp(parser->pos, symbol, len) != 0)
+  if (strncasecmp(parser->pos, token, len) != 0 ||
+      (isalpha((unsigned char)token[0]) && isalnum((unsigned char)parser->pos[len])))
     return 0;
   parser->pos += len;
   return 1;
@@ -48,7 +53,7 @@ static int accept_symbol(parser_t *parser, const char *symbol) {
 static int parse_string(parser_t *parser, char out[MAX_CRITERIA]) {
   size_t len = 0;
 
-  if (!accept_symbol(parser, "\""))
+  if (!accept_token(parser, "\""))
     return -1;
   while (*parser->pos && *parser->pos != '"') {
     if (*parser->pos == '\\' && parser->pos[1])
@@ -56,7 +61,7 @@ static int parse_string(parser_t *parser, char out[MAX_CRITERIA]) {
     out[len++] = *parser->pos++;
   }
   out[len] = '\0';
-  return accept_symbol(parser, "\"") ? 0 : -1;
+  return accept_token(parser, "\"") ? 0 : -1;
 }
 
 /* NULL if the object does not have the property */
@@ -64,7 +69,7 @@ static const char *property_value(const dms_object_t *object, const char *name) 
   if (strcmp(name, "dc:title") == 0)
     return object->title;
   if (strcmp(name, "upnp:class") == 0)
-    return object->media_id ? didl_item_class(object->format ? object->format->mime : NULL) : DIDL_CLASS_CONTAINER;
+    return object->media_id ? didl_item_class(channel_format_mime(object->format)) : DIDL_CLASS_CONTAINER;
   if (strcmp(name, "@id") == 0)
     return object->id;
   if (strcmp(name, "@parentID") == 0)
@@ -82,11 +87,22 @@ static int is_derived_from(const char *value, const char *base) {
 /* All parse functions return whether the object matches, or -1 for a syntax
  * error. Both sides of an operator are always parsed. */
 static int parse_relation(parser_t *parser) {
-  static const char *const symbols[] = {"!=", "<=", ">=", "=", "<", ">"};
+  /* Longer ones before those they start with */
+  static const char *const operators[OP_COUNT] = {
+      [OP_NOT_EQUAL] = "!=",
+      [OP_LESS_EQUAL] = "<=",
+      [OP_GREATER_EQUAL] = ">=",
+      [OP_EQUAL] = "=",
+      [OP_LESS] = "<",
+      [OP_GREATER] = ">",
+      [OP_CONTAINS] = "contains",
+      [OP_NOT_CONTAINS] = "doesNotContain",
+      [OP_DERIVED_FROM] = "derivedfrom",
+  };
   char name[MAX_PROPERTY], expected[MAX_CRITERIA];
   const char *value;
   size_t len;
-  int order;
+  int op = 0;
 
   skip_space(parser);
   len = strcspn(parser->pos, " \t\r\n\v\f!<>=()\"");
@@ -96,60 +112,56 @@ static int parse_relation(parser_t *parser) {
   parser->pos += len;
   value = property_value(parser->object, name);
 
-  if (accept_word(parser, "exists")) {
-    if (accept_word(parser, "true"))
+  if (accept_token(parser, "exists")) {
+    if (accept_token(parser, "true"))
       return value != NULL;
-    return accept_word(parser, "false") ? value == NULL : -1;
+    return accept_token(parser, "false") ? value == NULL : -1;
   }
-  if (accept_word(parser, "contains"))
-    return parse_string(parser, expected) < 0 ? -1 : value && strcasestr(value, expected);
-  if (accept_word(parser, "doesNotContain"))
-    return parse_string(parser, expected) < 0 ? -1 : value && !strcasestr(value, expected);
-  if (accept_word(parser, "derivedfrom"))
-    return parse_string(parser, expected) < 0 ? -1 : value && is_derived_from(value, expected);
 
-  for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
-    if (!accept_symbol(parser, symbols[i]))
-      continue;
-    if (parse_string(parser, expected) < 0)
-      return -1;
-    if (!value)
-      return 0;
-    order = strcasecmp(value, expected);
-    switch (i) {
-    case 0:
-      return order != 0;
-    case 1:
-      return order <= 0;
-    case 2:
-      return order >= 0;
-    case 3:
-      return order == 0;
-    case 4:
-      return order < 0;
-    default:
-      return order > 0;
-    }
+  while (op < OP_COUNT && !accept_token(parser, operators[op]))
+    op++;
+  if (op == OP_COUNT || parse_string(parser, expected) < 0)
+    return -1;
+  if (!value)
+    return 0;
+  switch ((operator_t)op) {
+  case OP_NOT_EQUAL:
+    return strcasecmp(value, expected) != 0;
+  case OP_LESS_EQUAL:
+    return strcasecmp(value, expected) <= 0;
+  case OP_GREATER_EQUAL:
+    return strcasecmp(value, expected) >= 0;
+  case OP_EQUAL:
+    return strcasecmp(value, expected) == 0;
+  case OP_LESS:
+    return strcasecmp(value, expected) < 0;
+  case OP_GREATER:
+    return strcasecmp(value, expected) > 0;
+  case OP_CONTAINS:
+    return strcasestr(value, expected) != NULL;
+  case OP_NOT_CONTAINS:
+    return strcasestr(value, expected) == NULL;
+  default:
+    return is_derived_from(value, expected);
   }
-  return -1;
 }
 
 static int parse_term(parser_t *parser) {
   int result;
 
-  if (!accept_symbol(parser, "("))
+  if (!accept_token(parser, "("))
     return parse_relation(parser);
   if (++parser->nesting > MAX_NESTING)
     return -1;
   result = parse_or(parser);
   parser->nesting--;
-  return result >= 0 && accept_symbol(parser, ")") ? result : -1;
+  return result >= 0 && accept_token(parser, ")") ? result : -1;
 }
 
 static int parse_and(parser_t *parser) {
   int result = parse_term(parser);
 
-  while (result >= 0 && accept_word(parser, "and")) {
+  while (result >= 0 && accept_token(parser, "and")) {
     int right = parse_term(parser);
     result = right < 0 ? -1 : result && right;
   }
@@ -159,7 +171,7 @@ static int parse_and(parser_t *parser) {
 static int parse_or(parser_t *parser) {
   int result = parse_and(parser);
 
-  while (result >= 0 && accept_word(parser, "or")) {
+  while (result >= 0 && accept_token(parser, "or")) {
     int right = parse_and(parser);
     result = right < 0 ? -1 : result || right;
   }
@@ -168,7 +180,7 @@ static int parse_or(parser_t *parser) {
 
 static int matches(const dms_object_t *object, const char *criteria) {
   parser_t parser = {.pos = criteria, .object = object};
-  int result = accept_symbol(&parser, "*") ? 1 : parse_or(&parser);
+  int result = accept_token(&parser, "*") ? 1 : parse_or(&parser);
 
   skip_space(&parser);
   return *parser.pos ? -1 : result;

@@ -71,6 +71,7 @@ static void request_finish(upnp_request_t *request, upnp_result_t result) {
       .local_addr = request->local_addr,
   };
 
+  input[request->input_len] = '\0';
   /* Released first, so the callback can start the next request freely */
   request->input = NULL;
   request_free(request);
@@ -211,7 +212,6 @@ static void request_progress(int fd, uint32_t events, void *user_data) {
     if (received == 0) {
       /* Without any length the end of the connection ends the body */
       int complete = request->status && !request->is_chunked && request->content_length < 0;
-      request->input[request->input_len] = '\0';
       request_finish(request, complete ? UPNP_RESULT_RESPONSE : UPNP_RESULT_INVALID);
       return;
     }
@@ -230,8 +230,6 @@ static void request_progress(int fd, uint32_t events, void *user_data) {
     }
 
     if (result != 0) {
-      if (result > 0)
-        request->input[request->input_len] = '\0';
       request_finish(request, result > 0    ? UPNP_RESULT_RESPONSE
                               : result < -1 ? UPNP_RESULT_TOO_LARGE
                                             : UPNP_RESULT_INVALID);
@@ -284,11 +282,8 @@ upnp_request_t *upnp_request_start(const upnp_request_params_t *params, upnp_res
     goto fail;
   }
   if (worker_add_fd(request->fd, POLLER_IN | POLLER_OUT | POLLER_HUP | POLLER_ERR | POLLER_RDHUP, request_progress,
-                    request) < 0) {
-    close(request->fd);
-    request->fd = -1;
+                    request) < 0)
     goto fail;
-  }
 
   request->next = requests;
   requests = request;

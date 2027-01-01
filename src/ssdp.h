@@ -6,9 +6,9 @@
 #include <stdint.h>
 
 /* SSDP (UDP 1900) for the DLNA media server and controller. Only worker 0 calls
- * these functions, so any number of workers looks like one host on the network. It does
- * so while there is a published device or a listener, on the interfaces chosen
- * by lan_get_interfaces(). */
+ * these functions, so any number of workers looks like one host on the network.
+ * The sockets are open while there is a published device or a listener, on the
+ * interfaces chosen by lan_get_interfaces(). */
 
 #define SSDP_MAX_TYPES 3
 

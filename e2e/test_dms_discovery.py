@@ -25,6 +25,7 @@ from helpers import (
     ssdp_socket,
     subscribe,
     wait_for_port,
+    wait_until,
 )
 
 pytestmark = pytest.mark.multicast
@@ -103,13 +104,6 @@ def receiver():
     receiver = EventReceiver()
     yield receiver
     receiver.close()
-
-
-def wait_until(condition, timeout: float = 8.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline, "condition not met in time"
-        time.sleep(0.05)
 
 
 class TestAnnouncements:

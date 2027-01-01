@@ -31,6 +31,12 @@ typedef struct {
  * the upstream decides what a device gets. */
 const channel_format_t *channel_format(const char *url);
 
+/** File extension with leading dot. @param format NULL for MPEG-TS */
+const char *channel_format_suffix(const channel_format_t *format);
+
+/** MIME type, or NULL for MPEG-TS, whose type depends on who serves it. */
+const char *channel_format_mime(const channel_format_t *format);
+
 /* One live line of a channel */
 typedef struct {
   char id[CHANNEL_ID_LEN + 1];    /* Derived from service_path */

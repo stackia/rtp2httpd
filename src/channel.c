@@ -100,6 +100,10 @@ const channel_format_t *channel_format(const char *url) {
   return NULL;
 }
 
+const char *channel_format_suffix(const channel_format_t *format) { return format ? format->suffix : ".ts"; }
+
+const char *channel_format_mime(const channel_format_t *format) { return format ? format->mime : NULL; }
+
 static void free_source(channel_source_t *source) {
   free(source->label);
   free(source->service_path);

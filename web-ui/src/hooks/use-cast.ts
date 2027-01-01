@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import {
   type CastDevice,
-  CastError,
   type CastSelection,
   castApi,
   castTimeline,
+  getCastErrorCode,
   isCastActive,
   isCastBusy,
   sameCast,
@@ -66,6 +66,10 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
   const pendingCommandsRef = useRef(0);
   const resumeRef = useRef<Date | null>(null);
 
+  const selected = useMemo<CastSelection | null>(
+    () => (sourcePath ? { source: sourcePath, catchup } : null),
+    [sourcePath, catchup],
+  );
   const device = target ? (devices.find((item) => item.id === target.id) ?? null) : null;
 
   const changeTarget = useCallback((next: CastTarget | null) => {
@@ -82,7 +86,6 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
   const followDevice = useEffectEvent((current: CastSelection) => {
     requestedSourceRef.current = current;
     ignoredSourceRef.current = null;
-    const selected = sourcePath ? { source: sourcePath, catchup } : null;
     if (!sameCast(current, selected) && !onRemoteSource(current)) ignoredSourceRef.current = selected;
   });
 
@@ -119,8 +122,7 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
       }
     } catch (error) {
       if (generation !== commandGenRef.current) return;
-      const code = error instanceof CastError ? error.code : "network";
-      setListError(code);
+      setListError(getCastErrorCode(error));
       if (isRestoring) changeTarget(null);
     }
   });
@@ -156,7 +158,7 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
       await command();
       return true;
     } catch (error) {
-      setCommandError(error instanceof CastError ? error.code : "network");
+      setCommandError(getCastErrorCode(error));
       return false;
     } finally {
       commandGenRef.current++;
@@ -170,7 +172,7 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
       await castApi.search();
     } catch (error) {
       setIsSearching(false);
-      setListError(error instanceof CastError ? error.code : "network");
+      setListError(getCastErrorCode(error));
     }
   }, []);
 
@@ -218,42 +220,39 @@ export function useCast({ sourcePath, catchup, onHandoff, onResume, ready, onRem
 
   /** Send the selected channel again after the device stopped or failed. */
   const restart = useCallback(() => {
-    if (target && sourcePath) void play(target.id, { source: sourcePath, catchup });
-  }, [target, sourcePath, catchup, play]);
+    if (target && selected) void play(target.id, selected);
+  }, [target, selected, play]);
 
   /** Stop the device but stay in cast mode, so that the page does not start playing by itself. */
   const stop = useCallback(() => {
     // Suppress a seek or channel change still waiting for its debounce timer.
-    ignoredSourceRef.current = sourcePath ? { source: sourcePath, catchup } : null;
+    ignoredSourceRef.current = selected;
     if (target) void stopDevice(target.id);
-  }, [target, sourcePath, catchup, stopDevice]);
+  }, [target, selected, stopDevice]);
 
   /** Leave cast mode for playback in the page, once the device has stopped. */
   const playHere = useCallback(async () => {
     if (!target) return;
-    ignoredSourceRef.current = sourcePath ? { source: sourcePath, catchup } : null;
+    ignoredSourceRef.current = selected;
     if (!device || !isCastActive(device.state)) changeTarget(null);
     else {
       const timeline = castTimeline(device.catchup, device.elapsedMs ?? 0);
       resumeRef.current =
-        timeline && device.source === sourcePath && device.catchup === catchup
-          ? new Date(Math.min(timeline.end - 1, timeline.position) * 1000)
-          : null;
+        timeline && sameCast(device, selected) ? new Date(Math.min(timeline.end - 1, timeline.position) * 1000) : null;
       if (await stopDevice(target.id)) setIsLeaving(true);
     }
-  }, [target, device, stopDevice, changeTarget, sourcePath, catchup]);
+  }, [target, device, stopDevice, changeTarget, selected]);
 
   // Zapping in the page changes the channel at the device
   const deviceId = target?.id;
   useEffect(() => {
-    if (!deviceId || isRestoring || !sourcePath) return;
+    if (!deviceId || isRestoring || !selected) return;
     const timer = window.setTimeout(() => {
-      const selection = { source: sourcePath, catchup };
-      if (sameCast(selection, requestedSourceRef.current) || sameCast(selection, ignoredSourceRef.current)) return;
-      void play(deviceId, selection);
+      if (sameCast(selected, requestedSourceRef.current) || sameCast(selected, ignoredSourceRef.current)) return;
+      void play(deviceId, selected);
     }, CHANNEL_CHANGE_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [deviceId, isRestoring, sourcePath, catchup, play]);
+  }, [deviceId, isRestoring, selected, play]);
 
   return {
     enabled,
