@@ -25,8 +25,6 @@ Then choose `rtp2httpd` under "Media servers", "Network devices", or "DLNA" in y
 lan-device-name = Living room IPTV
 ```
 
-To open the web player from Windows, right-click the device under "Network" and choose "View device webpage". The link uses `hostname` if it is set, and the LAN IP address of the server otherwise.
-
 ## Relationship to r2h-token
 
 DLNA devices cannot send a token, so the media server is disabled automatically whenever `r2h-token` is set, even if `dlna-dms` is explicitly enabled in the configuration file or on the command line. While disabled, it sends no announcements, answers no searches, and offers neither the channel directory nor event subscriptions. A warning is logged.
