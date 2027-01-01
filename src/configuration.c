@@ -38,7 +38,8 @@ enum long_option_e {
   OPT_DLNA_DMC,
   OPT_LAN_INTERFACE,
   OPT_LAN_DEVICE_NAME,
-  OPT_LAN_DEVICE_ID
+  OPT_LAN_DEVICE_ID,
+  OPT_STRIP_TS_NULL_PACKETS
 };
 
 typedef enum {
@@ -79,6 +80,7 @@ static const option_def_t options[] = {
     {"udpxy", 'U', OPTION_BOOL, FIELD(udpxy), 0, "yes", 0, 0},
     {"xff", 'X', OPTION_BOOL, FIELD(xff), 0, "no", 0, 0},
     {"video-snapshot", 'S', OPTION_BOOL, FIELD(video_snapshot), 0, "no", 0, 0},
+    {"strip-ts-null-packets", OPT_STRIP_TS_NULL_PACKETS, OPTION_BOOL, FIELD(strip_ts_null_packets), 0, "no", 0, 0},
     {"use-relative-path-in-m3u", OPT_USE_RELATIVE_PATH_IN_M3U, OPTION_BOOL, FIELD(use_relative_path_in_m3u), 0, "no", 0,
      0},
     {"hostname", 'H', OPTION_STRING, FIELD(hostname), 0, NULL, 0, 0},
@@ -843,6 +845,8 @@ static void usage(FILE *f, char *progname) {
           "-hwaccel none)\n"
           "\t-S --video-snapshot      Enable video snapshot feature (default: "
           "off)\n"
+          "\t   --strip-ts-null-packets  Strip MPEG-TS PID 0x1FFF null padding "
+          "packets (default: off)\n"
           "\t-s --status-page-path <path>  HTTP path for status UI (default: "
           "/status)\n"
           "\t-p --player-page-path <path>  HTTP path for player UI (default: "
@@ -962,6 +966,7 @@ void parse_cmd_line(int argc, char *argv[]) {
                                     {"lan-interface", required_argument, 0, OPT_LAN_INTERFACE},
                                     {"lan-device-name", required_argument, 0, OPT_LAN_DEVICE_NAME},
                                     {"lan-device-id", required_argument, 0, OPT_LAN_DEVICE_ID},
+                                    {"strip-ts-null-packets", no_argument, 0, OPT_STRIP_TS_NULL_PACKETS},
                                     {0, 0, 0, 0}};
 
   const char short_opts[] = "v:qhUm:w:b:B:c:l:P:H:XT:i:f:t:r:y:R:F:A:s:p:M:I:SCg:N:u:O:";

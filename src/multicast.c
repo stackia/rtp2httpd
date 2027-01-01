@@ -663,9 +663,11 @@ static void mcast_source_flush(mcast_source_t *source) {
   if (!batch)
     return;
   source->batch = NULL;
-  if (source->batch_clients > 1 && batch->data_size >= BUFFER_POOL_BATCH_SIZE - BUFFER_POOL_BUFFER_SIZE)
-    buffer_ref_snapshot(batch);
-  mcast_source_fanout(source, batch, source->batch_packet_type, 1);
+  if (batch->data_size > 0) {
+    if (source->batch_clients > 1 && batch->data_size >= BUFFER_POOL_BATCH_SIZE - BUFFER_POOL_BUFFER_SIZE)
+      buffer_ref_snapshot(batch);
+    mcast_source_fanout(source, batch, source->batch_packet_type, 1);
+  }
   buffer_ref_put(batch);
 }
 
@@ -688,11 +690,14 @@ static int mcast_source_append(void *arg, buffer_ref_t *packet) {
     return (int)packet->data_size;
   }
   buffer_ref_t *batch = source->batch;
-  memcpy((uint8_t *)batch->data + batch->data_size, (uint8_t *)packet->data + packet->data_offset, packet->data_size);
-  batch->data_size += packet->data_size;
+  const uint8_t *src = (const uint8_t *)packet->data + packet->data_offset;
+  uint8_t *dst = (uint8_t *)batch->data + batch->data_size;
+  size_t written = config.strip_ts_null_packets ? rtp_copy_strip_ts_nulls(dst, src, packet->data_size)
+                                                : (memcpy(dst, src, packet->data_size), packet->data_size);
+  batch->data_size += written;
   if (batch->data_size == BUFFER_POOL_BATCH_SIZE)
     mcast_source_flush(source);
-  return (int)packet->data_size;
+  return (int)written;
 }
 
 /* In-band FEC can appear even without a configured FEC port. Transfer the

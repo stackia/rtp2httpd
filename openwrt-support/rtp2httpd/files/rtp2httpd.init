@@ -111,6 +111,10 @@ start_instance() {
         config_get_bool aux "$cfg" 'video_snapshot' '0'
         [ "$aux" = 1 ] && procd_append_param command "--video-snapshot"
 
+        # Handle strip_ts_null_packets flag
+        config_get_bool aux "$cfg" 'strip_ts_null_packets' '0'
+        [ "$aux" = 1 ] && procd_append_param command "--strip-ts-null-packets"
+
 
         # Handle use_relative_path_in_m3u flag
         config_get_bool aux "$cfg" 'use_relative_path_in_m3u' '0'

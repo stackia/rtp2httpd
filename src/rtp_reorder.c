@@ -177,11 +177,7 @@ static int deliver_raw_packet(uint8_t *data, int len, connection_t *conn, int is
   if (is_snapshot) {
     return snapshot_process_packet(&conn->stream.snapshot, data, len, conn);
   }
-  /* Send headers lazily on first data packet (same as rtp_queue_buf_direct) */
-  if (!conn->headers_sent) {
-    stream_send_http_headers(conn, "video/mp2t", NULL);
-  }
-  return connection_queue_output(conn, data, len) == 0 ? len : -1;
+  return rtp_queue_raw_payload(conn, data, (size_t)len);
 }
 
 /* Flush consecutive packets, stop at hole
