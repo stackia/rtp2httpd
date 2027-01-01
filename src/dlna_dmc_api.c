@@ -95,11 +95,8 @@ static void handle_list(connection_t *c) {
                                      {"error", error_name(device->error)}};
 
     upnp_buf_append_str(&json, i ? ",{" : "{");
-    for (size_t f = 0; f < ARRAY_SIZE(fields); f++) {
-      lan_append_json(&json, fields[f][0], fields[f][1]);
-      upnp_buf_append_str(&json, ",");
-    }
-    upnp_buf_appendf(&json, "\"elapsedMs\":%lld,\"upnpError\":%d}", (long long)device->elapsed_ms, device->upnp_error);
+    lan_append_json(&json, fields, ARRAY_SIZE(fields));
+    upnp_buf_appendf(&json, ",\"elapsedMs\":%lld,\"upnpError\":%d}", (long long)device->elapsed_ms, device->upnp_error);
   }
   upnp_buf_append_str(&json, "]}");
   lan_send_text(c, STATUS_200, "application/json", NO_STORE, &json);
@@ -190,8 +187,7 @@ int dlna_dmc_route(connection_t *c, const char *path, size_t path_len) {
     return 0;
   snprintf(prefix, sizeof(prefix), "%s%sapi/cast", player_route, player_route[0] ? "/" : "");
   prefix_len = strlen(prefix);
-  if (path_len < prefix_len || memcmp(path, prefix, prefix_len) != 0 ||
-      (path_len > prefix_len && path[prefix_len] != '/'))
+  if (!http_path_has_prefix(path, path_len, prefix) || (path_len > prefix_len && path[prefix_len] != '/'))
     return 0;
   path += prefix_len;
   path_len -= prefix_len;
@@ -201,7 +197,7 @@ int dlna_dmc_route(connection_t *c, const char *path, size_t path_len) {
     return 1;
   }
   for (size_t i = 0; i < ARRAY_SIZE(commands); i++) {
-    if (strlen(commands[i].name) == path_len && memcmp(commands[i].name, path, path_len) == 0) {
+    if (http_path_equals(path, path_len, commands[i].name)) {
       if (is_command_allowed(c))
         commands[i].handler(c);
       return 1;

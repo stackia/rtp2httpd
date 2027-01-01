@@ -24,6 +24,8 @@ typedef enum loglevel {
   LOG_DEBUG      /* Detailed diagnostic information */
 } loglevel_t;
 
+#define DEFAULT_PORT "5140"
+
 typedef enum { BIND_ADDR_TCP = 0, BIND_ADDR_UNIX } bindaddr_type_t;
 
 /*
@@ -143,6 +145,8 @@ extern bindaddr_t *bind_addresses;
 void parse_cmd_line(int argc, char *argv[]);
 
 /* Memory management */
+/** Port of the first TCP listener, or the default one. */
+const char *bindaddr_first_port(void);
 bindaddr_t *new_empty_bindaddr(void);
 void free_bindaddr(bindaddr_t *);
 bindaddr_t *bindaddr_copy(bindaddr_t *);

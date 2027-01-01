@@ -88,6 +88,7 @@ from .upnp import (
     ssdp_socket,
     subscribe,
     title,
+    wait_until,
 )
 
 __all__ = [
@@ -157,6 +158,7 @@ __all__ = [
     "wait_for_port",
     "wait_for_status_payload",
     "wait_for_unix_socket",
+    "wait_until",
     "worker_port_range",
     "write_temp_file",
 ]

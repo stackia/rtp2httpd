@@ -77,6 +77,7 @@ set(COMMON_SOURCES
   src/ssdp.c
   src/dms.c
   src/dms_catalog.c
+  src/dms_search.c
   src/dms_events.c
   src/upnp_xml.c
   src/upnp_soap.c

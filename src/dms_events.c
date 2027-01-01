@@ -85,8 +85,17 @@ uint32_t dms_events_update_id(void) { return atomic_load(&shared->update_id); }
 
 static uint32_t now_seconds(void) { return (uint32_t)(get_time_ms() / 1000); }
 
-static int is_expired(const subscription_t *subscription) {
-  return (int32_t)(now_seconds() - atomic_load(&subscription->expires_at)) >= 0;
+static int is_expired(const subscription_t *entry) {
+  return (int32_t)(now_seconds() - atomic_load(&entry->expires_at)) >= 0;
+}
+
+static int is_subscribed(const subscription_t *entry) {
+  return atomic_load(&entry->state) == SLOT_ACTIVE && !is_expired(entry);
+}
+
+static void release_slot(subscription_t *entry) {
+  uint32_t expected = SLOT_ACTIVE;
+  atomic_compare_exchange_strong(&entry->state, &expected, SLOT_FREE);
 }
 
 /* ── Subscribing ───────────────────────────────────────────────────── */
@@ -98,8 +107,8 @@ static void create_sid(char out[SID_SIZE]) {
     pid_t pid;
     uint32_t counter;
   } unique;
-  const uint8_t *d;
   MD5Context ctx;
+  char uuid[LAN_UUID_SIZE];
   size_t secret_len;
   const uint8_t *secret = lan_secret(&secret_len);
 
@@ -113,9 +122,8 @@ static void create_sid(char out[SID_SIZE]) {
     md5Update(&ctx, (uint8_t *)(uintptr_t)secret, secret_len);
   md5Update(&ctx, (uint8_t *)&unique, sizeof(unique));
   md5Finalize(&ctx);
-  d = ctx.digest;
-  snprintf(out, SID_SIZE, "uuid:%02x%02x%02x%02x-%02x%02x-4%01x%02x-a%01x%02x-%02x%02x%02x%02x%02x%02x", d[0], d[1],
-           d[2], d[3], d[4], d[5], d[6] & 0xF, d[7], d[8] & 0xF, d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
+  lan_format_uuid(ctx.digest, 4, uuid);
+  snprintf(out, SID_SIZE, "uuid:%s", uuid);
 }
 
 static uint32_t requested_timeout(const http_request_t *req) {
@@ -167,8 +175,7 @@ static void send_subscribed(connection_t *c, const char *sid, uint32_t timeout) 
 static subscription_t *find_subscription(const char *sid, dms_service_t service) {
   for (int i = 0; i < MAX_SUBSCRIPTIONS; i++) {
     subscription_t *entry = &shared->subscriptions[i];
-    if (atomic_load(&entry->state) == SLOT_ACTIVE && entry->service == service && strcmp(entry->sid, sid) == 0 &&
-        !is_expired(entry))
+    if (is_subscribed(entry) && entry->service == service && strcmp(entry->sid, sid) == 0)
       return entry;
   }
   return NULL;
@@ -189,8 +196,7 @@ static void subscribe(connection_t *c, dms_service_t service, struct in_addr pee
 
   for (int i = 0; i < MAX_SUBSCRIPTIONS; i++) {
     const subscription_t *entry = &shared->subscriptions[i];
-    if (atomic_load(&entry->state) == SLOT_ACTIVE && entry->callback.addr.sin_addr.s_addr == peer.s_addr &&
-        !is_expired(entry))
+    if (is_subscribed(entry) && entry->callback.addr.sin_addr.s_addr == peer.s_addr)
       peer_count++;
   }
 
@@ -249,23 +255,17 @@ void dms_events_handle_request(connection_t *c, dms_service_t service) {
     atomic_store(&entry->expires_at, now_seconds() + timeout);
     send_subscribed(c, sid, timeout);
   } else {
-    uint32_t expected = SLOT_ACTIVE;
-    atomic_compare_exchange_strong(&entry->state, &expected, SLOT_FREE);
+    release_slot(entry);
     send_status(c, STATUS_200, NULL);
   }
 }
 
 /* ── Notifying ─────────────────────────────────────────────────────── */
 
-static void release_slot(int slot) {
-  uint32_t expected = SLOT_ACTIVE;
-  atomic_compare_exchange_strong(&shared->subscriptions[slot].state, &expected, SLOT_FREE);
-}
-
 static void notify_done(const upnp_response_t *response, void *user_data) {
   int slot = (int)(intptr_t)user_data;
   delivery_t *delivery = &deliveries[slot];
-  const subscription_t *entry = &shared->subscriptions[slot];
+  subscription_t *entry = &shared->subscriptions[slot];
 
   delivery->request = NULL;
   if (response->result == UPNP_RESULT_RESPONSE && response->status == 200) {
@@ -280,7 +280,7 @@ static void notify_done(const upnp_response_t *response, void *user_data) {
     return;
   if (atomic_load(&entry->state) == SLOT_ACTIVE && strcmp(entry->sid, delivery->sid) == 0) {
     logger(LOG_INFO, "DMS: Dropping an event subscription that cannot be delivered");
-    release_slot(slot);
+    release_slot(entry);
   }
 }
 
@@ -311,7 +311,7 @@ static void notify(int slot, uint32_t update_id) {
     snprintf(number, sizeof(number), "%u", (unsigned int)update_id);
     append_property(&body, "SystemUpdateID", number);
   } else {
-    append_property(&body, "SourceProtocolInfo", UPNP_LIVE_PROTOCOL_INFO);
+    append_property(&body, "SourceProtocolInfo", UPNP_SOURCE_PROTOCOL_INFO);
     append_property(&body, "SinkProtocolInfo", "");
     append_property(&body, "CurrentConnectionIDs", "0");
   }
@@ -387,12 +387,12 @@ void dms_events_tick(int64_t now) {
   update_id = dms_events_update_id();
 
   for (int i = 0; i < MAX_SUBSCRIPTIONS; i++) {
-    const subscription_t *entry = &shared->subscriptions[i];
+    subscription_t *entry = &shared->subscriptions[i];
 
     if (atomic_load(&entry->state) != SLOT_ACTIVE)
       continue;
     if (is_expired(entry)) {
-      release_slot(i);
+      release_slot(entry);
       continue;
     }
     if (deliveries[i].request)
@@ -409,8 +409,7 @@ void dms_events_tick(int64_t now) {
 
 void dms_events_worker_stop(void) {
   for (int i = 0; i < MAX_SUBSCRIPTIONS; i++) {
-    if (deliveries[i].request)
-      upnp_request_cancel(deliveries[i].request);
+    upnp_request_cancel(deliveries[i].request);
     memset(&deliveries[i], 0, sizeof(deliveries[i]));
   }
 }
@@ -418,7 +417,7 @@ void dms_events_worker_stop(void) {
 void dms_events_clear(void) {
   dms_events_worker_stop();
   for (int i = 0; i < MAX_SUBSCRIPTIONS; i++)
-    release_slot(i);
+    release_slot(&shared->subscriptions[i]);
 }
 
 void dms_events_reap_worker(pid_t pid) {

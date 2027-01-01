@@ -115,6 +115,22 @@ void http_send_405(connection_t *c, const char *allow) {
   http_send_response(c, STATUS_405, NULL, headers, NULL, 0);
 }
 
+int http_require_get(connection_t *c) {
+  if (strcasecmp(c->http_req->method, "GET") == 0 || strcasecmp(c->http_req->method, "HEAD") == 0)
+    return 1;
+  http_send_405(c, "GET, HEAD");
+  return 0;
+}
+
+int http_path_equals(const char *path, size_t path_len, const char *expected) {
+  return strlen(expected) == path_len && memcmp(path, expected, path_len) == 0;
+}
+
+int http_path_has_prefix(const char *path, size_t path_len, const char *prefix) {
+  size_t prefix_len = strlen(prefix);
+  return path_len >= prefix_len && memcmp(path, prefix, prefix_len) == 0;
+}
+
 int http_send_file_body(connection_t *c, int file_fd, size_t file_size) {
   int dup_fd;
 

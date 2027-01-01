@@ -251,7 +251,7 @@ void dlna_dmc_track_stream(const connection_t *c, const char *media_id) {
     if (device->used && device->command == COMMAND_PLAY && state_is_active(device->info.state) &&
         device->control_url.addr.sin_addr.s_addr == peer.sin_addr.s_addr &&
         strcmp(device->info.media_id, media_id) == 0) {
-      if (c->cast_resource)
+      if (c->media_resource)
         device->last_segment_at = get_time_ms();
       device->stream_index = c->status_index;
       device->stream_generation = atomic_load(&status_shared->clients[c->status_index].generation);
@@ -597,7 +597,7 @@ static int send_action(int index, const char *action, const soap_param_t *params
 static int send_set_uri(int index) {
   dmc_control_t *control = &controls[index];
   const dmc_device_t *device = &shared->devices[index];
-  char base_url[512];
+  char base_url[LAN_BASE_URL_SIZE];
   char url[LAN_MEDIA_URL_SIZE];
   upnp_buf_t metadata;
   int result = -1;
@@ -610,7 +610,7 @@ static int send_set_uri(int index) {
   const service_t *service = path ? service_hashmap_get(path) : NULL;
   const char *http_url = service ? service->http_url : NULL;
   const channel_format_t *format = http_url ? channel_format(http_url) : NULL;
-  const char *suffix = format ? format->suffix : http_url ? ".ts" : NULL;
+  const char *suffix = http_url ? channel_format_suffix(format) : NULL;
   if (lan_build_base_url(control->local_addr, base_url, sizeof(base_url)) != 0 ||
       lan_media_build_url(base_url, device->info.media_id, suffix, url, sizeof(url)) != 0) {
     fail(index, DMC_ERROR_NO_LISTENER, 0);
@@ -622,7 +622,7 @@ static int send_set_uri(int index) {
     didl_item_t item = {.id = device->info.media_id,
                         .parent_id = "0",
                         .title = device->info.title,
-                        .mime = format ? format->mime : NULL,
+                        .mime = channel_format_mime(format),
                         .url = url};
     didl_begin(&metadata);
     didl_append_item(&metadata, &item, NULL);

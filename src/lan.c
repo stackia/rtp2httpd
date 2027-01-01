@@ -139,6 +139,7 @@ int lan_build_base_url(struct in_addr local, char *out, size_t out_size) {
   const char *prefix = config.app_path_prefix ? config.app_path_prefix : "";
   char ip[INET_ADDRSTRLEN];
 
+  out[0] = '\0';
   if (!inet_ntop(AF_INET, &local, ip, sizeof(ip)))
     return -1;
 
@@ -151,34 +152,44 @@ int lan_build_base_url(struct in_addr local, char *out, size_t out_size) {
     if (ba->node && (inet_pton(AF_INET, ba->node, &bound) != 1 ||
                      (bound.s_addr != htonl(INADDR_ANY) && bound.s_addr != local.s_addr)))
       continue;
-    written = snprintf(out, out_size, "http://%s:%s%s/", ip, ba->service ? ba->service : "5140", prefix);
-    return written > 0 && (size_t)written < out_size ? 0 : -1;
+    written = snprintf(out, out_size, "http://%s:%s%s/", ip, ba->service ? ba->service : DEFAULT_PORT, prefix);
+    if (written > 0 && (size_t)written < out_size)
+      return 0;
+    out[0] = '\0';
+    return -1;
   }
   return -1;
 }
 
-int lan_request_allowed(const connection_t *c) {
+int lan_local_address(const connection_t *c, struct in_addr *out) {
   struct sockaddr_storage local;
-  socklen_t local_len = sizeof(local);
-  struct sockaddr_in local4, peer4;
+  struct sockaddr_in local4;
+  socklen_t len = sizeof(local);
+
+  if (getsockname(c->fd, (struct sockaddr *)&local, &len) != 0 || local.ss_family != AF_INET)
+    return -1;
+  memcpy(&local4, &local, sizeof(local4));
+  *out = local4.sin_addr;
+  return 0;
+}
+
+int lan_request_allowed(const connection_t *c) {
+  struct in_addr local;
+  struct sockaddr_in peer;
   char ip[INET_ADDRSTRLEN];
   size_t ip_len;
 
   if (c->client_addr_len == 0 || c->client_addr.ss_family != AF_INET || !c->http_req)
     return 0;
-  if (getsockname(c->fd, (struct sockaddr *)&local, &local_len) != 0 || local.ss_family != AF_INET)
-    return 0;
-  memcpy(&local4, &local, sizeof(local4));
-  memcpy(&peer4, &c->client_addr, sizeof(peer4));
-
-  if (!inet_ntop(AF_INET, &local4.sin_addr, ip, sizeof(ip)))
+  if (lan_local_address(c, &local) != 0 || !inet_ntop(AF_INET, &local, ip, sizeof(ip)))
     return 0;
   ip_len = strlen(ip);
   if (strncmp(c->http_req->hostname, ip, ip_len) != 0 ||
       (c->http_req->hostname[ip_len] != '\0' && c->http_req->hostname[ip_len] != ':'))
     return 0;
 
-  return lan_contains(peer4.sin_addr);
+  memcpy(&peer, &c->client_addr, sizeof(peer));
+  return lan_contains(peer.sin_addr);
 }
 
 /* Read the first line of a file. Returns 0 if it is not empty. */
@@ -262,15 +273,8 @@ void lan_device_hash(const char *role, uint8_t out[16]) {
   } else {
     /* The port tells several instances on one machine apart */
     char machine[256];
-    const char *port = "5140";
-    for (const bindaddr_t *ba = bind_addresses; ba; ba = ba->next) {
-      if (ba->type == BIND_ADDR_TCP && ba->service) {
-        port = ba->service;
-        break;
-      }
-    }
     read_machine_id(machine, sizeof(machine));
-    snprintf(seed, sizeof(seed), "machine:%s:%s", machine, port);
+    snprintf(seed, sizeof(seed), "machine:%s:%s", machine, bindaddr_first_port());
   }
 
   md5Init(&ctx);
@@ -281,29 +285,40 @@ void lan_device_hash(const char *role, uint8_t out[16]) {
   memcpy(out, ctx.digest, 16);
 }
 
-void lan_device_uuid(const char *role, char out[LAN_UUID_SIZE]) {
-  uint8_t h[16];
+void lan_format_uuid(const uint8_t hash[16], int version, char out[LAN_UUID_SIZE]) {
+  size_t used = 0;
 
-  lan_device_hash(role, h);
-  /* RFC 9562 version 3 (name-based, MD5) and variant bits */
-  h[6] = (uint8_t)((h[6] & 0x0F) | 0x30);
-  h[8] = (uint8_t)((h[8] & 0x3F) | 0x80);
-  snprintf(out, LAN_UUID_SIZE, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x", h[0], h[1], h[2],
-           h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+  for (int i = 0; i < 16; i++) {
+    unsigned int byte = hash[i];
+    if (i == 6)
+      byte = (byte & 0x0F) | (unsigned int)version << 4;
+    else if (i == 8) /* Variant */
+      byte = (byte & 0x3F) | 0x80;
+    str_appendf(out, LAN_UUID_SIZE, &used, "%s%02x", i == 4 || i == 6 || i == 8 || i == 10 ? "-" : "", byte);
+  }
+}
+
+void lan_device_uuid(const char *role, char out[LAN_UUID_SIZE]) {
+  uint8_t hash[16];
+
+  lan_device_hash(role, hash);
+  lan_format_uuid(hash, 3, out); /* Name-based, MD5 */
 }
 
 const char *lan_device_name(void) {
   return config.lan_device_name && config.lan_device_name[0] != '\0' ? config.lan_device_name : LAN_DEFAULT_DEVICE_NAME;
 }
 
-void lan_append_json(upnp_buf_t *buf, const char *name, const char *value) {
-  char *escaped = json_escape_string(value);
+void lan_append_json(upnp_buf_t *buf, const char *const fields[][2], size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    char *escaped = json_escape_string(fields[i][1]);
 
-  if (escaped)
-    upnp_buf_appendf(buf, "\"%s\":\"%s\"", name, escaped);
-  else
-    buf->failed = 1;
-  free(escaped);
+    if (escaped)
+      upnp_buf_appendf(buf, "%s\"%s\":\"%s\"", i ? "," : "", fields[i][0], escaped);
+    else
+      buf->failed = 1;
+    free(escaped);
+  }
 }
 
 void lan_send_text(connection_t *c, http_status_t status, const char *content_type, const char *extra_headers,

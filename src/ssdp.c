@@ -42,8 +42,8 @@
 
 typedef struct {
   lan_interface_t interface;
-  char base_url[1100]; /* Empty if the HTTP server is not reachable through it */
-  int fd;              /* Sends everything on this interface, receives search responses; -1 on failure */
+  char base_url[LAN_BASE_URL_SIZE]; /* Empty if the HTTP server is not reachable through it */
+  int fd;                           /* Sends everything on this interface, receives search responses; -1 on failure */
 } endpoint_t;
 
 /* A response held back for the random delay requested through MX */
@@ -441,8 +441,7 @@ static int open_endpoint(endpoint_t *endpoint, const lan_interface_t *interface)
 
   memset(endpoint, 0, sizeof(*endpoint));
   endpoint->interface = *interface;
-  if (lan_build_base_url(interface->addr, endpoint->base_url, sizeof(endpoint->base_url)) < 0)
-    endpoint->base_url[0] = '\0';
+  lan_build_base_url(interface->addr, endpoint->base_url, sizeof(endpoint->base_url));
 
   endpoint->fd = open_udp_socket();
   if (endpoint->fd < 0)
@@ -565,10 +564,9 @@ static void refresh_interfaces(int64_t now) {
 
   changed = count != endpoint_count;
   for (int i = 0; i < count && !changed; i++) {
-    char base_url[sizeof(endpoints[i].base_url)] = "";
+    char base_url[LAN_BASE_URL_SIZE];
 
-    if (lan_build_base_url(interfaces[i].addr, base_url, sizeof(base_url)) < 0)
-      base_url[0] = '\0';
+    lan_build_base_url(interfaces[i].addr, base_url, sizeof(base_url));
     changed = memcmp(&endpoints[i].interface, &interfaces[i], sizeof(interfaces[i])) != 0 ||
               strcmp(endpoints[i].base_url, base_url) != 0;
   }

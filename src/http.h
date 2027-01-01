@@ -140,6 +140,13 @@ void http_send_response(connection_t *c, http_status_t status, const char *conte
 /** @param allow Value of the Allow header */
 void http_send_405(connection_t *c, const char *allow);
 
+/** Answer 405 unless the request is a GET or HEAD. @return Whether it is one */
+int http_require_get(connection_t *c);
+
+/* Compare a path that is not NUL-terminated */
+int http_path_equals(const char *path, size_t path_len, const char *expected);
+int http_path_has_prefix(const char *path, size_t path_len, const char *prefix);
+
 /**
  * Decode percent-encoded sequences in-place within a URL component
  * @param str String to decode

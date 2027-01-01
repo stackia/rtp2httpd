@@ -111,17 +111,13 @@ static void send_discover(connection_t *c, const char *base) {
   snprintf(lineup, sizeof(lineup), "%s/lineup.json", base);
   upnp_buf_init(&text, MAX_RESPONSE_SIZE);
   upnp_buf_append_str(&text, "{");
-  for (size_t i = 0; i < ARRAY_SIZE(fields); i++) {
-    lan_append_json(&text, fields[i][0], fields[i][1]);
-    upnp_buf_append_str(&text, ",");
-  }
-  upnp_buf_appendf(&text, "\"TunerCount\":%d}", config.maxclients);
+  lan_append_json(&text, fields, ARRAY_SIZE(fields));
+  upnp_buf_appendf(&text, ",\"TunerCount\":%d}", config.maxclients);
   send_text(c, &text, "application/json");
 }
 
 static void send_lineup(connection_t *c, const char *base) {
   upnp_buf_t text;
-  int first = 1;
 
   /* An empty lineup would make the client drop its channels */
   if (!channel_index_ready()) {
@@ -134,18 +130,13 @@ static void send_lineup(connection_t *c, const char *base) {
   for (size_t i = 0; i < channel_count(); i++) {
     const channel_t *channel = channel_at(i);
     char url[1100];
+    const char *const fields[][2] = {{"GuideNumber", channel->number}, {"GuideName", channel->name}, {"URL", url}};
 
-    if (!channel_preferred_source(channel))
-      continue;
-    upnp_buf_append_str(&text, first ? "{" : ",{");
-    first = 0;
-    lan_append_json(&text, "GuideNumber", channel->number);
-    upnp_buf_append_str(&text, ",");
-    lan_append_json(&text, "GuideName", channel->name);
     /* The ID survives renumbering, unlike auto/v<number> */
-    snprintf(url, sizeof(url), "%s/live/%s.ts", base, channel->id);
-    upnp_buf_append_str(&text, ",");
-    lan_append_json(&text, "URL", url);
+    snprintf(url, sizeof(url), "%s/live/%s%s", base, channel->id,
+             channel_format_suffix(channel_preferred_source(channel)->format));
+    upnp_buf_append_str(&text, i ? ",{" : "{");
+    lan_append_json(&text, fields, ARRAY_SIZE(fields));
     upnp_buf_append_str(&text, "}");
   }
   upnp_buf_append_str(&text, "]");
@@ -202,25 +193,15 @@ static void send_device_xml(connection_t *c, const char *base) {
   send_text(c, &text, "application/xml");
 }
 
-/* Compare a path with a length to a string */
-static int is_path(const char *path, size_t path_len, const char *expected) {
-  return strlen(expected) == path_len && memcmp(path, expected, path_len) == 0;
-}
-
-static int starts_with(const char *path, size_t path_len, const char *prefix) {
-  size_t prefix_len = strlen(prefix);
-  return path_len > prefix_len && memcmp(path, prefix, prefix_len) == 0;
-}
-
 static int is_endpoint(const char *path, size_t path_len) {
   static const char *const names[] = {"discover.json", "lineup.json", "lineup_status.json", "lineup.post",
                                       "device.xml"};
 
   for (size_t i = 0; i < ARRAY_SIZE(names); i++) {
-    if (is_path(path, path_len, names[i]))
+    if (http_path_equals(path, path_len, names[i]))
       return 1;
   }
-  return starts_with(path, path_len, "auto/v");
+  return http_path_has_prefix(path, path_len, "auto/v");
 }
 
 /* Strip "hdhomerun/<key>/" with the right key from a path. Returns 0 if done. */
@@ -228,7 +209,7 @@ static int strip_key(const char **path, size_t *path_len) {
   const size_t full_len = strlen(KEY_PREFIX) + KEY_LEN + 1;
   char key[KEY_LEN + 1];
 
-  if (!lan_token_required() || *path_len <= full_len || !starts_with(*path, *path_len, KEY_PREFIX) ||
+  if (!lan_token_required() || *path_len <= full_len || !http_path_has_prefix(*path, *path_len, KEY_PREFIX) ||
       (*path)[full_len - 1] != '/')
     return -1;
   snprintf(key, sizeof(key), "%.*s", KEY_LEN, *path + strlen(KEY_PREFIX));
@@ -262,8 +243,7 @@ static void serve_channel_number(connection_t *c, const char *path, size_t path_
     http_send_404(c);
     return;
   }
-  c->lan_media = 1;
-  connection_serve_lan(c, source->service_path, NULL, client_addr);
+  lan_media_serve_live(c, source, client_addr);
 }
 
 int hdhomerun_route(connection_t *c, const char *path, size_t path_len, const char *query, const char *client_addr) {
@@ -272,27 +252,27 @@ int hdhomerun_route(connection_t *c, const char *path, size_t path_len, const ch
 
   if (!config.hdhomerun || (!has_key && !is_endpoint(path, path_len)))
     return 0;
-  if (is_path(path, path_len, "lineup.post")) {
+  if (http_path_equals(path, path_len, "lineup.post")) {
     handle_scan(c, query);
-  } else if (strcasecmp(c->http_req->method, "GET") != 0 && strcasecmp(c->http_req->method, "HEAD") != 0) {
-    http_send_405(c, "GET, HEAD");
-  } else if (is_path(path, path_len, "lineup_status.json")) {
+  } else if (!http_require_get(c)) {
+    return 1;
+  } else if (http_path_equals(path, path_len, "lineup_status.json")) {
     send_lineup_status(c);
-  } else if (starts_with(path, path_len, "auto/v")) {
+  } else if (http_path_has_prefix(path, path_len, "auto/v")) {
     serve_channel_number(c, path + strlen("auto/v"), path_len - strlen("auto/v"), client_addr);
-  } else if (has_key && is_path(path, path_len, "epg.xml")) {
+  } else if (has_key && http_path_equals(path, path_len, "epg.xml")) {
     connection_serve_epg(c, 0);
-  } else if (has_key && is_path(path, path_len, "epg.xml.gz")) {
+  } else if (has_key && http_path_equals(path, path_len, "epg.xml.gz")) {
     connection_serve_epg(c, 1);
   } else if (!is_endpoint(path, path_len)) {
     /* Only live channels, the key does not open catch-up */
-    if (!starts_with(path, path_len, "live/") || !lan_media_route(c, path, path_len, client_addr))
+    if (!http_path_has_prefix(path, path_len, "live/") || !lan_media_route(c, path, path_len, client_addr))
       http_send_404(c);
   } else if (request_base_url(c, base, sizeof(base)) != 0) {
     http_send_500(c);
-  } else if (is_path(path, path_len, "discover.json")) {
+  } else if (http_path_equals(path, path_len, "discover.json")) {
     send_discover(c, base);
-  } else if (is_path(path, path_len, "lineup.json")) {
+  } else if (http_path_equals(path, path_len, "lineup.json")) {
     send_lineup(c, base);
   } else {
     send_device_xml(c, base);

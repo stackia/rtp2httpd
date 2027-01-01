@@ -75,7 +75,7 @@ static int normalize_number(const char *value, char *out, size_t out_size) {
  * are MPEG-TS. */
 const channel_format_t *channel_format(const char *url) {
   static const channel_format_t formats[] = {{".m3u8", "application/vnd.apple.mpegurl"},
-                                             {".m3u", "audio/x-mpegurl"},
+                                             {".m3u", "application/vnd.apple.mpegurl"},
                                              {".mpd", "application/dash+xml"},
                                              {".flv", "video/x-flv"},
                                              {".mp4", "video/mp4"},
@@ -100,6 +100,10 @@ const channel_format_t *channel_format(const char *url) {
   return NULL;
 }
 
+const char *channel_format_suffix(const channel_format_t *format) { return format ? format->suffix : ".ts"; }
+
+const char *channel_format_mime(const channel_format_t *format) { return format ? format->mime : NULL; }
+
 static void free_source(channel_source_t *source) {
   free(source->label);
   free(source->service_path);
@@ -111,7 +115,9 @@ static void free_item(channel_item_t *item) {
     free_source(&item->channel.sources[i]);
   free(item->channel.sources);
   free(item->channel.name);
-  free(item->channel.group);
+  for (size_t i = 0; i < item->channel.group_count; i++)
+    free(item->channel.groups[i].name);
+  free(item->channel.groups);
   free(item->channel.logo);
 }
 
@@ -134,8 +140,8 @@ static channel_item_t *append_item(void) {
   return &channel_index->items[channel_index->count++];
 }
 
-static int append_source(channel_t *channel, const char *service_path, const channel_entry_t *entry, int is_mpegts,
-                         int is_external) {
+static int append_source(channel_t *channel, const char *service_path, const channel_entry_t *entry,
+                         const channel_format_t *format, int is_external) {
   channel_source_t *sources = realloc(channel->sources, (channel->source_count + 1) * sizeof(*sources));
   channel_source_t *source;
 
@@ -145,7 +151,7 @@ static int append_source(channel_t *channel, const char *service_path, const cha
 
   source = &sources[channel->source_count];
   channel_make_id(service_path, NULL, source->id);
-  source->is_mpegts = (uint8_t)(is_mpegts != 0);
+  source->format = format;
   source->is_external = (uint8_t)(is_external != 0);
   source->service_path = strdup(service_path);
   source->label = entry->label[0] ? strdup(entry->label) : NULL;
@@ -159,32 +165,71 @@ static int append_source(channel_t *channel, const char *service_path, const cha
   return 0;
 }
 
-int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *url, int is_external) {
-  char id[CHANNEL_ID_LEN + 1];
-  channel_item_t *item = NULL;
-  int created = 0;
+/* Split a group-title like the web player does: trimmed, without empty and
+ * repeated ones. Whatever differs only in that gets the same channel ID. */
+static int set_groups(channel_t *channel, const char *titles) {
+  while (*titles && channel->group_count < CHANNEL_MAX_GROUPS) {
+    size_t len = strcspn(titles, ";");
+    const char *name = titles;
+    size_t name_len = len;
+    size_t known = 0;
 
-  channel_make_id(entry->group, entry->name, id);
-  for (size_t i = 0; i < channel_count() && !item; i++) {
-    if (memcmp(channel_index->items[i].channel.id, id, sizeof(id)) == 0)
+    titles += len + (titles[len] == ';');
+    while (name_len > 0 && isspace((unsigned char)*name))
+      name++, name_len--;
+    while (name_len > 0 && isspace((unsigned char)name[name_len - 1]))
+      name_len--;
+    while (known < channel->group_count &&
+           (strncmp(channel->groups[known].name, name, name_len) != 0 || channel->groups[known].name[name_len] != '\0'))
+      known++;
+    if (name_len == 0 || known < channel->group_count)
+      continue;
+
+    channel_group_t *groups = realloc(channel->groups, (channel->group_count + 1) * sizeof(*groups));
+    if (!groups)
+      return -1;
+    channel->groups = groups;
+    groups[channel->group_count].name = strndup(name, name_len);
+    if (!groups[channel->group_count].name)
+      return -1;
+    channel_make_id(groups[channel->group_count].name, NULL, groups[channel->group_count].id);
+    channel->group_count++;
+  }
+  return 0;
+}
+
+static int set_identity(channel_t *channel, const channel_entry_t *entry) {
+  size_t size = strlen(entry->group) + 1;
+  size_t len = 0;
+  char *joined;
+
+  channel->name = strdup(entry->name);
+  if (!channel->name || set_groups(channel, entry->group) != 0 || !(joined = calloc(1, size)))
+    return -1;
+  for (size_t i = 0; i < channel->group_count; i++)
+    str_appendf(joined, size, &len, "%s%s", i ? ";" : "", channel->groups[i].name);
+  channel_make_id(joined, channel->name, channel->id);
+  free(joined);
+  return 0;
+}
+
+int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *http_url, int is_external) {
+  channel_item_t *item = append_item();
+  int created = 1;
+
+  if (!item || set_identity(&item->channel, entry) != 0)
+    goto oom;
+  for (size_t i = 0; i + 1 < channel_index->count; i++) {
+    if (strcmp(channel_index->items[i].channel.id, item->channel.id) == 0) {
+      free_item(item);
+      channel_index->count--;
       item = &channel_index->items[i];
+      created = 0;
+      break;
+    }
   }
 
-  if (!item) {
-    item = append_item();
-    if (!item)
-      goto oom;
-    created = 1;
-    memcpy(item->channel.id, id, sizeof(id));
-    item->channel.name = strdup(entry->name);
-    item->channel.group = entry->group[0] ? strdup(entry->group) : NULL;
-    if (!item->channel.name || (entry->group[0] && !item->channel.group))
-      goto oom;
-    if (item->channel.group)
-      channel_make_id(entry->group, NULL, item->channel.group_id);
-  }
-
-  if (append_source(&item->channel, service_path, entry, channel_format(url) == NULL, is_external) != 0)
+  if (append_source(&item->channel, service_path, entry, http_url ? channel_format(http_url) : NULL, is_external) != 0)
     goto oom;
 
   if (!item->channel.logo && entry->logo[0]) {
@@ -200,7 +245,7 @@ int channel_index_add(const channel_entry_t *entry, const char *service_path, co
 
 oom:
   logger(LOG_ERROR, "Failed to add channel to index: %s", entry->name);
-  if (created) {
+  if (item && created) {
     free_item(item);
     channel_index->count--;
   }
@@ -281,7 +326,7 @@ void channel_index_commit(void) {
     for (size_t s = 0; s < channel->source_count; s++) {
       digest_string(&ctx, channel->sources[s].id);
       digest_string(&ctx, channel->sources[s].label);
-      digest_string(&ctx, channel->sources[s].is_mpegts ? "1" : "0");
+      digest_string(&ctx, channel->sources[s].format ? channel->sources[s].format->suffix : NULL);
     }
   }
   md5Finalize(&ctx);
@@ -396,10 +441,10 @@ const channel_source_t *channel_find_source_by_path(const char *service_path, co
 
 const channel_source_t *channel_preferred_source(const channel_t *channel) {
   for (size_t s = 0; channel && s < channel->source_count; s++) {
-    if (channel->sources[s].is_mpegts)
+    if (!channel->sources[s].format)
       return &channel->sources[s];
   }
-  return NULL;
+  return channel && channel->source_count > 0 ? channel->sources : NULL;
 }
 
 uint32_t channel_index_revision(void) { return channel_index ? channel_index->revision : 0; }

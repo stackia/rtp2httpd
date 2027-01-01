@@ -4,7 +4,7 @@
 #include "epg.h"
 #include "http.h"
 #include "http_fetch.h"
-#include "lan.h"
+#include "lan_media.h"
 #include "service.h"
 #include "url_template.h"
 #include "utils.h"
@@ -222,23 +222,14 @@ static void select_local_host(char *host, size_t host_size) {
 /* A configured hostname (optionally with protocol, port and path) wins over the
  * interface addresses. The app path prefix replaces any path in the hostname. */
 char *get_server_address(void) {
-  const char *server_port = "5140";
   char protocol[16] = {0};
   char host[256] = {0};
   char port[16] = {0};
-  char path[1024] = {0};
+  char path[2048] = {0};
   char host_formatted[300];
   char url[2048];
   int is_default_port;
   int written;
-
-  /* Unix socket listeners do not provide a usable HTTP authority */
-  for (bindaddr_t *ba = bind_addresses; ba; ba = ba->next) {
-    if (ba->type == BIND_ADDR_TCP && ba->service) {
-      server_port = ba->service;
-      break;
-    }
-  }
 
   if (!config.hostname || config.hostname[0] == '\0') {
     select_local_host(host, sizeof(host));
@@ -252,7 +243,7 @@ char *get_server_address(void) {
   if (protocol[0] == '\0') {
     snprintf(protocol, sizeof(protocol), "http");
     if (port[0] == '\0')
-      snprintf(port, sizeof(port), "%s", server_port);
+      snprintf(port, sizeof(port), "%s", bindaddr_first_port());
   }
 
   if (format_host_for_url(host, host_formatted, sizeof(host_formatted)) != 0)
@@ -908,7 +899,7 @@ static void append_extinf(m3u_entry_t *entry, const char *url, const char *servi
 }
 
 /* Add the live service of a URL line to the channel index */
-static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *url, const char *label,
+static void index_channel_source(const m3u_entry_t *entry, const char *service_name, const char *label,
                                  service_source_t source) {
   char group[MAX_SERVICE_NAME], logo[MAX_URL_LENGTH], tvg_chno[64];
   const struct {
@@ -919,7 +910,7 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                     {"tvg-logo", logo, sizeof(logo)},
                     {"tvg-chno", tvg_chno, sizeof(tvg_chno)}};
 
-  if (!config.hdhomerun && !config.dlna_dmc && (!config.dlna_dms || lan_token_required()))
+  if (!lan_media_enabled())
     return;
 
   for (size_t i = 0; i < ARRAY_SIZE(attributes); i++) {
@@ -933,7 +924,8 @@ static void index_channel_source(const m3u_entry_t *entry, const char *service_n
                              .tvg_chno = tvg_chno,
                              .label = label[0] ? label + 1 : label,
                              .catchup_path = entry->catchup_path};
-  channel_index_add(&channel, service_name, url, source == SERVICE_SOURCE_EXTERNAL);
+  const service_t *service = service_hashmap_get(service_name);
+  channel_index_add(&channel, service_name, service ? service->http_url : NULL, source == SERVICE_SOURCE_EXTERNAL);
 }
 
 /* Create the service for a URL line and write the line pointing to it. Lines
@@ -971,7 +963,7 @@ static void process_url_line(m3u_entry_t *entry, const char *line, service_sourc
    * contribute their own live service. */
   if (first_url)
     append_extinf(entry, url, service_name, source);
-  index_channel_source(entry, service_name, url, label, source);
+  index_channel_source(entry, service_name, label, source);
 
   char proxy_url[MAX_URL_LENGTH + MAX_SERVICE_NAME];
   char *query = extract_dynamic_params(url);

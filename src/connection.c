@@ -569,8 +569,8 @@ void connection_cleanup(connection_t *c) {
   if (!c)
     return;
 
-  free(c->cast_id);
-  c->cast_id = NULL;
+  free(c->media_id);
+  c->media_id = NULL;
   if (c->stream_registered) {
     send_buffer_unregister_stream_client();
     c->stream_registered = 0;
@@ -934,15 +934,6 @@ void connection_serve_epg(connection_t *c, int requested_gz) {
   http_send_file_body(c, epg_fd, epg_size);
 }
 
-static int path_equals(const char *path, size_t path_len, const char *route) {
-  return strlen(route) == path_len && memcmp(path, route, path_len) == 0;
-}
-
-static int path_has_prefix(const char *path, size_t path_len, const char *prefix) {
-  size_t prefix_len = strlen(prefix);
-  return path_len >= prefix_len && memcmp(path, prefix, prefix_len) == 0;
-}
-
 static void route_status_api(connection_t *c, const char *name, size_t name_len) {
   static const struct {
     const char *name;
@@ -954,7 +945,7 @@ static void route_status_api(connection_t *c, const char *name, size_t name_len)
   };
 
   for (size_t i = 0; i < ARRAY_SIZE(endpoints); i++) {
-    if (path_equals(name, name_len, endpoints[i].name)) {
+    if (http_path_equals(name, name_len, endpoints[i].name)) {
       endpoints[i].handler(c);
       return;
     }
@@ -974,49 +965,49 @@ static int route_builtin(connection_t *c, const char *path, size_t path_len) {
   char status_sse_route[HTTP_URL_BUFFER_SIZE];
   char status_api_prefix[HTTP_URL_BUFFER_SIZE];
 
-  if (path_equals(path, path_len, "status.webmanifest")) {
+  if (http_path_equals(path, path_len, "status.webmanifest")) {
     handle_web_app_manifest(c, false);
     return 1;
   }
 #if ENABLE_WEB_PLAYER
-  if (path_equals(path, path_len, "player.webmanifest")) {
+  if (http_path_equals(path, path_len, "player.webmanifest")) {
     handle_web_app_manifest(c, true);
     return 1;
   }
 #endif
 
-  if (path_equals(path, path_len, status_route)) {
+  if (http_path_equals(path, path_len, status_route)) {
     handle_embedded_file(c, "/status.html");
     return 1;
   }
 #if ENABLE_WEB_PLAYER
-  if (path_equals(path, path_len, config.player_page_route ? config.player_page_route : "player")) {
+  if (http_path_equals(path, path_len, config.player_page_route ? config.player_page_route : "player")) {
     handle_embedded_file(c, "/player.html");
     return 1;
   }
 #endif
 
-  if (path_equals(path, path_len, "playlist.m3u")) {
+  if (http_path_equals(path, path_len, "playlist.m3u")) {
     handle_playlist_request(c);
     return 1;
   }
-  if (path_equals(path, path_len, "epg.xml.gz")) {
+  if (http_path_equals(path, path_len, "epg.xml.gz")) {
     connection_serve_epg(c, 1);
     return 1;
   }
-  if (path_equals(path, path_len, "epg.xml")) {
+  if (http_path_equals(path, path_len, "epg.xml")) {
     connection_serve_epg(c, 0);
     return 1;
   }
 
   snprintf(status_sse_route, sizeof(status_sse_route), "%s%ssse", status_route, separator);
-  if (path_equals(path, path_len, status_sse_route)) {
+  if (http_path_equals(path, path_len, status_sse_route)) {
     status_handle_sse_init(c);
     return 1;
   }
 
   snprintf(status_api_prefix, sizeof(status_api_prefix), "%s%sapi/", status_route, separator);
-  if (path_has_prefix(path, path_len, status_api_prefix)) {
+  if (http_path_has_prefix(path, path_len, status_api_prefix)) {
     size_t prefix_len = strlen(status_api_prefix);
     route_status_api(c, path + prefix_len, path_len - prefix_len);
     return 1;
@@ -1186,13 +1177,15 @@ static void route_service(connection_t *c, const char *url, const char *path, si
     start_stream(c, service, client_addr, decoded_path, query);
 }
 
-void connection_serve_cast_resource(connection_t *c, const char *url, const char *client_addr) {
+void connection_serve_media_resource(connection_t *c, const char *url, const char *client_addr) {
   service_t *service = service_create_from_http_url(url);
   if (!service) {
     http_send_400(c);
     return;
   }
-  start_stream(c, service, client_addr, "cast resource", NULL);
+  c->lan_media = 1;
+  c->media_resource = 1;
+  start_stream(c, service, client_addr, "media resource", NULL);
 }
 
 void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr) {
@@ -1203,6 +1196,7 @@ void connection_serve_lan(connection_t *c, const char *service_path, const char 
     http_send_404(c);
     return;
   }
+  c->lan_media = 1;
   if (range && service_set_catchup_range(service, range) != 0) {
     service_free(service);
     http_send_400(c);
@@ -1213,7 +1207,7 @@ void connection_serve_lan(connection_t *c, const char *service_path, const char 
     service->user_agent = strdup(c->http_req->user_agent);
   }
 
-  if (strcasecmp(c->http_req->method, "HEAD") == 0 && !(c->cast_id && service->http_url)) {
+  if (strcasecmp(c->http_req->method, "HEAD") == 0 && !(c->media_id && service->http_url)) {
     stream_metadata_init(&c->stream.metadata, service);
     stream_send_http_headers(c, "video/mp2t", NULL);
     connection_queue_output_and_flush(c, NULL, 0);
@@ -1272,10 +1266,11 @@ static void route_request(connection_t *c) {
   lan_route = lan_services_match(path, path_len);
 
   /* A valid ticket can also appear on a stale or mistyped media URL. */
-  if (strncmp(path, "hls/", 4) == 0) {
-    logger(LOG_INFO, "New client %s requested a cast resource (method: %s)", client_addr, req->method);
-  } else if ((lan_route & LAN_ROUTE_AUTHORIZED) || strncmp(path, "cast/", 5) == 0 || strncmp(path, "live/", 5) == 0 ||
-             strncmp(path, "catchup/", 8) == 0 || strncmp(path, "hdhomerun/", 10) == 0) {
+  if (http_path_has_prefix(path, path_len, "hls/")) {
+    logger(LOG_INFO, "New client %s requested a media resource (method: %s)", client_addr, req->method);
+  } else if ((lan_route & LAN_ROUTE_AUTHORIZED) || http_path_has_prefix(path, path_len, "cast/") ||
+             http_path_has_prefix(path, path_len, "live/") || http_path_has_prefix(path, path_len, "catchup/") ||
+             http_path_has_prefix(path, path_len, "hdhomerun/")) {
     char masked_url[HTTP_URL_BUFFER_SIZE];
     mask_url(labelless_url, masked_url, sizeof(masked_url));
     logger(LOG_INFO, "New client %s requested URL: %s (method: %s)", client_addr, masked_url, req->method);
@@ -1315,7 +1310,7 @@ static void route_request(connection_t *c) {
   }
 
   /* Static assets do not require the token */
-  if (path_has_prefix(path, path_len, "assets/")) {
+  if (http_path_has_prefix(path, path_len, "assets/")) {
     char asset_path[HTTP_URL_BUFFER_SIZE];
     snprintf(asset_path, sizeof(asset_path), "/%.*s", (int)path_len, path);
     handle_embedded_file(c, asset_path);

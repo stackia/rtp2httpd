@@ -48,6 +48,13 @@ class SSDPMessage:
         return cls(lines[0], headers, source)
 
 
+def wait_until(condition, timeout: float = 8.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.05)
+
+
 class SSDPMonitor:
     """Collects everything sent to the SSDP group on loopback."""
 
@@ -240,6 +247,25 @@ class UPnPDevice:
             RequestedCount=count,
             SortCriteria="",
         )
+        return self._objects(result)
+
+    def search(
+        self, criteria: str, container_id: str = "0", start: int = 0, count: int = 0, filter: str = "*"
+    ) -> BrowseResult:
+        result = self.call(
+            CONTENT_DIRECTORY,
+            "Search",
+            ContainerID=container_id,
+            SearchCriteria=criteria,
+            Filter=filter,
+            StartingIndex=start,
+            RequestedCount=count,
+            SortCriteria="",
+        )
+        return self._objects(result)
+
+    @staticmethod
+    def _objects(result: dict[str, str]) -> BrowseResult:
         objects = list(ET.fromstring(result["Result"]))
         assert len(objects) == int(result["NumberReturned"])
         return BrowseResult(objects, len(objects), int(result["TotalMatches"]), int(result["UpdateID"]))

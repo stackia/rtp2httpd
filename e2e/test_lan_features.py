@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import re
 import signal
-import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -31,6 +30,7 @@ from helpers import (
     soap_envelope,
     ssdp_search,
     subscribe,
+    wait_until,
 )
 
 pytestmark = pytest.mark.multicast
@@ -44,13 +44,6 @@ WORKERS = 3
 TS_BODY = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 20
 TUNER_LOCATION = "/device.xml"
 SERVER_LOCATION = "/dlna/device.xml"
-
-
-def wait_until(condition, timeout: float = 8.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not condition():
-        assert time.monotonic() < deadline
-        time.sleep(0.05)
 
 
 class Lan:

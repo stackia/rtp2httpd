@@ -23,7 +23,7 @@ typedef struct {
                               */
 
   /* Proxy base URL/path for generating playlist URLs */
-  const char *cast_id;  /* Cast playlists issue scoped resource URLs. */
+  const char *media_id; /* Playlists of LAN devices issue scoped resource URLs. */
   const char *base_url; /* e.g., "http://router:5140/" or "/app/rtp2httpd/" */
 } rewrite_context_t;
 

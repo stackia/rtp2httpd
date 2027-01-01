@@ -27,6 +27,7 @@ pytestmark = pytest.mark.http_proxy
 TOKEN = "s3cret-token"
 TS_BODY = (b"\x47\x1f\xff\x10" + b"\xff" * 184) * 20
 OTHER_BODY = (b"\x47\x1f\xff\x11" + b"\xee" * 184) * 20
+HLS_TYPE = "application/vnd.apple.mpegurl"
 
 NOT_FOUND_PATHS = ["/discover.json", "/lineup.json", "/lineup_status.json", "/device.xml", "/auto/v1"]
 
@@ -37,6 +38,8 @@ def upstream():
         "/one-hd": {"body": TS_BODY, "headers": {"Content-Type": "video/mp2t"}},
         "/one-sd": {"body": OTHER_BODY, "headers": {"Content-Type": "video/mp2t"}},
         "/two": {"body": OTHER_BODY, "headers": {"Content-Type": "video/mp2t"}},
+        "/hls.m3u8": {"body": b"#EXTM3U\n#EXTINF:5,\nsegment.ts\n", "headers": {"Content-Type": HLS_TYPE}},
+        "/segment.ts": {"body": OTHER_BODY, "headers": {"Content-Type": "video/mp2t"}},
         "/guide.xml": {"body": b"<tv></tv>", "headers": {"Content-Type": "application/xml"}},
     }
     server = MockHTTPUpstream(routes=routes)
@@ -56,6 +59,7 @@ def services(upstream: MockHTTPUpstream) -> str:
 #EXTINF:-1 tvg-chno="5" group-title="Sport",Conflict "quoted" & <x>
 {base}/two
 #EXTINF:-1 tvg-chno="7-1" group-title="Sport",Sub
+{base}/hls.m3u8
 {base}/two
 #EXTINF:-1 tvg-chno="abc" group-title="Sport",One
 {base}/two
@@ -205,7 +209,18 @@ class TestLineup:
             ("2", 'Conflict "quoted" & <x>'),
             ("7.1", "Sub"),
             ("3", "One"),
+            ("4", "HLS"),
         ]
+
+    def test_several_groups(self, r2h_binary):
+        port = find_free_port()
+        playlist = '#EXTM3U\n#EXTINF:-1 group-title="A;B",Both\nrtp://239.1.1.1:5000\n'
+        playlist += '#EXTINF:-1 group-title="A; B",Both\nrtp://239.1.1.2:5000\n'
+        process = start(r2h_binary, build_config(port, ["hdhomerun = yes"], playlist), port)
+        try:
+            assert lineup(port) == {"1": "Both"}
+        finally:
+            process.stop()
 
     def test_workers_agree(self, server):
         assert len({json.dumps(get_json(server.port, "/lineup.json")) for _ in range(16)}) == 1
@@ -331,6 +346,25 @@ class TestStreaming:
         status, headers, _ = http_request("127.0.0.1", server.port, "HEAD", path)
         assert (status, headers["Content-Type"]) == (200, "video/mpeg")
         assert upstream.requests_log == []
+
+    def test_hls(self, server, token_server):
+        """Segments are reachable by every worker, and with a token without learning it."""
+        for port, base in ((server.port, ""), (token_server.port, None)):
+            if base is None:
+                info = get_json(port, f"/discover.json?r2h-token={TOKEN}")
+                base = url_path(info["BaseURL"])
+            entries = {e["GuideNumber"]: url_path(e["URL"]) for e in get_json(port, f"{base}/lineup.json")}
+            assert entries["4"].endswith(".m3u8")
+            for path in (entries["4"], f"{base}/auto/v4"):
+                status, headers, body = http_get("127.0.0.1", port, path)
+                assert (status, headers["Content-Type"]) == (200, HLS_TYPE)
+                assert TOKEN.encode() not in body
+                segment = body.decode().splitlines()[-1]
+                for _ in range(6):
+                    assert http_get("127.0.0.1", port, segment)[2] == OTHER_BODY
+                assert http_get("127.0.0.1", port, segment.replace("segment", "other"))[0] in (401, 404)
+            # A channel with both keeps its MPEG-TS source
+            assert http_get("127.0.0.1", port, f"{base}/auto/v7.1")[2] == OTHER_BODY
 
     def test_query_is_not_passed_on(self, server, upstream):
         path = url_path(get_json(server.port, "/lineup.json")[0]["URL"])

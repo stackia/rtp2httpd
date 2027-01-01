@@ -130,40 +130,47 @@ static size_t xml_char_len(const char *p, size_t available) {
   return code >= min && is_xml_char(code) ? len : 0;
 }
 
+/* Entity for a character that has to be escaped, else NULL */
+static const char *xml_entity(char c) {
+  switch (c) {
+  case '&':
+    return "&amp;";
+  case '<':
+    return "&lt;";
+  case '>':
+    return "&gt;";
+  case '"':
+    return "&quot;";
+  case '\'':
+    return "&apos;";
+  default:
+    return NULL;
+  }
+}
+
+size_t upnp_xml_escaped_size(const char *text) {
+  size_t size = 0;
+
+  for (; *text; text++) {
+    const char *entity = xml_entity(*text);
+    size += entity ? strlen(entity) : 1;
+  }
+  return size;
+}
+
 int upnp_buf_append_xml(upnp_buf_t *buf, const char *text) {
   size_t len = strlen(text);
   size_t start = 0;
   size_t i = 0;
 
   while (i < len) {
-    const char *replacement = NULL;
-    size_t char_len = 1;
+    const char *replacement = xml_entity(text[i]);
+    size_t char_len = replacement ? 1 : xml_char_len(text + i, len - i);
 
-    switch (text[i]) {
-    case '&':
-      replacement = "&amp;";
-      break;
-    case '<':
-      replacement = "&lt;";
-      break;
-    case '>':
-      replacement = "&gt;";
-      break;
-    case '"':
-      replacement = "&quot;";
-      break;
-    case '\'':
-      replacement = "&apos;";
-      break;
-    default:
-      char_len = xml_char_len(text + i, len - i);
-      if (char_len == 0) {
-        replacement = REPLACEMENT_CHARACTER;
-        char_len = 1;
-      }
-      break;
+    if (char_len == 0) {
+      replacement = REPLACEMENT_CHARACTER;
+      char_len = 1;
     }
-
     if (replacement) {
       upnp_buf_append(buf, text + start, i - start);
       upnp_buf_append_str(buf, replacement);

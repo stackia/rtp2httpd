@@ -7,12 +7,13 @@
 /* Length of a channel or source ID: 16 lowercase hex digits */
 #define CHANNEL_ID_LEN 16
 #define CHANNEL_NUMBER_SIZE 16
+#define CHANNEL_MAX_GROUPS 64
 
 /**
  * Index of the live channels in the configured playlists.
  *
  * Built while the inline and external M3U are parsed. Entries with the same
- * group and name form one channel with several sources, and catchup services
+ * groups and name form one channel with several sources, and catchup services
  * are left out. Every worker owns a copy; IDs, numbers and the revision depend
  * only on the playlist content and are the same in all of them.
  *
@@ -20,34 +21,47 @@
  * not the pointer, across poller events.
  */
 
-/* One live line of a channel */
-typedef struct {
-  char id[CHANNEL_ID_LEN + 1]; /* Derived from service_path */
-  uint8_t is_mpegts;           /* 0 if the URL names another container, e.g. .m3u8 or .flv */
-  uint8_t is_external;         /* Comes from the external M3U */
-  char *label;                 /* Optional $label from the playlist */
-  char *service_path;          /* Name of the service, as in service_t.url */
-  char *catchup_path;          /* Registered catch-up service for this line, or NULL */
-} channel_source_t;
-
-typedef struct {
-  char id[CHANNEL_ID_LEN + 1];       /* Derived from group and name */
-  char group_id[CHANNEL_ID_LEN + 1]; /* Derived from group, empty if NULL */
-  char number[CHANNEL_NUMBER_SIZE];  /* "5" or "5.1", unique: tvg-chno or assigned */
-  char *name;
-  char *group; /* NULL if none, like logo */
-  char *logo;  /* tvg-logo */
-  channel_source_t *sources;
-  size_t source_count; /* At least 1 */
-} channel_t;
-
-/* Known non-TS containers. NULL means use the default MPEG-TS profile. */
+/* Known non-TS formats. NULL means use the default MPEG-TS profile. */
 typedef struct {
   const char *suffix;
   const char *mime;
 } channel_format_t;
 
+/** Guess the format from the file extension. It is a hint only: the response of
+ * the upstream decides what a device gets. */
 const channel_format_t *channel_format(const char *url);
+
+/** File extension with leading dot. @param format NULL for MPEG-TS */
+const char *channel_format_suffix(const channel_format_t *format);
+
+/** MIME type, or NULL for MPEG-TS, whose type depends on who serves it. */
+const char *channel_format_mime(const channel_format_t *format);
+
+/* One live line of a channel */
+typedef struct {
+  char id[CHANNEL_ID_LEN + 1];    /* Derived from service_path */
+  uint8_t is_external;            /* Comes from the external M3U */
+  const channel_format_t *format; /* NULL if the URL does not name another format, e.g. .m3u8 or .flv */
+  char *label;                    /* Optional $label from the playlist */
+  char *service_path;             /* Name of the service, as in service_t.url */
+  char *catchup_path;             /* Registered catch-up service for this line, or NULL */
+} channel_source_t;
+
+typedef struct {
+  char id[CHANNEL_ID_LEN + 1]; /* Derived from name */
+  char *name;
+} channel_group_t;
+
+typedef struct {
+  char id[CHANNEL_ID_LEN + 1];      /* Derived from groups and name */
+  char number[CHANNEL_NUMBER_SIZE]; /* "5" or "5.1", unique: tvg-chno or assigned */
+  char *name;
+  char *logo;              /* tvg-logo, NULL if none */
+  channel_group_t *groups; /* Distinct, in the order of group-title; NULL if none */
+  size_t group_count;      /* At most CHANNEL_MAX_GROUPS */
+  channel_source_t *sources;
+  size_t source_count; /* At least 1 */
+} channel_t;
 
 /** Hash strings into an ID. b may be NULL. */
 void channel_make_id(const char *a, const char *b, char id[CHANNEL_ID_LEN + 1]);
@@ -69,7 +83,7 @@ const channel_source_t *channel_find_source(const char *source_id, const channel
  */
 const channel_source_t *channel_find_source_by_path(const char *service_path, const channel_t **channel);
 
-/** First MPEG-TS source of a channel, or NULL if it has none. */
+/** First MPEG-TS source of a channel, otherwise its first one. NULL if channel is NULL. */
 const channel_source_t *channel_preferred_source(const channel_t *channel);
 
 /** Digest of the channels as devices see them. 0 if there are none. */
@@ -83,7 +97,7 @@ int channel_index_ready(void);
 /* An M3U entry. Strings may be empty except for name. */
 typedef struct {
   const char *name;
-  const char *group;
+  const char *group; /* Several are separated by semicolons */
   const char *logo;
   const char *tvg_chno;
   const char *label;
@@ -92,8 +106,9 @@ typedef struct {
 
 typedef struct channel_index_s channel_index_t;
 
-/** Add a source, creating the channel of the entry or merging into it. */
-int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *url, int is_external);
+/** Add a source, creating the channel of the entry or merging into it.
+ * @param http_url Upstream URL, NULL if it is not HTTP */
+int channel_index_add(const channel_entry_t *entry, const char *service_path, const char *http_url, int is_external);
 
 /** Assign numbers and update the revision after entries were added. */
 void channel_index_commit(void);

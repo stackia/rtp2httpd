@@ -66,9 +66,9 @@ typedef struct connection_s {
   /* r2h-token Set-Cookie flag: set cookie when token was provided via URL
      query */
   int should_set_r2h_cookie;
-  char *cast_id;     /* HTTP cast, also carried by its playlist resources */
-  int cast_resource; /* Signed child of a cast playlist */
-  int lan_media;     /* 1 for streams requested through lan_media.h URLs */
+  char *media_id;     /* Scope of the resource URLs issued for playlists of a lan_media.h URL */
+  int media_resource; /* Signed child of such a playlist */
+  int lan_media;      /* 1 for streams requested through lan_media.h URLs */
 } connection_t;
 
 typedef enum {
@@ -115,7 +115,7 @@ void connection_handle_read(connection_t *c);
  * @param client_addr Client address for status display and access log
  */
 void connection_serve_lan(connection_t *c, const char *service_path, const char *range, const char *client_addr);
-void connection_serve_cast_resource(connection_t *c, const char *url, const char *client_addr);
+void connection_serve_media_resource(connection_t *c, const char *url, const char *client_addr);
 
 /**
  * Serve the cached EPG.

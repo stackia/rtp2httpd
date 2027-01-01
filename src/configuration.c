@@ -608,12 +608,20 @@ static int parse_config_file(const char *path) {
   return 0;
 }
 
+const char *bindaddr_first_port(void) {
+  for (const bindaddr_t *ba = bind_addresses; ba; ba = ba->next) {
+    if (ba->type == BIND_ADDR_TCP && ba->service)
+      return ba->service;
+  }
+  return DEFAULT_PORT;
+}
+
 bindaddr_t *new_empty_bindaddr(void) {
   bindaddr_t *ba = calloc(1, sizeof(*ba));
   if (!ba)
     return NULL;
   ba->type = BIND_ADDR_TCP;
-  ba->service = strdup("5140");
+  ba->service = strdup(DEFAULT_PORT);
   return ba;
 }
 

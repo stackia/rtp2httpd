@@ -12,6 +12,9 @@
  * the LAN look like theirs. The server therefore stays off while a token is
  * configured. */
 
+/** Whether the configuration has the server on. */
+int dms_configured(void);
+
 /** Start, stop or update the server after the configuration was (re)loaded.
  * @param is_owner Whether this is the worker that announces it */
 void dms_apply_config(int is_owner);
