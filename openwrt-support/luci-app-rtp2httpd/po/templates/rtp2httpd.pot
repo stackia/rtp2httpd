@@ -431,7 +431,7 @@ msgid ""
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:349
-msgid "Plex & DLNA"
+msgid "HDHR & DLNA"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:944
@@ -441,7 +441,7 @@ msgstr ""
 #: htdocs/luci-static/resources/view/rtp2httpd.js:946
 msgid ""
 "Emulate the HDHomeRun protocol so you can watch and record live TV in "
-"Plex and similar apps."
+"Plex, Emby, Jellyfin and similar apps."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:968
@@ -477,7 +477,7 @@ msgid "Device Name"
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1007
-msgid "Name shown in Plex and DLNA players."
+msgid "Name shown in device lists."
 msgstr ""
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1017

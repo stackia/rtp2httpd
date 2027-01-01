@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /**
- * HDHomeRun emulation for Plex and other DVR software.
+ * HDHomeRun emulation for DVR software such as Plex, Emby and Jellyfin.
  *
  * The HTTP API lives in the root of the app path, where clients expect it:
  * discover.json, lineup.json, lineup_status.json, lineup.post, device.xml and

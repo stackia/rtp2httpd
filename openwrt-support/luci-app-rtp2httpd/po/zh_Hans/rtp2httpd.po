@@ -475,8 +475,8 @@ msgid ""
 msgstr "rtp2httpd 用于将 RTP/UDP/RTSP 媒体流转换为 HTTP 流。在这里进行配置。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:349
-msgid "Plex & DLNA"
-msgstr "Plex 与 DLNA"
+msgid "HDHR & DLNA"
+msgstr "HDHR 与 DLNA"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:944
 msgid "HDHomeRun Emulation"
@@ -485,8 +485,8 @@ msgstr "HDHomeRun 模拟"
 #: htdocs/luci-static/resources/view/rtp2httpd.js:946
 msgid ""
 "Emulate the HDHomeRun protocol so you can watch and record live TV in "
-"Plex and similar apps."
-msgstr "模拟 HDHomeRun 协议，方便你在 Plex 等应用中收看和录制直播节目。"
+"Plex, Emby, Jellyfin and similar apps."
+msgstr "模拟 HDHomeRun 协议，方便你在 Plex、Emby、Jellyfin 等应用中收看和录制直播节目。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:968
 msgid "DLNA Media Server"
@@ -521,8 +521,8 @@ msgid "Device Name"
 msgstr "设备名称"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1007
-msgid "Name shown in Plex and DLNA players."
-msgstr "在 Plex 和 DLNA 播放器中显示的名称。"
+msgid "Name shown in device lists."
+msgstr "在设备列表中显示的名称。"
 
 #: htdocs/luci-static/resources/view/rtp2httpd.js:1017
 msgid "Device ID Seed"
